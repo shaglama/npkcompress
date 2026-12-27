@@ -1,0 +1,177 @@
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkcompress (shaglama/npkcompress).
+mod:npkcompress_seed;
+
+pub fixed int64:DEFLATE_ENOUGH_LENS  = 852i64;
+pub fixed int64:DEFLATE_ENOUGH_DISTS = 592i64;
+pub fixed int64:BROTLI_STATIC_DICT_BYTES = 122784i64;
+
+#[derive(Copy)] pub struct:StreamId = { int64:i; };
+#[derive(Copy)] pub struct:DictId   = { int64:i; };
+
+pub fixed StreamId:NO_STREAM = StreamId{ i: 0i64 };
+pub fixed DictId:NO_DICT     = DictId{ i: 0i64 };
+
+#[derive(Copy)]
+pub enum:CodecKind = {
+    DeflateRaw;
+    Zlib;
+    Gzip;
+    LzwGif;
+    LzwTiff;
+    Brotli;
+    Zstd;
+    Lz4Block;
+    Lz4Frame;
+};
+
+#[derive(Copy)]
+pub struct:CompressLimits = {
+    int64:max_output_bytes;
+    int64:max_window_bytes;
+    int64:max_expansion_ratio;
+    int64:max_members;
+    int64:max_header_bytes;
+    int64:max_ticks;
+};
+
+// RFC 1950 §2.2 zlib 2-byte header validator: CM == 8, CINFO <= 7 (<= 32 KiB window), (CMF*256 + FLG) % 31 == 0.
+pub func:zlib_header_valid = bool(uint8:cmf, uint8:flg) pure never fails {
+    int64:cm = (cmf => int64) & 15i64;
+    int64:cinfo = (cmf => int64) >> 4i64;
+    if ((cm != 8i64) || (cinfo > 7i64)) { pass false; }
+    int64:hdr16 = ((cmf => int64) << 8i64) | (flg => int64);
+    pass ((hdr16 % 31i64) == 0i64);
+};
+
+// RFC 1951 §3.2.4 uncompressed stored block LEN / NLEN one's-complement check.
+pub func:deflate_stored_len_valid = bool(uint16:len_u16, uint16:nlen_u16) pure never fails {
+    uint32:x = ((len_u16 => uint32) ^ (nlen_u16 => uint32)) & 65535u32;
+    pass (x == 65535u32);
+};
+
+// RFC 1950 §9 Adler-32 single-byte step (`MOD_ADLER = 65521`).
+pub func:adler32_byte = uint32(uint32:state, uint8:b) pure never fails {
+    uint64:s1 = ((state => uint64) & 65535u64) + (b => uint64);
+    uint64:s1_mod = is (s1 >= 65521u64) : (s1 - 65521u64) : s1;
+    uint64:s2 = ((state => uint64) >> 16u64) + s1_mod;
+    uint64:s2_mod = s2 % 65521u64;
+    pass (((s2_mod << 16u64) | s1_mod) =>! uint32);
+};
+
+// RFC 1952 §8 IEEE 802.3 CRC-32 bit-exact single-byte reference step (reflected poly `0xEDB88320`).
+pub func:crc32_ieee_byte = uint32(uint32:crc_in, uint8:b) pure never fails {
+    uint32:c = crc_in ^ (b => uint32);
+    int64:bit = 0i64;
+    while (bit < 8i64) decreases (8i64 - bit) {
+        uint32:lsb = c & 1u32;
+        uint32:shifted = c >> 1u32;
+        c = is (lsb != 0u32) : (shifted ^ 3988292384u32) : shifted;
+        bit = bit + 1i64;
+    }
+    pass c;
+};
+
+// RFC 8878 §3.1.1.5 Zstandard repeat-offset history update & `literals_length == 0` corner-case resolver!
+// Returns resolved offset (`<= 0` indicates corrupted stream when `rep1 - 1 == 0`) and updates `rep1..3` in-place via packed result.
+#[derive(Copy)]
+pub struct:ZstdRepState = {
+    int64:rep1;
+    int64:rep2;
+    int64:rep3;
+    int64:resolved_offset;
+};
+
+pub func:zstd_resolve_offset = ZstdRepState(int64:rep1, int64:rep2, int64:rep3, int64:offset_val, int64:lit_len) pure never fails {
+    if ((rep1 <= 0i64) || (rep2 <= 0i64) || (rep3 <= 0i64) || (offset_val <= 0i64)) {
+        pass ZstdRepState{ rep1: rep1, rep2: rep2, rep3: rep3, resolved_offset: 0i64 };
+    }
+    if (offset_val > 3i64) {
+        int64:actual = offset_val - 3i64;
+        pass ZstdRepState{ rep1: actual, rep2: rep1, rep3: rep2, resolved_offset: actual };
+    }
+    bool:ll_zero = (lit_len == 0i64);
+    if (!ll_zero) {
+        if (offset_val == 1i64) {
+            pass ZstdRepState{ rep1: rep1, rep2: rep2, rep3: rep3, resolved_offset: rep1 };
+        }
+        if (offset_val == 2i64) {
+            pass ZstdRepState{ rep1: rep2, rep2: rep1, rep3: rep3, resolved_offset: rep2 };
+        }
+        pass ZstdRepState{ rep1: rep3, rep2: rep1, rep3: rep2, resolved_offset: rep3 };
+    }
+    // RFC 8878 §3.1.1.5 exception when `literals_length == 0`:
+    if (offset_val == 1i64) {
+        pass ZstdRepState{ rep1: rep2, rep2: rep1, rep3: rep3, resolved_offset: rep2 };
+    }
+    if (offset_val == 2i64) {
+        pass ZstdRepState{ rep1: rep3, rep2: rep1, rep3: rep2, resolved_offset: rep3 };
+    }
+    // `offset_value == 3` with `ll == 0` -> `rep1 - 1` (invalid if `rep1 == 1` -> `0`)!
+    if (rep1 <= 1i64) {
+        pass ZstdRepState{ rep1: rep1, rep2: rep2, rep3: rep3, resolved_offset: 0i64 };
+    }
+    int64:m1 = rep1 - 1i64;
+    pass ZstdRepState{ rep1: m1, rep2: rep1, rep3: rep2, resolved_offset: m1 };
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    // 1. Valid zlib header `0x78 0x9C` (default compression, 32 KiB window) vs invalid `CINFO=8` (`0x88 0x13`)
+    if (!(raw zlib_header_valid(120u8, 156u8))) { pass 1i32; }
+    if (raw zlib_header_valid(136u8, 19u8)) { pass 2i32; }
+
+    // 2. DEFLATE stored block `LEN` / `NLEN` check
+    if (!(raw deflate_stored_len_valid(100u16, 65435u16))) { pass 3i32; }
+    if (raw deflate_stored_len_valid(100u16, 65434u16)) { pass 4i32; }
+
+    // 3. Adler-32 ("abc" -> `0x024D0127` = 38600999)
+    uint32:ad = 1u32;
+    ad = raw adler32_byte(ad, 97u8);
+    ad = raw adler32_byte(ad, 98u8);
+    ad = raw adler32_byte(ad, 99u8);
+    if (ad != 38600999u32) { pass 5i32; }
+
+    // 4. CRC-32 IEEE ("123456789" standard check value = `0xCBF43926` = 3421780262)
+    uint32:crc = 4294967295u32;
+    uint8:d = 49u8;
+    while (d <= 57u8) decreases (58i64 - (d => int64)) {
+        crc = raw crc32_ieee_byte(crc, d);
+        d = ((d => uint32) + 1u32) =>! uint8;
+    }
+    crc = crc ^ 4294967295u32;
+    if (crc != 3421780262u32) { pass 6i32; }
+
+    // 5. RFC 8878 §3.1.1.5 Zstd repeat-offset `ll == 0` & `offset_value == 3` when `rep1 == 1` -> rejected (`0`), when `rep1 == 5` -> `4`
+    ZstdRepState:bad_rep = raw zstd_resolve_offset(1i64, 4i64, 8i64, 3i64, 0i64);
+    if (bad_rep.resolved_offset != 0i64) { pass 7i32; }
+    ZstdRepState:ok_rep = raw zstd_resolve_offset(5i64, 4i64, 8i64, 3i64, 0i64);
+    if ((ok_rep.resolved_offset != 4i64) || (ok_rep.rep1 != 4i64) || (ok_rep.rep2 != 5i64)) { pass 8i32; }
+
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    exit (raw nikos_proof_harness());
+};
+
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
