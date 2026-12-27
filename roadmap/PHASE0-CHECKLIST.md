@@ -5,7 +5,7 @@ Date: 2026-12-27
 
 - **Upstream Repository**: `https://github.com/shaglama/npkcompress` (skeleton commit `e934f11183b3607cf9dbd0e9a4787675e396b600`)
 - **Ecosystem Build Tier**: `Tier 0` (Linux-only)
-- **Scope**: `26` Work Packages | `11` Frozen Interface Ports | `22` Acceptance Gates
+- **Scope**: `26` Work Packages | `11` Frozen Interface Ports | `24` Acceptance Gates
 
 ## Included Blueprints
 - `research/NPKCOMPRESS-MASTER-BLUEPRINT.md`
