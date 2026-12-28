@@ -1,0 +1,549 @@
+mod:wp11_lzw;
+
+use "../src/lzw/lzw_codec.npk".*;
+use "../src/session/bit_io.npk".*;
+
+fixed int64:BIG = 9223372036854775807i64;
+
+func:default_limits = CompressLimits(int64:max_out) pure never fails {
+    pass CompressLimits{
+        max_output_bytes: max_out,
+        max_window_bytes: 0i64,
+        max_expansion_ratio: 0i64,
+        max_members: 1i64,
+        max_header_bytes: 0i64,
+        max_ticks: 0i64
+    };
+};
+
+func:fresh_lzw_stream = CmpStream(CodecKind:kind) pure never fails {
+    pass CmpStream{
+        id: StreamId{ i: 1i64 },
+        active: true,
+        kind: kind,
+        level: -1i32,
+        dict: NO_DICT,
+        err: CmpStatus.Ok,
+        total_in: 0i64,
+        total_out: 0i64,
+        window_used: 0i64
+    };
+};
+
+func:alloc_lzw_table = List<LzwEntry>() never fails {
+    List<LzwEntry>:table = raw list_init::<LzwEntry>(LZW_TABLE_CAP);
+    int64:i = 0i64;
+    while (i < LZW_TABLE_CAP) decreases (LZW_TABLE_CAP - i) {
+        drop list_push(@table, LzwEntry{
+            prefix: NO_LZW_CODE,
+            first_byte: 0u8,
+            last_byte: 0u8,
+            str_len: 0u16
+        });
+        i = i + 1i64;
+    }
+    pass table;
+};
+
+// Fixed NIKOS proof harness exercising GIF LZW decoding, KwKwK, width bump,
+// trailing-byte handback, out-of-range codes, sticky errors, and bad headers
+// without large stack array literals that stall SROA.
+pub func:nikos_proof_harness = int32() never fails {
+    List<LzwEntry>:table = raw alloc_lzw_table();
+    buffer:rev_stack = buffer_new(LZW_STACK_CAP);
+    uint8[16]:out = [];
+
+    // 1. Valid GIF stream (mcs = 2, CLEAR=4, lit 1, KwKwK 6 -> [1,1], match 6 -> [1,1] + width bump to 4, EOI=5)
+    //    followed by 2 trailing bytes [59u8, 99u8]: true stream length is 5 bytes, output is five 1u8 bytes.
+    uint8[7]:valid_gif = [2u8, 2u8, 140u8, 93u8, 0u8, 59u8, 99u8];
+    CompressLimits:lim = raw default_limits(16i64);
+    LzwState:st = raw lzw_gif_open();
+    CmpStream:cs = raw fresh_lzw_stream(CodecKind.LzwGif);
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    StepOutcome:res = raw lzw_step(
+        @st, @cs, lim, @tb, valid_gif[0i64...7i64],
+        table[0i64...LZW_TABLE_CAP], rev_stack[0i64...LZW_STACK_CAP],
+        out[0i64...16i64], FlushMode.NoFlush
+    );
+    if ((res.status != StepStatus.StreamDone) || (res.total_in != 5i64)
+        || (res.total_out != 5i64) || (out[0i64] != 1u8) || (out[4i64] != 1u8)) {
+        pass 1i32;
+    }
+
+    // 2. Out-of-range first code after CLEAR: [(4,3), (6,3)] -> 4 | (6 << 3) = 52u8.
+    drop lzw_reset(@st);
+    cs = raw fresh_lzw_stream(CodecKind.LzwGif);
+    uint8[4]:bad_after_clear = [2u8, 1u8, 52u8, 0u8];
+    out[0i64] = 219u8;
+    res = raw lzw_step(
+        @st, @cs, lim, @tb, bad_after_clear[0i64...4i64],
+        table[0i64...LZW_TABLE_CAP], rev_stack[0i64...LZW_STACK_CAP],
+        out[0i64...16i64], FlushMode.Finish
+    );
+    if ((res.status != StepStatus.ErrFailed) || (res.err != CmpStatus.ErrLzwCodeOutOfRange)
+        || (res.bytes_written != 0i64) || (out[0i64] != 219u8)) {
+        pass 2i32;
+    }
+    // Sticky error check on subsequent call (even against a fresh CmpStream!).
+    CmpStream:fresh_cs = raw fresh_lzw_stream(CodecKind.LzwGif);
+    res = raw lzw_step(
+        @st, @fresh_cs, lim, @tb, valid_gif[0i64...5i64],
+        table[0i64...LZW_TABLE_CAP], rev_stack[0i64...LZW_STACK_CAP],
+        out[0i64...16i64], FlushMode.Finish
+    );
+    if ((res.status != StepStatus.ErrFailed) || (res.err != CmpStatus.ErrLzwCodeOutOfRange)) {
+        pass 3i32;
+    }
+
+    // 3. Out-of-range code > next_code: [(4,3), (1,3), (7,3)] -> 4 + 8 + 448 = 460 = [204u8, 1u8].
+    drop lzw_reset(@st);
+    cs = raw fresh_lzw_stream(CodecKind.LzwGif);
+    uint8[5]:bad_gt_next = [2u8, 2u8, 204u8, 1u8, 0u8];
+    res = raw lzw_step(
+        @st, @cs, lim, @tb, bad_gt_next[0i64...5i64],
+        table[0i64...LZW_TABLE_CAP], rev_stack[0i64...LZW_STACK_CAP],
+        out[0i64...16i64], FlushMode.Finish
+    );
+    if ((res.status != StepStatus.ErrFailed) || (res.err != CmpStatus.ErrLzwCodeOutOfRange)) {
+        pass 4i32;
+    }
+
+    // 4. Invalid min_code_size (0 and 12) rejected with ErrInvalidHeader.
+    drop lzw_reset(@st);
+    cs = raw fresh_lzw_stream(CodecKind.LzwGif);
+    uint8[2]:bad_mcs0 = [0u8, 0u8];
+    res = raw lzw_step(
+        @st, @cs, lim, @tb, bad_mcs0[0i64...2i64],
+        table[0i64...LZW_TABLE_CAP], rev_stack[0i64...LZW_STACK_CAP],
+        out[0i64...16i64], FlushMode.Finish
+    );
+    if ((res.status != StepStatus.ErrFailed) || (res.err != CmpStatus.ErrInvalidHeader)) {
+        pass 5i32;
+    }
+
+    drop lzw_reset(@st);
+    cs = raw fresh_lzw_stream(CodecKind.LzwGif);
+    uint8[2]:bad_mcs12 = [12u8, 0u8];
+    res = raw lzw_step(
+        @st, @cs, lim, @tb, bad_mcs12[0i64...2i64],
+        table[0i64...LZW_TABLE_CAP], rev_stack[0i64...LZW_STACK_CAP],
+        out[0i64...16i64], FlushMode.Finish
+    );
+    if ((res.status != StepStatus.ErrFailed) || (res.err != CmpStatus.ErrInvalidHeader)) {
+        pass 6i32;
+    }
+
+    pass 0i32;
+};
+
+func:self_unit_tests = int32() never fails {
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { pass rc; }
+
+    uint8[7]:valid_gif = [2u8, 2u8, 140u8, 93u8, 0u8, 59u8, 99u8];
+    uint8[8]:out = [];
+
+    // One-shot lzw_gif_decode_all + trailing-byte handback.
+    StepOutcome:ok_all = raw lzw_gif_decode_all(
+        raw default_limits(5i64), valid_gif[0i64...7i64], out[0i64...8i64]
+    );
+    if ((ok_all.status != StepStatus.StreamDone) || (ok_all.total_in != 5i64) || (ok_all.total_out != 5i64)) {
+        pass 10i32;
+    }
+
+    // max_output_bytes ceiling (4 < 5) -> ErrOutputLimitExceeded.
+    StepOutcome:cap_fail = raw lzw_gif_decode_all(
+        raw default_limits(4i64), valid_gif[0i64...5i64], out[0i64...8i64]
+    );
+    if ((cap_fail.status != StepStatus.ErrFailed) || (cap_fail.err != CmpStatus.ErrOutputLimitExceeded)) {
+        pass 11i32;
+    }
+
+    // max_ticks ceiling (root init for mcs=2 charges 4 entries + 1 input byte = 5 ticks; max_ticks=4 fails).
+    CompressLimits:tlim = raw default_limits(16i64);
+    tlim.max_ticks = 4i64;
+    StepOutcome:tick_fail = raw lzw_gif_decode_all(
+        tlim, valid_gif[0i64...5i64], out[0i64...8i64]
+    );
+    if ((tick_fail.status != StepStatus.ErrFailed) || (tick_fail.err != CmpStatus.ErrTickBudgetExceeded)) {
+        pass 12i32;
+    }
+
+    // SyncFlush rejected on decoder, and DrainStack straddling 1-byte dst works cleanly.
+    List<LzwEntry>:table = raw alloc_lzw_table();
+    buffer:rev_stack = buffer_new(LZW_STACK_CAP);
+    LzwState:st = raw lzw_open_configured(raw lzw_gif_config(2u8));
+    CmpStream:cs = raw fresh_lzw_stream(CodecKind.LzwGif);
+    CompressLimits:lim = raw default_limits(16i64);
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    StepOutcome:sf = raw lzw_step(
+        @st, @cs, lim, @tb, valid_gif[1i64...5i64],
+        table[0i64...LZW_TABLE_CAP], rev_stack[0i64...LZW_STACK_CAP],
+        out[0i64...8i64], FlushMode.SyncFlush
+    );
+    if ((sf.status != StepStatus.ErrFailed) || (sf.err != CmpStatus.ErrInvalidFlush)) {
+        pass 13i32;
+    }
+
+    // Reset configured decoder and decode sub-blocks with 2-byte output slices so multi-byte match spills to rev_stack.
+    drop lzw_reset(@st);
+    cs = raw fresh_lzw_stream(CodecKind.LzwGif);
+    int64:in_cur = 1i64;
+    int64:out_cur = 0i64;
+    int64:guard = 0i64;
+    while (guard < 32i64) decreases (32i64 - guard) {
+        int64:out_end = is (out_cur + 2i64 < 8i64) : (out_cur + 2i64) : 8i64;
+        StepOutcome:step = raw lzw_step(
+            @st, @cs, lim, @tb, valid_gif[in_cur...5i64],
+            table[0i64...LZW_TABLE_CAP], rev_stack[0i64...LZW_STACK_CAP],
+            out[out_cur...out_end], FlushMode.NoFlush
+        );
+        in_cur = in_cur + step.bytes_read;
+        out_cur = out_cur + step.bytes_written;
+        if (step.status == StepStatus.StreamDone) { break; }
+        if (step.status == StepStatus.ErrFailed) { pass 14i32; }
+        guard = guard + 1i64;
+    }
+    if ((in_cur != 5i64) || (out_cur != 5i64) || (out[3i64] != 1u8)) {
+        pass 15i32;
+    }
+
+    // MSB-first TIFF/PDF 9-bit sanity check: CLEAR=256 (0x100), 'A'=65 (0x041), KwKwK=258 (0x102), EOI=257 (0x101)
+    // 36 bits MSB-first: 100000000_001000001_100000010_100000001_0000 -> 0x80_10_60_50_10
+    // Bytes: 0x80 (128), 0x10 (16), 0x60 (96), 0x50 (80), 0x10 (16) -> emits "AAA" (3 bytes of 65u8).
+    uint8[5]:tiff_msb = [128u8, 16u8, 96u8, 80u8, 16u8];
+    LzwState:tst = raw lzw_open_configured(raw lzw_tiff_config(true));
+    CmpStream:tcs = raw fresh_lzw_stream(CodecKind.LzwTiff);
+    TickBudget:ttb = raw cmp_tick_budget(lim);
+    StepOutcome:tres = raw lzw_step(
+        @tst, @tcs, lim, @ttb, tiff_msb[0i64...5i64],
+        table[0i64...LZW_TABLE_CAP], rev_stack[0i64...LZW_STACK_CAP],
+        out[0i64...8i64], FlushMode.Finish
+    );
+    if ((tres.status != StepStatus.StreamDone) || (tres.total_out != 3i64)
+        || (out[0i64] != 65u8) || (out[1i64] != 65u8) || (out[2i64] != 65u8)) {
+        pass 16i32;
+    }
+
+    pass 0i32;
+};
+
+#[derive(Copy)]
+struct:RunResult = {
+    StepStatus:status;
+    CmpStatus:err;
+    int64:total_in;
+    int64:total_out;
+};
+
+func:run_streamed_gif = RunResult(fixed uint8[]:src, uint8[]:dst,
+                                  LzwEntry[]:table, uint8[]:rev_stack,
+                                  int64:in_chunk, int64:out_chunk,
+                                  bool:use_finish, bool:pre_configured) never fails {
+    CompressLimits:lim = raw default_limits(dst.len);
+    LzwState:st = raw lzw_gif_open();
+    int64:in_cur = 0i64;
+    if (pre_configured) {
+        if (src.len == 0i64) {
+            pass RunResult{
+                status: StepStatus.ErrFailed,
+                err: CmpStatus.ErrTruncatedInput,
+                total_in: 0i64,
+                total_out: 0i64
+            };
+        }
+        st = raw lzw_open_configured(raw lzw_gif_config(src[0i64]));
+        in_cur = 1i64;
+    }
+    CmpStream:cs = raw fresh_lzw_stream(CodecKind.LzwGif);
+    if (pre_configured) {
+        cs.total_in = 1i64;
+    }
+    int64:out_cur = 0i64;
+    int64:max_iters = (src.len + dst.len) * 8i64 + 128i64;
+    int64:iter = 0i64;
+    while (iter < max_iters) decreases (max_iters - iter) {
+        int64:in_rem = src.len - in_cur;
+        int64:in_take = is (in_rem > in_chunk) : in_chunk : in_rem;
+        int64:out_rem = dst.len - out_cur;
+        int64:out_take = is (out_rem > out_chunk) : out_chunk : out_rem;
+        bool:at_eof = (in_cur + in_take == src.len);
+        FlushMode:fm = is (use_finish && at_eof) : FlushMode.Finish : FlushMode.NoFlush;
+
+        TickBudget:tb = raw cmp_tick_budget(lim);
+        StepOutcome:res = raw lzw_step(
+            @st, @cs, lim, @tb,
+            src[in_cur...(in_cur + in_take)],
+            table, rev_stack,
+            dst[out_cur...(out_cur + out_take)],
+            fm
+        );
+        in_cur = in_cur + res.bytes_read;
+        out_cur = out_cur + res.bytes_written;
+
+        if (res.status == StepStatus.StreamDone) {
+            pass RunResult{
+                status: StepStatus.StreamDone,
+                err: CmpStatus.Ok,
+                total_in: res.total_in,
+                total_out: res.total_out
+            };
+        }
+        if (res.status == StepStatus.ErrFailed) {
+            // Verify error stickiness on every failed stream.
+            StepOutcome:again = raw lzw_step(
+                @st, @cs, lim, @tb, src[in_cur...src.len],
+                table, rev_stack, dst[out_cur...dst.len], fm
+            );
+            if ((again.status != StepStatus.ErrFailed) || (again.err != res.err)
+                || (again.bytes_read != 0i64) || (again.bytes_written != 0i64)) {
+                pass RunResult{
+                    status: StepStatus.ErrFailed,
+                    err: CmpStatus.ErrInvalidStream,
+                    total_in: -1i64,
+                    total_out: -1i64
+                };
+            }
+            pass RunResult{
+                status: StepStatus.ErrFailed,
+                err: res.err,
+                total_in: res.total_in,
+                total_out: res.total_out
+            };
+        }
+        if ((res.bytes_read == 0i64) && (res.bytes_written == 0i64)) {
+            if ((res.status == StepStatus.NeedsMoreInput) && at_eof && (!use_finish)) {
+                pass RunResult{
+                    status: StepStatus.NeedsMoreInput,
+                    err: CmpStatus.Ok,
+                    total_in: res.total_in,
+                    total_out: res.total_out
+                };
+            }
+            if ((res.status == StepStatus.HasMoreOutput) && (out_cur == dst.len)) {
+                pass RunResult{
+                    status: StepStatus.ErrFailed,
+                    err: CmpStatus.ErrOutputLimitExceeded,
+                    total_in: res.total_in,
+                    total_out: res.total_out
+                };
+            }
+        }
+        iter = iter + 1i64;
+    }
+    pass RunResult{
+        status: StepStatus.ErrFailed,
+        err: CmpStatus.ErrTickBudgetExceeded,
+        total_in: in_cur,
+        total_out: out_cur
+    };
+};
+
+func:read_u32_le = int64(fixed uint8[]:buf, int64:pos) pure never fails {
+    if ((pos < 0i64) || (pos > buf.len - 4i64)) { pass -1i64; }
+    int64:b0 = buf[pos] => int64;
+    int64:b1 = buf[pos + 1i64] => int64;
+    int64:b2 = buf[pos + 2i64] => int64;
+    int64:b3 = buf[pos + 3i64] => int64;
+    pass (b0 | (b1 << 8i64) | (b2 << 16i64) | (b3 << 24i64));
+};
+
+func:classify_err = uint8(CmpStatus:err) pure never fails {
+    if (err == CmpStatus.Ok)                    { pass 0u8; }
+    if (err == CmpStatus.ErrLzwCodeOutOfRange)  { pass 1u8; }
+    if (err == CmpStatus.ErrInvalidHeader)      { pass 2u8; }
+    if (err == CmpStatus.ErrTruncatedInput)     { pass 3u8; }
+    if (err == CmpStatus.ErrOutputLimitExceeded){ pass 4u8; }
+    pass 5u8;
+};
+
+func:compare_runs = bool(RunResult:ref_r, fixed uint8[]:ref_dst,
+                         RunResult:got_r, fixed uint8[]:got_dst) pure never fails {
+    if (got_r.status != ref_r.status) { pass false; }
+    if (got_r.status == StepStatus.ErrFailed) {
+        pass (got_r.err == ref_r.err);
+    }
+    if ((got_r.total_in != ref_r.total_in) || (got_r.total_out != ref_r.total_out)) {
+        pass false;
+    }
+    int64:k = 0i64;
+    while (k < ref_r.total_out) decreases (ref_r.total_out - k) {
+        if (got_dst[k] != ref_dst[k]) { pass false; }
+        k = k + 1i64;
+    }
+    pass true;
+};
+
+func:run_external_cases = int32(cstring:in_path, cstring:out_path) never fails {
+    Result<string>:rd = read_file(in_path);
+    if (rd.is_error) { pass 80i32; }
+    int64:flen = rd.value.len;
+    buffer:in_buf = buffer_new(flen);
+    int64:bi = 0i64;
+    while (bi < flen) decreases (flen - bi) {
+        in_buf[bi] = rd.value.ptr[bi];
+        bi = bi + 1i64;
+    }
+    fixed uint8[]:blob = in_buf[0i64...flen];
+    if (blob.len < 4i64) { pass 81i32; }
+
+    int64:num_cases = raw read_u32_le(blob, 0i64);
+    int64:cursor = 4i64;
+    int64:total_cap = 1024i64;
+    int64:ci = 0i64;
+    while (ci < num_cases) decreases (num_cases - ci) {
+        if (cursor > blob.len - 12i64) { pass 82i32; }
+        int64:out_cap = raw read_u32_le(blob, cursor + 4i64);
+        int64:src_len = raw read_u32_le(blob, cursor + 8i64);
+        if ((out_cap < 0i64) || (src_len < 0i64) || (cursor + 12i64 > blob.len - src_len)) {
+            pass 83i32;
+        }
+        total_cap = total_cap + 24i64 + out_cap;
+        cursor = cursor + 12i64 + src_len;
+        ci = ci + 1i64;
+    }
+
+    buffer:out_file = buffer_new(total_cap);
+    int64:out_cursor = 0i64;
+    List<LzwEntry>:table = raw alloc_lzw_table();
+    buffer:rev_stack = buffer_new(LZW_STACK_CAP);
+
+    cursor = 4i64;
+    ci = 0i64;
+    while (ci < num_cases) decreases (num_cases - ci) {
+        int64:mode_bits = raw read_u32_le(blob, cursor);
+        int64:out_cap = raw read_u32_le(blob, cursor + 4i64);
+        int64:src_len = raw read_u32_le(blob, cursor + 8i64);
+        cursor = cursor + 12i64;
+        fixed uint8[]:src = blob[cursor...(cursor + src_len)];
+        cursor = cursor + src_len;
+
+        bool:use_finish = ((mode_bits & 1i64) != 0i64);
+        bool:check_1byte = ((mode_bits & 2i64) != 0i64);
+        bool:check_oneshot = ((mode_bits & 4i64) != 0i64);
+        bool:check_straddle = ((mode_bits & 8i64) != 0i64);
+        bool:check_preconf = ((mode_bits & 16i64) != 0i64);
+
+        int64:alloc_cap = is (out_cap > 0i64) : out_cap : 1i64;
+        buffer:dst_whole = buffer_new(alloc_cap);
+        RunResult:r_whole = raw run_streamed_gif(
+            src, dst_whole[0i64...out_cap],
+            table[0i64...LZW_TABLE_CAP], rev_stack[0i64...LZW_STACK_CAP],
+            BIG, BIG, use_finish, false
+        );
+
+        uint8:parity_ok = 1u8;
+
+        if (check_oneshot && use_finish) {
+            buffer:dst_all = buffer_new(alloc_cap);
+            StepOutcome:s_all = raw lzw_gif_decode_all(
+                raw default_limits(out_cap), src, dst_all[0i64...out_cap]
+            );
+            RunResult:r_all = RunResult{
+                status: s_all.status,
+                err: s_all.err,
+                total_in: s_all.total_in,
+                total_out: s_all.total_out
+            };
+            if (!(raw compare_runs(r_whole, dst_whole[0i64...out_cap], r_all, dst_all[0i64...out_cap]))) {
+                parity_ok = 0u8;
+            }
+        }
+
+        if (check_1byte) {
+            buffer:dst_1b = buffer_new(alloc_cap);
+            RunResult:r_1b = raw run_streamed_gif(
+                src, dst_1b[0i64...out_cap],
+                table[0i64...LZW_TABLE_CAP], rev_stack[0i64...LZW_STACK_CAP],
+                1i64, 1i64, use_finish, false
+            );
+            if (!(raw compare_runs(r_whole, dst_whole[0i64...out_cap], r_1b, dst_1b[0i64...out_cap]))) {
+                parity_ok = 0u8;
+            }
+        }
+
+        if (check_straddle) {
+            buffer:dst_st = buffer_new(alloc_cap);
+            RunResult:r_st = raw run_streamed_gif(
+                src, dst_st[0i64...out_cap],
+                table[0i64...LZW_TABLE_CAP], rev_stack[0i64...LZW_STACK_CAP],
+                7i64, 5i64, use_finish, false
+            );
+            if (!(raw compare_runs(r_whole, dst_whole[0i64...out_cap], r_st, dst_st[0i64...out_cap]))) {
+                parity_ok = 0u8;
+            }
+        }
+
+        if (check_preconf && (src.len > 0i64)) {
+            buffer:dst_pc = buffer_new(alloc_cap);
+            RunResult:r_pc = raw run_streamed_gif(
+                src, dst_pc[0i64...out_cap],
+                table[0i64...LZW_TABLE_CAP], rev_stack[0i64...LZW_STACK_CAP],
+                13i64, 11i64, use_finish, true
+            );
+            if (!(raw compare_runs(r_whole, dst_whole[0i64...out_cap], r_pc, dst_pc[0i64...out_cap]))) {
+                parity_ok = 0u8;
+            }
+        }
+
+        uint8:scode = is (r_whole.status == StepStatus.StreamDone) : 0u8
+            : (is (r_whole.status == StepStatus.NeedsMoreInput) : 1u8 : 2u8);
+        int64:emit_len = is (scode <= 1u8) : r_whole.total_out : 0i64;
+        if (out_cursor > out_file.len - (24i64 + emit_len)) { pass 84i32; }
+
+        out_file[out_cursor] = scode;
+        out_file[out_cursor + 1i64] = raw classify_err(r_whole.err);
+        out_file[out_cursor + 2i64] = parity_ok;
+        if (!(raw store_le64(out_file[0i64...out_file.len], out_cursor + 8i64, r_whole.total_in =>! uint64))) {
+            pass 85i32;
+        }
+        if (!(raw store_le64(out_file[0i64...out_file.len], out_cursor + 16i64, r_whole.total_out =>! uint64))) {
+            pass 85i32;
+        }
+        out_cursor = out_cursor + 24i64;
+        int64:m = 0i64;
+        while (m < emit_len) decreases (emit_len - m) {
+            out_file[out_cursor + m] = dst_whole[m];
+            m = m + 1i64;
+        }
+        out_cursor = out_cursor + emit_len;
+        ci = ci + 1i64;
+    }
+
+    uint8[]:final_view = out_file[0i64...out_cursor];
+    Result<NIL>:wr = write_file(out_path, string_from_bytes(final_view.ptr, final_view.len));
+    if (wr.is_error) { pass 86i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 90i32; }
+    int32:rc = raw self_unit_tests();
+    if (rc != 0i32) { exit rc; }
+    if (argv.len >= 3i64) {
+        rc = raw run_external_cases(argv[1i64], argv[2i64]);
+        if (rc != 0i32) { exit rc; }
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

@@ -1,0 +1,684 @@
+mod:lzw_codec;
+
+pub use "../contracts/stream_types.npk".*;
+pub use "../session/cmp_session.npk".*;
+
+pub fixed int64:LZW_TABLE_CAP = 4096i64;
+pub fixed int64:LZW_STACK_CAP = 4096i64;
+pub fixed int64:LZW_MAX_BITS  = 12i64;
+pub fixed uint16:NO_LZW_CODE  = 65535u16;
+
+#[derive(Copy)]
+pub enum:LzwBitOrder = {
+    LsbFirst;
+    MsbFirst;
+};
+
+#[derive(Copy)]
+pub struct:LzwConfig = {
+    LzwBitOrder:bit_order;
+    uint8:min_code_size;
+    bool:early_change;
+    bool:sub_block_framed;
+};
+
+#[derive(Copy)]
+pub struct:LzwEntry = {
+    uint16:prefix;
+    uint8:first_byte;
+    uint8:last_byte;
+    uint16:str_len;
+};
+
+#[derive(Copy)]
+pub enum:LzwPhase = {
+    ReadMinCodeSize;
+    DrainStack;
+    DecodeCodes;
+    DrainSubBlocks;
+    Done;
+    Failed;
+};
+
+// Plain #[derive(Copy)] state owning no buffer or List so table and stack
+// arenas borrow inline without triggering NITPICK-BORROW-015.
+#[derive(Copy)]
+pub struct:LzwState = {
+    sealed LzwPhase:phase;
+    sealed CmpStatus:last_err;
+    sealed LzwConfig:conf;
+    sealed bool:read_stream_min_code;
+    sealed bool:table_ready;
+    sealed bool:saw_any_code;
+    sealed uint64:bitbuf;
+    sealed int64:bitavail;
+    sealed int64:subblock_rem;
+    sealed int64:clear_code;
+    sealed int64:eoi_code;
+    sealed int64:next_code;
+    sealed int64:code_bits;
+    sealed uint16:prev_code;
+    sealed int64:stack_top;
+};
+
+pub func:lzw_gif_config = LzwConfig(uint8:min_code_size) pure never fails {
+    pass LzwConfig{
+        bit_order: LzwBitOrder.LsbFirst,
+        min_code_size: min_code_size,
+        early_change: false,
+        sub_block_framed: true
+    };
+};
+
+pub func:lzw_tiff_config = LzwConfig(bool:early_change) pure never fails {
+    pass LzwConfig{
+        bit_order: LzwBitOrder.MsbFirst,
+        min_code_size: 8u8,
+        early_change: early_change,
+        sub_block_framed: false
+    };
+};
+
+// Open a GIF Table-Based Image Data decoder whose input starts with the
+// 1-byte LZW Minimum Code Size followed by sub-blocks and a 0x00 terminator.
+pub func:lzw_gif_open = LzwState() pure never fails {
+    pass LzwState{
+        phase: LzwPhase.ReadMinCodeSize,
+        last_err: CmpStatus.Ok,
+        conf: raw lzw_gif_config(8u8),
+        read_stream_min_code: true,
+        table_ready: false,
+        saw_any_code: false,
+        bitbuf: 0u64,
+        bitavail: 0i64,
+        subblock_rem: 0i64,
+        clear_code: 0i64,
+        eoi_code: 0i64,
+        next_code: 0i64,
+        code_bits: 0i64,
+        prev_code: NO_LZW_CODE,
+        stack_top: 0i64
+    };
+};
+
+// Open a decoder when the caller already parsed `min_code_size` from the header.
+pub func:lzw_open_configured = LzwState(LzwConfig:conf) pure never fails {
+    int64:mcs = conf.min_code_size => int64;
+    bool:valid = (mcs >= 1i64) && (mcs <= 11i64);
+    int64:clr = is (valid) : (1i64 << mcs) : 0i64;
+    pass LzwState{
+        phase: is (valid) : LzwPhase.DecodeCodes : LzwPhase.Failed,
+        last_err: is (valid) : CmpStatus.Ok : CmpStatus.ErrInvalidHeader,
+        conf: conf,
+        read_stream_min_code: false,
+        table_ready: false,
+        saw_any_code: false,
+        bitbuf: 0u64,
+        bitavail: 0i64,
+        subblock_rem: 0i64,
+        clear_code: clr,
+        eoi_code: clr + 1i64,
+        next_code: clr + 2i64,
+        code_bits: mcs + 1i64,
+        prev_code: NO_LZW_CODE,
+        stack_top: 0i64
+    };
+};
+
+pub func:lzw_reset = NIL(LzwState->:st) never fails {
+    if (st.read_stream_min_code) {
+        <-st = raw lzw_gif_open();
+    } else {
+        <-st = raw lzw_open_configured(st.conf);
+    }
+    pass NIL;
+};
+
+func:init_literal_roots = CmpStatus(LzwState->:st, LzwEntry[]:table) never fails {
+    int64:mcs = st.conf.min_code_size => int64;
+    if ((mcs < 1i64) || (mcs > 11i64) || (table.len < LZW_TABLE_CAP)) {
+        pass CmpStatus.ErrInvalidHeader;
+    }
+    int64:clr = 1i64 << mcs;
+    int64:i = 0i64;
+    while (i < clr) decreases (clr - i) {
+        uint8:lit = (i & 255i64) =>! uint8;
+        table[i] = LzwEntry{
+            prefix: NO_LZW_CODE,
+            first_byte: lit,
+            last_byte: lit,
+            str_len: 1u16
+        };
+        i = i + 1i64;
+    }
+    st.clear_code = clr;
+    st.eoi_code = clr + 1i64;
+    st.next_code = clr + 2i64;
+    st.code_bits = mcs + 1i64;
+    st.prev_code = NO_LZW_CODE;
+    st.table_ready = true;
+    pass CmpStatus.Ok;
+};
+
+func:reset_clear_state = NIL(LzwState->:st) never fails {
+    int64:mcs = st.conf.min_code_size => int64;
+    int64:clr = 1i64 << mcs;
+    st.clear_code = clr;
+    st.eoi_code = clr + 1i64;
+    st.next_code = clr + 2i64;
+    st.code_bits = mcs + 1i64;
+    st.prev_code = NO_LZW_CODE;
+    pass NIL;
+};
+
+func:fail_lzw = NIL(LzwState->:st, CmpStream->:stream, CmpStatus:err) never fails {
+    stream.err = err;
+    st.last_err = err;
+    st.phase = LzwPhase.Failed;
+    pass NIL;
+};
+
+func:phase_rank = int64(LzwPhase:p) pure never fails {
+    pick (p) {
+        (LzwPhase.ReadMinCodeSize) { pass 5i64; },
+        (LzwPhase.DrainStack)      { pass 4i64; },
+        (LzwPhase.DecodeCodes)     { pass 3i64; },
+        (LzwPhase.DrainSubBlocks)  { pass 2i64; },
+        (LzwPhase.Done)            { pass 1i64; },
+        (*)                        { pass 0i64; }
+    }
+};
+
+func:lzw_measure = int64(fixed uint8[]:src, int64:in_pos, int64:bitavail,
+                         uint8[]:dst, int64:out_pos, int64:stack_top, LzwPhase:p) pure never fails {
+    int64:rem_in = is (src.len > in_pos) : (src.len - in_pos) : 0i64;
+    int64:avail = is (bitavail > 0i64) : bitavail : 0i64;
+    int64:rem_out = is (dst.len > out_pos) : (dst.len - out_pos) : 0i64;
+    int64:stk = is (stack_top > 0i64) : stack_top : 0i64;
+    pass (((rem_in * 8i64 + avail) + rem_out + stk) * 8i64 + (raw phase_rank(p)));
+};
+
+func:push_byte_bits = NIL(LzwState->:st, uint8:b) never fails {
+    if (st.conf.bit_order == LzwBitOrder.LsbFirst) {
+        st.bitbuf = st.bitbuf | ((b => uint64) << (st.bitavail =>! uint64));
+        st.bitavail = st.bitavail + 8i64;
+    } else {
+        st.bitbuf = (st.bitbuf << 8u64) | (b => uint64);
+        st.bitavail = st.bitavail + 8i64;
+    }
+    pass NIL;
+};
+
+func:pop_code_bits = int64(LzwState->:st) never fails {
+    int64:w = st.code_bits;
+    uint64:mask = (1u64 << (w =>! uint64)) - 1u64;
+    if (st.conf.bit_order == LzwBitOrder.LsbFirst) {
+        int64:code = (st.bitbuf & mask) =>! int64;
+        st.bitbuf = st.bitbuf >> (w =>! uint64);
+        st.bitavail = st.bitavail - w;
+        pass code;
+    }
+    int64:rem = st.bitavail - w;
+    int64:code = ((st.bitbuf >> (rem =>! uint64)) & mask) =>! int64;
+    st.bitavail = rem;
+    if (rem <= 0i64) {
+        st.bitbuf = 0u64;
+    } else {
+        st.bitbuf = st.bitbuf & ((1u64 << (rem =>! uint64)) - 1u64);
+    }
+    pass code;
+};
+
+func:charge_lzw = CmpStatus(CmpStream->:stream, CompressLimits:lim, TickBudget->:ticks,
+                            int64:in_pos, int64->:committed_in,
+                            int64:produced, int64:entries) never fails {
+    int64:delta_in = is (in_pos > <-committed_in) : (in_pos - <-committed_in) : 0i64;
+    CmpStatus:err = raw cmp_advance(stream, lim, ticks, delta_in, produced, entries);
+    if (err == CmpStatus.Ok) {
+        <-committed_in = <-committed_in + delta_in;
+    }
+    pass err;
+};
+
+// Emit `table[code]` (length 1..4096): write directly back-to-front into `dst`
+// when the whole string fits; otherwise stage the overflow tail in `rev_stack`.
+func:emit_lzw_string = CmpStatus(LzwState->:st, fixed LzwEntry[]:table,
+                                 uint8[]:rev_stack, int64:code,
+                                 uint8[]:dst, int64->:out_pos_ptr) never fails {
+    if ((code < 0i64) || (code >= table.len)) {
+        pass CmpStatus.ErrLzwCodeOutOfRange;
+    }
+    int64:slen = table[code].str_len => int64;
+    if ((slen <= 0i64) || (slen > LZW_STACK_CAP) || (rev_stack.len < LZW_STACK_CAP)) {
+        pass CmpStatus.ErrLzwCodeOutOfRange;
+    }
+    int64:out_pos = <-out_pos_ptr;
+    int64:room = dst.len - out_pos;
+
+    if (slen <= room) {
+        int64:cur = code;
+        int64:k = slen - 1i64;
+        while (k >= 0i64) decreases (k + 1i64) {
+            if ((cur < 0i64) || (cur >= table.len)) {
+                pass CmpStatus.ErrLzwCodeOutOfRange;
+            }
+            dst[out_pos + k] = table[cur].last_byte;
+            if (k > 0i64) {
+                cur = table[cur].prefix => int64;
+            }
+            k = k - 1i64;
+        }
+        <-out_pos_ptr = out_pos + slen;
+        pass CmpStatus.Ok;
+    }
+
+    // String straddles `dst` end: push reversed bytes into `rev_stack[0...slen]`
+    // so `rev_stack[top - 1]` is the next byte to emit.
+    int64:cur = code;
+    int64:idx = 0i64;
+    while (idx < slen) decreases (slen - idx) {
+        if ((cur < 0i64) || (cur >= table.len)) {
+            pass CmpStatus.ErrLzwCodeOutOfRange;
+        }
+        rev_stack[idx] = table[cur].last_byte;
+        if (idx + 1i64 < slen) {
+            cur = table[cur].prefix => int64;
+        }
+        idx = idx + 1i64;
+    }
+    int64:top = slen;
+    while ((top > 0i64) && (out_pos < dst.len)) decreases top {
+        top = top - 1i64;
+        dst[out_pos] = rev_stack[top];
+        out_pos = out_pos + 1i64;
+    }
+    st.stack_top = top;
+    <-out_pos_ptr = out_pos;
+    pass CmpStatus.Ok;
+};
+
+// Sans-I/O streaming 12-bit LZW decoder step (`PORT-CMP-07`).
+pub func:lzw_step = StepOutcome(LzwState->:st, CmpStream->:stream, CompressLimits:lim,
+                                TickBudget->:ticks, fixed uint8[]:src,
+                                LzwEntry[]:table, uint8[]:rev_stack,
+                                uint8[]:dst, FlushMode:flush) never fails {
+    if (stream.err != CmpStatus.Ok) {
+        st.last_err = stream.err;
+        st.phase = LzwPhase.Failed;
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (st.phase == LzwPhase.Failed) {
+        CmpStatus:sticky = is (st.last_err != CmpStatus.Ok) : st.last_err : CmpStatus.ErrInvalidHeader;
+        stream.err = sticky;
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: sticky,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (flush == FlushMode.SyncFlush) {
+        drop fail_lzw(st, stream, CmpStatus.ErrInvalidFlush);
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (st.phase == LzwPhase.Done) {
+        pass StepOutcome{
+            status: StepStatus.StreamDone, err: CmpStatus.Ok,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if ((table.len < LZW_TABLE_CAP) || (rev_stack.len < LZW_STACK_CAP)) {
+        drop fail_lzw(st, stream, CmpStatus.ErrWindowLimitExceeded);
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+
+    int64:in_pos = 0i64;
+    int64:committed_in = 0i64;
+    int64:out_pos = 0i64;
+    StepStatus:stop_status = StepStatus.NeedsMoreInput;
+
+    fsm: while (true) decreases (raw lzw_measure(src, in_pos, st.bitavail, dst, out_pos, st.stack_top, st.phase)) {
+        pick (st.phase) {
+            (LzwPhase.ReadMinCodeSize) {
+                if (in_pos >= src.len) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_lzw(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                uint8:mcs = src[in_pos];
+                in_pos = in_pos + 1i64;
+                if ((mcs < 1u8) || (mcs > 11u8)) {
+                    drop fail_lzw(st, stream, CmpStatus.ErrInvalidHeader);
+                    break fsm;
+                }
+                st.conf = raw lzw_gif_config(mcs);
+                CmpStatus:ierr = raw init_literal_roots(st, table);
+                if (ierr != CmpStatus.Ok) {
+                    drop fail_lzw(st, stream, ierr);
+                    break fsm;
+                }
+                CmpStatus:berr = raw charge_lzw(stream, lim, ticks, in_pos, @committed_in, 0i64, st.clear_code);
+                if (berr != CmpStatus.Ok) {
+                    drop fail_lzw(st, stream, berr);
+                    break fsm;
+                }
+                st.phase = LzwPhase.DecodeCodes;
+            },
+            (LzwPhase.DrainStack) {
+                if (st.stack_top <= 0i64) {
+                    st.phase = LzwPhase.DecodeCodes;
+                } else if (out_pos >= dst.len) {
+                    stop_status = StepStatus.HasMoreOutput;
+                    break fsm;
+                } else {
+                    int64:top = st.stack_top;
+                    if (top > LZW_STACK_CAP) {
+                        drop fail_lzw(st, stream, CmpStatus.ErrLzwCodeOutOfRange);
+                        break fsm;
+                    }
+                    while ((top > 0i64) && (out_pos < dst.len)) decreases top {
+                        top = top - 1i64;
+                        dst[out_pos] = rev_stack[top];
+                        out_pos = out_pos + 1i64;
+                    }
+                    st.stack_top = top;
+                    if (top > 0i64) {
+                        stop_status = StepStatus.HasMoreOutput;
+                        break fsm;
+                    }
+                    st.phase = LzwPhase.DecodeCodes;
+                }
+            },
+            (LzwPhase.DecodeCodes) {
+                if (!st.table_ready) {
+                    CmpStatus:ierr = raw init_literal_roots(st, table);
+                    if (ierr != CmpStatus.Ok) {
+                        drop fail_lzw(st, stream, ierr);
+                        break fsm;
+                    }
+                    CmpStatus:berr = raw charge_lzw(stream, lim, ticks, in_pos, @committed_in, 0i64, st.clear_code);
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_lzw(st, stream, berr);
+                        break fsm;
+                    }
+                }
+
+                // Pull sub-block payload bytes (or raw bytes) until `code_bits` bits are ready.
+                bool:need_more = false;
+                bool:reached_terminator = false;
+                while (st.bitavail < st.code_bits) decreases (st.code_bits - st.bitavail + 16i64) {
+                    if (st.conf.sub_block_framed) {
+                        if (st.subblock_rem <= 0i64) {
+                            if (in_pos >= src.len) {
+                                need_more = true;
+                                break;
+                            }
+                            uint8:blen = src[in_pos];
+                            in_pos = in_pos + 1i64;
+                            if (blen == 0u8) {
+                                reached_terminator = true;
+                                break;
+                            }
+                            st.subblock_rem = blen => int64;
+                        }
+                        if (in_pos >= src.len) {
+                            need_more = true;
+                            break;
+                        }
+                        uint8:b = src[in_pos];
+                        in_pos = in_pos + 1i64;
+                        st.subblock_rem = st.subblock_rem - 1i64;
+                        drop push_byte_bits(st, b);
+                    } else {
+                        if (in_pos >= src.len) {
+                            need_more = true;
+                            break;
+                        }
+                        uint8:b = src[in_pos];
+                        in_pos = in_pos + 1i64;
+                        drop push_byte_bits(st, b);
+                    }
+                }
+
+                if (reached_terminator) {
+                    if ((!st.saw_any_code) || (st.bitavail >= 8i64)) {
+                        drop fail_lzw(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        st.bitbuf = 0u64;
+                        st.bitavail = 0i64;
+                        st.phase = LzwPhase.Done;
+                        stop_status = StepStatus.StreamDone;
+                    }
+                    break fsm;
+                }
+
+                if (need_more) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_lzw(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+
+                int64:code = raw pop_code_bits(st);
+                st.saw_any_code = true;
+
+                if (code == st.clear_code) {
+                    drop reset_clear_state(st);
+                } else if (code == st.eoi_code) {
+                    st.bitbuf = 0u64;
+                    st.bitavail = 0i64;
+                    if (st.conf.sub_block_framed) {
+                        st.phase = LzwPhase.DrainSubBlocks;
+                    } else {
+                        st.phase = LzwPhase.Done;
+                        stop_status = StepStatus.StreamDone;
+                        break fsm;
+                    }
+                } else if (st.prev_code == NO_LZW_CODE) {
+                    // First code at start or after CLEAR must be a literal (< clear_code).
+                    if ((code < 0i64) || (code >= st.clear_code)) {
+                        drop fail_lzw(st, stream, CmpStatus.ErrLzwCodeOutOfRange);
+                        break fsm;
+                    }
+                    CmpStatus:berr = raw charge_lzw(stream, lim, ticks, in_pos, @committed_in, 1i64, 0i64);
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_lzw(st, stream, berr);
+                        break fsm;
+                    }
+                    st.prev_code = code =>! uint16;
+                    CmpStatus:eerr = raw emit_lzw_string(st, table, rev_stack, code, dst, @out_pos);
+                    if (eerr != CmpStatus.Ok) {
+                        drop fail_lzw(st, stream, eerr);
+                        break fsm;
+                    }
+                    if (st.stack_top > 0i64) {
+                        st.phase = LzwPhase.DrainStack;
+                        stop_status = StepStatus.HasMoreOutput;
+                        break fsm;
+                    }
+                } else {
+                    if ((code < 0i64) || (code > st.next_code) || (code >= LZW_TABLE_CAP)) {
+                        drop fail_lzw(st, stream, CmpStatus.ErrLzwCodeOutOfRange);
+                        break fsm;
+                    }
+                    int64:prev_i = st.prev_code => int64;
+                    if ((prev_i < 0i64) || (prev_i >= st.next_code) || (prev_i >= LZW_TABLE_CAP)) {
+                        drop fail_lzw(st, stream, CmpStatus.ErrLzwCodeOutOfRange);
+                        break fsm;
+                    }
+
+                    uint8:first_b = 0u8;
+                    if (code == st.next_code) {
+                        // KwKwK case: `code` is not in table yet; its first & last byte equal `prev.first_byte`.
+                        first_b = table[prev_i].first_byte;
+                    } else {
+                        first_b = table[code].first_byte;
+                    }
+
+                    // Deferred CLEAR: once `next_code == 4096`, stop inserting and hold at 12 bits until CLEAR.
+                    if (st.next_code < LZW_TABLE_CAP) {
+                        int64:new_len = (table[prev_i].str_len => int64) + 1i64;
+                        if (new_len > LZW_STACK_CAP) {
+                            drop fail_lzw(st, stream, CmpStatus.ErrLzwCodeOutOfRange);
+                            break fsm;
+                        }
+                        table[st.next_code] = LzwEntry{
+                            prefix: st.prev_code,
+                            first_byte: table[prev_i].first_byte,
+                            last_byte: first_b,
+                            str_len: new_len =>! uint16
+                        };
+                        st.next_code = st.next_code + 1i64;
+                        int64:bump_at = is (st.conf.early_change)
+                            : ((1i64 << st.code_bits) - 1i64)
+                            : (1i64 << st.code_bits);
+                        if ((st.next_code == bump_at) && (st.code_bits < LZW_MAX_BITS)) {
+                            st.code_bits = st.code_bits + 1i64;
+                        }
+                    }
+
+                    int64:emit_len = table[code].str_len => int64;
+                    CmpStatus:berr = raw charge_lzw(stream, lim, ticks, in_pos, @committed_in, emit_len, 1i64);
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_lzw(st, stream, berr);
+                        break fsm;
+                    }
+
+                    st.prev_code = code =>! uint16;
+                    CmpStatus:eerr = raw emit_lzw_string(st, table, rev_stack, code, dst, @out_pos);
+                    if (eerr != CmpStatus.Ok) {
+                        drop fail_lzw(st, stream, eerr);
+                        break fsm;
+                    }
+                    if (st.stack_top > 0i64) {
+                        st.phase = LzwPhase.DrainStack;
+                        stop_status = StepStatus.HasMoreOutput;
+                        break fsm;
+                    }
+                }
+            },
+            (LzwPhase.DrainSubBlocks) {
+                if (st.subblock_rem > 0i64) {
+                    int64:avail = src.len - in_pos;
+                    if (avail <= 0i64) {
+                        if (flush == FlushMode.Finish) {
+                            drop fail_lzw(st, stream, CmpStatus.ErrTruncatedInput);
+                        } else {
+                            stop_status = StepStatus.NeedsMoreInput;
+                        }
+                        break fsm;
+                    }
+                    int64:skip = is (st.subblock_rem < avail) : st.subblock_rem : avail;
+                    in_pos = in_pos + skip;
+                    st.subblock_rem = st.subblock_rem - skip;
+                } else {
+                    if (in_pos >= src.len) {
+                        if (flush == FlushMode.Finish) {
+                            drop fail_lzw(st, stream, CmpStatus.ErrTruncatedInput);
+                        } else {
+                            stop_status = StepStatus.NeedsMoreInput;
+                        }
+                        break fsm;
+                    }
+                    uint8:blen = src[in_pos];
+                    in_pos = in_pos + 1i64;
+                    if (blen == 0u8) {
+                        st.phase = LzwPhase.Done;
+                        stop_status = StepStatus.StreamDone;
+                        break fsm;
+                    }
+                    st.subblock_rem = blen => int64;
+                }
+            },
+            (*) {
+                break fsm;
+            }
+        }
+    }
+
+    if ((st.phase != LzwPhase.Failed) && (in_pos > committed_in)) {
+        CmpStatus:ferr = raw cmp_advance(stream, lim, ticks, in_pos - committed_in, 0i64, 0i64);
+        if (ferr != CmpStatus.Ok) {
+            drop fail_lzw(st, stream, ferr);
+        } else {
+            committed_in = in_pos;
+        }
+    }
+
+    if (st.phase == LzwPhase.Failed) {
+        pass StepOutcome{
+            status: StepStatus.ErrFailed,
+            err: stream.err,
+            bytes_read: committed_in,
+            bytes_written: out_pos,
+            total_in: stream.total_in,
+            total_out: stream.total_out
+        };
+    }
+
+    pass StepOutcome{
+        status: stop_status,
+        err: CmpStatus.Ok,
+        bytes_read: in_pos,
+        bytes_written: out_pos,
+        total_in: stream.total_in,
+        total_out: stream.total_out
+    };
+};
+
+// One-shot GIF Table-Based Image Data decoder (`src` begins with `min_code_size` byte).
+pub func:lzw_gif_decode_all = StepOutcome(CompressLimits:lim, fixed uint8[]:src, uint8[]:dst) never fails {
+    LzwState:st = raw lzw_gif_open();
+    CmpStream:stream = CmpStream{
+        id: StreamId{ i: 1i64 },
+        active: true,
+        kind: CodecKind.LzwGif,
+        level: -1i32,
+        dict: NO_DICT,
+        err: CmpStatus.Ok,
+        total_in: 0i64,
+        total_out: 0i64,
+        window_used: 0i64
+    };
+    TickBudget:ticks = raw cmp_tick_budget(lim);
+    List<LzwEntry>:table = raw list_init::<LzwEntry>(LZW_TABLE_CAP);
+    int64:i = 0i64;
+    while (i < LZW_TABLE_CAP) decreases (LZW_TABLE_CAP - i) {
+        drop list_push(@table, LzwEntry{ prefix: NO_LZW_CODE, first_byte: 0u8, last_byte: 0u8, str_len: 0u16 });
+        i = i + 1i64;
+    }
+    buffer:rev_stack = buffer_new(LZW_STACK_CAP);
+    StepOutcome:out = raw lzw_step(
+        @st, @stream, lim, @ticks, src,
+        table[0i64...LZW_TABLE_CAP], rev_stack[0i64...LZW_STACK_CAP],
+        dst, FlushMode.Finish
+    );
+    if (out.status == StepStatus.HasMoreOutput) {
+        pass StepOutcome{
+            status: StepStatus.ErrFailed,
+            err: CmpStatus.ErrOutputLimitExceeded,
+            bytes_read: out.bytes_read,
+            bytes_written: out.bytes_written,
+            total_in: out.total_in,
+            total_out: out.total_out
+        };
+    }
+    pass out;
+};
