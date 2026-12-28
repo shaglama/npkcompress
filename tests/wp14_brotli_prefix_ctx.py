@@ -1174,7 +1174,7 @@ def main() -> None:
     print(
         f"AT-CMP-12 PASS: {len(cases)} prefix/context/Kraft cases (whole, 1-B & 3-B streamed), "
         f"ENOUGH maxima (396/630/632/646/896/920/1080), 262,144 ctx IDs & 704 IAC entries vs "
-        f"libbrotlicommon/libbrotlidec {ver_str}, -O0 == -O2, and NIKOS SAFE"
+        f"libbrotlicommon/libbrotlidec {ver_str}, -O0 == -O2, and NIKOS gate passed"
     )
 
 

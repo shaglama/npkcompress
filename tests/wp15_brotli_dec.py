@@ -889,7 +889,7 @@ def main() -> None:
     print(
         f"WP-15 (AT-CMP-12 / AT-CMP-13 Part 1) PASS: {len(cases)} Brotli meta-block, WBITS (10..24), "
         f"uncompressed/metadata, 3-category block-switch, CVE-2026-111497 & limit cases vs "
-        f"libbrotlidec {ver_str} (whole, 1-B, 7-B, one-shot, -O0 == -O2) + NIKOS SAFE"
+        f"libbrotlidec {ver_str} (whole, 1-B, 7-B, one-shot, -O0 == -O2) + NIKOS gate passed"
     )
 
 

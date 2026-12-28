@@ -481,7 +481,7 @@ def main() -> None:
     print(
         f"AT-CMP-10 (WP-11) PASS: {len(pil_cases)} Pillow GIFs, {len(hand_cases)} hand-written GIFs "
         f"(mcs 1..11, 4096-full deferred CLEAR, KwKwK, 0..16B handback), and {len(err_cases)} "
-        f"malformed/out-of-range vectors verified against Pillow {PIL.__version__} at -O0 and -O2 + NIKOS SAFE"
+        f"malformed/out-of-range vectors verified against Pillow {PIL.__version__} at -O0 and -O2 + NIKOS gate passed"
     )
 
 

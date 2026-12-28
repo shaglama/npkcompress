@@ -785,7 +785,7 @@ def main() -> None:
         f"[{real_1stream_count} 1-stream, {real_4stream_count} 4-stream, {real_treeless_count} treeless], "
         f"{real_fse_hdr_count} libzstd FSE headers, {enc_compressed_by_libzstd} HUF-encoded frames decoded 0-diff by libzstd, "
         f"{fse_rt_count} FSE encode/decode round-trips, 160 Predefined FSE states, {neg_count} cap/sentinel rejection vectors) "
-        f"at -O0 == -O2 + NIKOS SAFE"
+        f"at -O0 == -O2 + NIKOS gate passed"
     )
 
 

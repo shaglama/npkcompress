@@ -219,7 +219,7 @@ def main() -> None:
     print(
         "AT-CMP-06 PASS: ENOUGH (852/592) witnesses, 100,000 random complete sets, "
         "0-write Kraft rejection, 100,000 Package-Merge histograms (15/7-bit), "
-        "500 exhaustive optimality checks at -O0 == -O2, and NIKOS SAFE"
+        "500 exhaustive optimality checks at -O0 == -O2, and NIKOS gate passed"
     )
 
 

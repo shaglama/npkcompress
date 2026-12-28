@@ -67,10 +67,8 @@ func:alloc_huf_table = List<uint16>() never fails {
 };
 
 // NIKOS entry point: header, literals-header and sequence-count parsers, the
-// window and block caps, and whole frames through the step. As scripts/
-// verify_nikos.sh stands, NIKOS ends a path at its first `decreases` loop (the
-// measure is undef on the first pass once SROA has run), so it proves only what
-// comes before one. The same code runs as a unit test at -O0 and -O2.
+// window and block caps, and whole frames through the step. The same code runs
+// as a unit test at -O0 and -O2.
 pub func:nikos_proof_harness = int32() never fails {
     // Descriptor 0xE4: single segment, 8-byte size, checksum. 300 is stored as 300.
     uint8[9]:ss8 = [0E4hexu8, 44u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];

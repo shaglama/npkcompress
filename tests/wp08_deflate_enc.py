@@ -234,7 +234,7 @@ def main() -> None:
         f"  Silesia    (12 files, {sil_raw_total:,} B): L0={sil_totals['0']:,} B, "
         f"FastPng={sil_totals['png']:,} B, L1={sil_totals['1']:,} B, "
         f"L2={sil_totals['2']:,} B, L3={sil_totals['3']:,} B\n"
-        f"  CVE-2018-25032 disjoint sym/bit reproducer, encode_bound, -O0 == -O2 parity, and NIKOS SAFE"
+        f"  CVE-2018-25032 disjoint sym/bit reproducer, encode_bound, -O0 == -O2 parity, and NIKOS gate passed"
     )
 
 

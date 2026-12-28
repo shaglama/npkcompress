@@ -548,7 +548,7 @@ def main() -> None:
         f"({totals['lit2']} Huffman, {totals['lit3']} treeless, {totals['lit0']} raw and {totals['lit1']} RLE literals "
         f"sections, {totals['raw']} raw and {totals['rle']} RLE blocks); {accepted + rejected} mutations "
         f"({accepted} accepted with libzstd's bytes, {rejected} rejected); whole, chunked, on-demand window and "
-        f"one-shot, -O0 == -O2; NIKOS gate clean")
+        f"one-shot, -O0 == -O2; NIKOS gate passed")
 
 
 if __name__ == "__main__":

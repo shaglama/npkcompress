@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Controls for scripts/verify_nikos.sh: planted faults it must report, and correct twins it must accept.
+
+Each program has the shape npkc emits for a `decreases` loop: the slot for the
+previous measure is read, under a first-iteration flag, before it was written.
+NIKOS stops there unless the gate prepares the IR, and everything after it then
+counts as unreachable. Nitpick traps before a bad access, so the faults have to
+be written in LLVM IR.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/verify_nikos.sh"
+
+PROGRAM = """
+declare void @npk_trap(i32)
+declare ptr @npk_alloc(i64)
+declare ptr @npk_alloc_managed(i64)
+declare ptr @npk_ralloc(ptr, i64)
+declare {{ {{ ptr, i64, i64 }}, i32 }} @npk_buffer_new(i64)
+
+define {{ i32, i32 }} @npk.control.nikos_proof_harness() {{
+entry:
+  %i = alloca i64
+  %previous = alloca i64
+  %seen = alloca i8
+  %bytes = alloca [8 x i8]
+  store [8 x i8] zeroinitializer, ptr %bytes
+  %block = call ptr @npk_alloc_managed(i64 8)
+  %made = call {{ {{ ptr, i64, i64 }}, i32 }} @npk_buffer_new(i64 8)
+  %buffer = extractvalue {{ {{ ptr, i64, i64 }}, i32 }} %made, 0, 0
+  store i64 0, ptr %i
+  store i8 0, ptr %seen
+  br label %head
+head:
+  %n = load i64, ptr %i
+  %more = icmp slt i64 %n, 8
+  br i1 %more, label %body, label %done
+body:
+  %measure = sub i64 8, %n
+  %was = load i8, ptr %seen
+  %first = icmp eq i8 %was, 0
+  %last = load i64, ptr %previous
+  %less = icmp slt i64 %measure, %last
+  %good = or i1 %first, %less
+  br i1 %good, label %keep, label %bad
+bad:
+  call void @npk_trap(i32 -4119)
+  unreachable
+keep:
+  store i64 %measure, ptr %previous
+  store i8 1, ptr %seen
+  {inside}
+  %next = add i64 %n, {step}
+  store i64 %next, ptr %i
+  br label %head
+done:
+  {after}
+  %r0 = insertvalue {{ i32, i32 }} zeroinitializer, i32 0, 0
+  %r1 = insertvalue {{ i32, i32 }} %r0, i32 0, 1
+  ret {{ i32, i32 }} %r1
+}}
+"""
+
+
+def store(base: str, offset: str, name: str) -> str:
+    return f"%{name} = getelementptr i8, ptr %{base}, i64 {offset}\n  store i8 1, ptr %{name}"
+
+
+SAFE, ERROR, UNPROVEN, NO_END = "The program is SAFE", "definite errors, in npk.control", "more unproven places", "never reached"
+IN_LOOP = store("bytes", "%n", "p")
+CONTROLS = {
+    # name: (code in the loop, code after the loop, loop step, expected verdict)
+    "correct": (IN_LOOP, store("block", "7", "q") + "\n  " + store("buffer", "7", "r"), 1, SAFE),
+    "after_loop": (IN_LOOP, store("bytes", "8", "q"), 1, ERROR),
+    # In a buffer: sroa deletes a store past the end of a stack array that nothing reads.
+    "in_loop": (store("buffer", "8", "p"), "", 1, ERROR),
+    "one_too_many": ("%m = add i64 %n, 1\n  " + store("bytes", "%m", "p"), "", 1, UNPROVEN),
+    "heap": (IN_LOOP, store("block", "8", "q"), 1, ERROR),
+    "buffer": (IN_LOOP, store("buffer", "8", "q"), 1, ERROR),
+    "endless": (IN_LOOP, "", 0, NO_END),
+}
+
+
+def run(work: Path, name: str, ir: str, record: str = "{}") -> subprocess.CompletedProcess:
+    folder = work / name
+    folder.mkdir()
+    (folder / "control.ll").write_text(ir)
+    (folder / "record.json").write_text(record)
+    return subprocess.run([SCRIPT, folder / "control.ll"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          env={**os.environ, "NIKOS_RECORD": str(folder / "record.json")})
+
+
+def main() -> None:
+    programs = {name: PROGRAM.format(inside=c[0], after=c[1], step=c[2]) for name, c in CONTROLS.items()}
+    one = '{"control": {"domains": ["interval"], "unproven": {"npk.control.nikos_proof_harness": %d}}}'
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(4) as pool:
+        work = Path(tmp)
+        runs = {name: pool.submit(run, work, name, ir) for name, ir in programs.items()}
+        # A recorded place is accepted, but never called SAFE. A definite error is never accepted.
+        runs["recorded"] = pool.submit(run, work, "recorded", programs["one_too_many"], one % 1)
+        runs["recorded_error"] = pool.submit(run, work, "recorded_error", programs["after_loop"], one % 9)
+        no_end = programs["correct"].replace("zeroinitializer, i32 0, 0\n", "zeroinitializer, i32 3, 0\n")
+        runs["no_pass_0"] = pool.submit(run, work, "no_pass_0", no_end)
+        expected = {name: c[3] for name, c in CONTROLS.items()}
+        expected |= {"recorded": "NOT fully proven", "recorded_error": ERROR, "no_pass_0": "exactly one `pass 0i32`"}
+        for name, want in expected.items():
+            result = runs[name].result()
+            passes = want in (SAFE, "NOT fully proven")
+            assert (result.returncode == 0) == passes and want in result.stdout, f"{name}: expected {want!r}, got:\n{result.stdout}"
+            assert name == "correct" or SAFE not in result.stdout, name
+    print(f"NIKOS gate PASS: {len(expected)} controls, planted faults in and after loops, on the stack and the heap, are reported")
+
+
+if __name__ == "__main__":
+    main()

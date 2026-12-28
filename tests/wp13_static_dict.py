@@ -324,7 +324,7 @@ def main() -> None:
     print(
         f"AT-CMP-11 PASS: 122,784 B static_dict.npk (CRC-32 0x5136CB04, SHA-256 via nhash & hashlib), "
         f"200 words x 121 transforms (24,200 cases) match RFC 7932 Appendix B text model ({rfc_path.name}){c_note} "
-        f"at -O0 and -O2 + NIKOS SAFE"
+        f"at -O0 and -O2 + NIKOS gate passed"
     )
 
 

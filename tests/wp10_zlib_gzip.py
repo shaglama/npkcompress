@@ -574,7 +574,7 @@ def main() -> None:
     print(
         f"AT-CMP-09 (WP-10 PORT-CMP-06) PASS against Python zlib {zlib.ZLIB_VERSION}: "
         f"{n_dec} zlib/gzip/PngSuite/CVE-2022-37434/multi-member decode checks (whole, 1-byte streamed, one-shot) "
-        f"and {n_enc} encode round-trips verified at -O0 == -O2 + NIKOS SAFE"
+        f"and {n_enc} encode round-trips verified at -O0 == -O2 + NIKOS gate passed"
     )
 
 

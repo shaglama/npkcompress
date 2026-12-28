@@ -226,7 +226,7 @@ def main() -> None:
         + ", ".join(f"L{m}={sil_totals[m]:,}" for m in ALL_MODES)
         + f"\n  Level 6 vs zlib L6 on Silesia: {sil_totals['6']:,} B vs {zlib_l6_total:,} B "
         f"({l6_ratio_pct:+.2f}%, limit <= +10.00% = {l6_ceiling:,} B)\n"
-        f"  CVE-2018-25032, 16,384-symbol block splitting, encode_bound, -O0 == -O2 parity, and NIKOS SAFE"
+        f"  CVE-2018-25032, 16,384-symbol block splitting, encode_bound, -O0 == -O2 parity, and NIKOS gate passed"
     )
 
 
