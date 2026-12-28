@@ -1,0 +1,382 @@
+mod:xxhash;
+
+// Exact xxHash primes (RFC 8878 §3.1.1 and LZ4 Frame Specification).
+// Constants >= 2^63 are assembled from 32-bit halves per Nitpick D-148.
+fixed uint32:PRIME32_1 = 09E3779B1hexu32;
+fixed uint32:PRIME32_2 = 085EBCA77hexu32;
+fixed uint32:PRIME32_3 = 0C2B2AE3Dhexu32;
+fixed uint32:PRIME32_4 = 027D4EB2Fhexu32;
+fixed uint32:PRIME32_5 = 0165667B1hexu32;
+
+fixed uint64:PRIME64_1 = (09E3779B1hexu64 << 32u64) | 085EBCA87hexu64;
+fixed uint64:PRIME64_2 = (0C2B2AE3Dhexu64 << 32u64) | 027D4EB4Fhexu64;
+fixed uint64:PRIME64_3 = 0165667B19E3779F9hexu64;
+fixed uint64:PRIME64_4 = (085EBCA77hexu64 << 32u64) | 0C2B2AE63hexu64;
+fixed uint64:PRIME64_5 = 027D4EB2F165667C5hexu64;
+
+func:rotl32 = uint32(uint32:x, uint32:r) pure never fails {
+    pass ((x << r) | (x >> (32u32 - r)));
+};
+
+func:rotl64 = uint64(uint64:x, uint64:r) pure never fails {
+    pass ((x << r) | (x >> (64u64 - r)));
+};
+
+// Slicing a fixed-width view lets LLVM fold the four or eight byte loads into
+// one unaligned load instruction with zero wild pointers.
+func:read_le32 = uint32(fixed uint8[]:src, int64:off) never fails {
+    fixed uint8[]:w = src[off...(off +% 4i64)];
+    pass ((w[0i64] => uint32)
+        | ((w[1i64] => uint32) << 8u32)
+        | ((w[2i64] => uint32) << 16u32)
+        | ((w[3i64] => uint32) << 24u32));
+};
+
+func:read_le64 = uint64(fixed uint8[]:src, int64:off) never fails {
+    fixed uint8[]:w = src[off...(off +% 8i64)];
+    uint64:lo = (w[0i64] => uint64)
+              | ((w[1i64] => uint64) << 8u64)
+              | ((w[2i64] => uint64) << 16u64)
+              | ((w[3i64] => uint64) << 24u64);
+    uint64:hi = (w[4i64] => uint64)
+              | ((w[5i64] => uint64) << 8u64)
+              | ((w[6i64] => uint64) << 16u64)
+              | ((w[7i64] => uint64) << 24u64);
+    pass (lo | (hi << 32u64));
+};
+
+func:xxh32_round = uint32(uint32:acc, uint32:lane) pure never fails {
+    uint32:a = acc +% (lane *% PRIME32_2);
+    pass ((raw rotl32(a, 13u32)) *% PRIME32_1);
+};
+
+func:xxh32_finalize = uint32(uint32:h_in, fixed uint8[]:tail) never fails {
+    uint32:h = h_in;
+    int64:pos = 0i64;
+    while (tail.len - pos >= 4i64) decreases (tail.len - pos) {
+        h = h +% ((raw read_le32(tail, pos)) *% PRIME32_3);
+        h = (raw rotl32(h, 17u32)) *% PRIME32_4;
+        pos = pos +% 4i64;
+    }
+    while (pos < tail.len) decreases (tail.len - pos) {
+        h = h +% ((tail[pos] => uint32) *% PRIME32_5);
+        h = (raw rotl32(h, 11u32)) *% PRIME32_1;
+        pos = pos +% 1i64;
+    }
+    h = h ^ (h >> 15u32);
+    h = h *% PRIME32_2;
+    h = h ^ (h >> 13u32);
+    h = h *% PRIME32_3;
+    h = h ^ (h >> 16u32);
+    pass h;
+};
+
+#[derive(Copy)]
+pub struct:Xxh32State = {
+    sealed uint64:total_len;
+    sealed uint32:seed;
+    sealed uint32:v1;
+    sealed uint32:v2;
+    sealed uint32:v3;
+    sealed uint32:v4;
+    sealed uint8[16]:mem;
+    sealed int64:memsize;
+};
+
+pub func:xxh32_init = Xxh32State(uint32:seed) never fails {
+    uint8[16]:zeros = [];
+    pass Xxh32State{
+        total_len: 0u64,
+        seed: seed,
+        v1: seed +% PRIME32_1 +% PRIME32_2,
+        v2: seed +% PRIME32_2,
+        v3: seed,
+        v4: seed -% PRIME32_1,
+        mem: zeros,
+        memsize: 0i64
+    };
+};
+
+pub func:xxh32_update = NIL(Xxh32State->:st, fixed uint8[]:data) never fails {
+    if (data.len <= 0i64) { pass NIL; }
+    st.total_len = st.total_len +% (data.len =>! uint64);
+    int64:buffered = st.memsize;
+    if ((buffered < 0i64) || (buffered >= 16i64)) { buffered = 0i64; }
+
+    if (data.len < 16i64 - buffered) {
+        int64:i = 0i64;
+        while (i < data.len) decreases (data.len - i) {
+            st.mem[buffered +% i] = data[i];
+            i = i +% 1i64;
+        }
+        st.memsize = buffered +% data.len;
+        pass NIL;
+    }
+
+    int64:pos = 0i64;
+    if (buffered > 0i64) {
+        int64:fill = 16i64 - buffered;
+        int64:i = 0i64;
+        while (i < fill) decreases (fill - i) {
+            st.mem[buffered +% i] = data[i];
+            i = i +% 1i64;
+        }
+        fixed uint8[]:s0 = st.mem[0i64...16i64];
+        st.v1 = raw xxh32_round(st.v1, raw read_le32(s0, 0i64));
+        st.v2 = raw xxh32_round(st.v2, raw read_le32(s0, 4i64));
+        st.v3 = raw xxh32_round(st.v3, raw read_le32(s0, 8i64));
+        st.v4 = raw xxh32_round(st.v4, raw read_le32(s0, 12i64));
+        pos = fill;
+    }
+
+    uint32:v1 = st.v1;
+    uint32:v2 = st.v2;
+    uint32:v3 = st.v3;
+    uint32:v4 = st.v4;
+    while (data.len - pos >= 16i64) decreases (data.len - pos) {
+        fixed uint8[]:w = data[pos...(pos +% 16i64)];
+        v1 = raw xxh32_round(v1, raw read_le32(w, 0i64));
+        v2 = raw xxh32_round(v2, raw read_le32(w, 4i64));
+        v3 = raw xxh32_round(v3, raw read_le32(w, 8i64));
+        v4 = raw xxh32_round(v4, raw read_le32(w, 12i64));
+        pos = pos +% 16i64;
+    }
+    st.v1 = v1;
+    st.v2 = v2;
+    st.v3 = v3;
+    st.v4 = v4;
+
+    int64:rem = data.len - pos;
+    int64:j = 0i64;
+    while (j < rem) decreases (rem - j) {
+        st.mem[j] = data[pos +% j];
+        j = j +% 1i64;
+    }
+    st.memsize = rem;
+    pass NIL;
+};
+
+pub func:xxh32_digest = uint32(Xxh32State->:st) never fails {
+    uint32:h = 0u32;
+    if (st.total_len >= 16u64) {
+        h = (raw rotl32(st.v1, 1u32)) +% (raw rotl32(st.v2, 7u32))
+         +% (raw rotl32(st.v3, 12u32)) +% (raw rotl32(st.v4, 18u32));
+    } else {
+        h = st.seed +% PRIME32_5;
+    }
+    h = h +% (st.total_len =>! uint32);
+    int64:buffered = st.memsize;
+    if ((buffered < 0i64) || (buffered >= 16i64)) { buffered = 0i64; }
+    pass (raw xxh32_finalize(h, st.mem[0i64...buffered]));
+};
+
+pub func:xxh32 = uint32(fixed uint8[]:data, uint32:seed) never fails {
+    int64:pos = 0i64;
+    uint32:h = 0u32;
+    if (data.len >= 16i64) {
+        uint32:v1 = seed +% PRIME32_1 +% PRIME32_2;
+        uint32:v2 = seed +% PRIME32_2;
+        uint32:v3 = seed;
+        uint32:v4 = seed -% PRIME32_1;
+        while (data.len - pos >= 16i64) decreases (data.len - pos) {
+            fixed uint8[]:w = data[pos...(pos +% 16i64)];
+            v1 = raw xxh32_round(v1, raw read_le32(w, 0i64));
+            v2 = raw xxh32_round(v2, raw read_le32(w, 4i64));
+            v3 = raw xxh32_round(v3, raw read_le32(w, 8i64));
+            v4 = raw xxh32_round(v4, raw read_le32(w, 12i64));
+            pos = pos +% 16i64;
+        }
+        h = (raw rotl32(v1, 1u32)) +% (raw rotl32(v2, 7u32))
+         +% (raw rotl32(v3, 12u32)) +% (raw rotl32(v4, 18u32));
+    } else {
+        h = seed +% PRIME32_5;
+    }
+    int64:total = is (data.len > 0i64) : data.len : 0i64;
+    h = h +% (total =>! uint32);
+    pass (raw xxh32_finalize(h, data[pos...total]));
+};
+
+func:xxh64_round = uint64(uint64:acc, uint64:lane) pure never fails {
+    uint64:a = acc +% (lane *% PRIME64_2);
+    pass ((raw rotl64(a, 31u64)) *% PRIME64_1);
+};
+
+func:xxh64_merge_round = uint64(uint64:acc, uint64:val) pure never fails {
+    uint64:v = raw xxh64_round(0u64, val);
+    uint64:a = acc ^ v;
+    pass ((a *% PRIME64_1) +% PRIME64_4);
+};
+
+func:xxh64_finalize = uint64(uint64:h_in, fixed uint8[]:tail) never fails {
+    uint64:h = h_in;
+    int64:pos = 0i64;
+    while (tail.len - pos >= 8i64) decreases (tail.len - pos) {
+        uint64:k1 = raw xxh64_round(0u64, raw read_le64(tail, pos));
+        h = h ^ k1;
+        h = ((raw rotl64(h, 27u64)) *% PRIME64_1) +% PRIME64_4;
+        pos = pos +% 8i64;
+    }
+    if (tail.len - pos >= 4i64) {
+        h = h ^ (((raw read_le32(tail, pos)) => uint64) *% PRIME64_1);
+        h = ((raw rotl64(h, 23u64)) *% PRIME64_2) +% PRIME64_3;
+        pos = pos +% 4i64;
+    }
+    while (pos < tail.len) decreases (tail.len - pos) {
+        h = h ^ ((tail[pos] => uint64) *% PRIME64_5);
+        h = (raw rotl64(h, 11u64)) *% PRIME64_1;
+        pos = pos +% 1i64;
+    }
+    h = h ^ (h >> 33u64);
+    h = h *% PRIME64_2;
+    h = h ^ (h >> 29u64);
+    h = h *% PRIME64_3;
+    h = h ^ (h >> 32u64);
+    pass h;
+};
+
+#[derive(Copy)]
+pub struct:Xxh64State = {
+    sealed uint64:total_len;
+    sealed uint64:seed;
+    sealed uint64:v1;
+    sealed uint64:v2;
+    sealed uint64:v3;
+    sealed uint64:v4;
+    sealed uint8[32]:mem;
+    sealed int64:memsize;
+};
+
+pub func:xxh64_init = Xxh64State(uint64:seed) never fails {
+    uint8[32]:zeros = [];
+    pass Xxh64State{
+        total_len: 0u64,
+        seed: seed,
+        v1: seed +% PRIME64_1 +% PRIME64_2,
+        v2: seed +% PRIME64_2,
+        v3: seed,
+        v4: seed -% PRIME64_1,
+        mem: zeros,
+        memsize: 0i64
+    };
+};
+
+pub func:xxh64_update = NIL(Xxh64State->:st, fixed uint8[]:data) never fails {
+    if (data.len <= 0i64) { pass NIL; }
+    st.total_len = st.total_len +% (data.len =>! uint64);
+    int64:buffered = st.memsize;
+    if ((buffered < 0i64) || (buffered >= 32i64)) { buffered = 0i64; }
+
+    if (data.len < 32i64 - buffered) {
+        int64:i = 0i64;
+        while (i < data.len) decreases (data.len - i) {
+            st.mem[buffered +% i] = data[i];
+            i = i +% 1i64;
+        }
+        st.memsize = buffered +% data.len;
+        pass NIL;
+    }
+
+    int64:pos = 0i64;
+    if (buffered > 0i64) {
+        int64:fill = 32i64 - buffered;
+        int64:i = 0i64;
+        while (i < fill) decreases (fill - i) {
+            st.mem[buffered +% i] = data[i];
+            i = i +% 1i64;
+        }
+        fixed uint8[]:s0 = st.mem[0i64...32i64];
+        st.v1 = raw xxh64_round(st.v1, raw read_le64(s0, 0i64));
+        st.v2 = raw xxh64_round(st.v2, raw read_le64(s0, 8i64));
+        st.v3 = raw xxh64_round(st.v3, raw read_le64(s0, 16i64));
+        st.v4 = raw xxh64_round(st.v4, raw read_le64(s0, 24i64));
+        pos = fill;
+    }
+
+    uint64:v1 = st.v1;
+    uint64:v2 = st.v2;
+    uint64:v3 = st.v3;
+    uint64:v4 = st.v4;
+    while (data.len - pos >= 32i64) decreases (data.len - pos) {
+        fixed uint8[]:w = data[pos...(pos +% 32i64)];
+        v1 = raw xxh64_round(v1, raw read_le64(w, 0i64));
+        v2 = raw xxh64_round(v2, raw read_le64(w, 8i64));
+        v3 = raw xxh64_round(v3, raw read_le64(w, 16i64));
+        v4 = raw xxh64_round(v4, raw read_le64(w, 24i64));
+        pos = pos +% 32i64;
+    }
+    st.v1 = v1;
+    st.v2 = v2;
+    st.v3 = v3;
+    st.v4 = v4;
+
+    int64:rem = data.len - pos;
+    int64:j = 0i64;
+    while (j < rem) decreases (rem - j) {
+        st.mem[j] = data[pos +% j];
+        j = j +% 1i64;
+    }
+    st.memsize = rem;
+    pass NIL;
+};
+
+pub func:xxh64_digest = uint64(Xxh64State->:st) never fails {
+    uint64:h = 0u64;
+    if (st.total_len >= 32u64) {
+        h = (raw rotl64(st.v1, 1u64)) +% (raw rotl64(st.v2, 7u64))
+         +% (raw rotl64(st.v3, 12u64)) +% (raw rotl64(st.v4, 18u64));
+        h = raw xxh64_merge_round(h, st.v1);
+        h = raw xxh64_merge_round(h, st.v2);
+        h = raw xxh64_merge_round(h, st.v3);
+        h = raw xxh64_merge_round(h, st.v4);
+    } else {
+        h = st.seed +% PRIME64_5;
+    }
+    h = h +% st.total_len;
+    int64:buffered = st.memsize;
+    if ((buffered < 0i64) || (buffered >= 32i64)) { buffered = 0i64; }
+    pass (raw xxh64_finalize(h, st.mem[0i64...buffered]));
+};
+
+pub func:xxh64 = uint64(fixed uint8[]:data, uint64:seed) never fails {
+    int64:pos = 0i64;
+    uint64:h = 0u64;
+    if (data.len >= 32i64) {
+        uint64:v1 = seed +% PRIME64_1 +% PRIME64_2;
+        uint64:v2 = seed +% PRIME64_2;
+        uint64:v3 = seed;
+        uint64:v4 = seed -% PRIME64_1;
+        while (data.len - pos >= 32i64) decreases (data.len - pos) {
+            fixed uint8[]:w = data[pos...(pos +% 32i64)];
+            v1 = raw xxh64_round(v1, raw read_le64(w, 0i64));
+            v2 = raw xxh64_round(v2, raw read_le64(w, 8i64));
+            v3 = raw xxh64_round(v3, raw read_le64(w, 16i64));
+            v4 = raw xxh64_round(v4, raw read_le64(w, 24i64));
+            pos = pos +% 32i64;
+        }
+        h = (raw rotl64(v1, 1u64)) +% (raw rotl64(v2, 7u64))
+         +% (raw rotl64(v3, 12u64)) +% (raw rotl64(v4, 18u64));
+        h = raw xxh64_merge_round(h, v1);
+        h = raw xxh64_merge_round(h, v2);
+        h = raw xxh64_merge_round(h, v3);
+        h = raw xxh64_merge_round(h, v4);
+    } else {
+        h = seed +% PRIME64_5;
+    }
+    int64:total = is (data.len > 0i64) : data.len : 0i64;
+    h = h +% (total =>! uint64);
+    pass (raw xxh64_finalize(h, data[pos...total]));
+};
+
+// RFC 8878 §3.1.1 Zstandard trailing 4-byte content checksum: low 32 bits of XXH64(content, 0).
+pub func:zstd_content_checksum = uint32(uint64:xxh64_val) pure never fails {
+    pass ((xxh64_val & 4294967295u64) =>! uint32);
+};
+
+// LZ4 Frame Format §1.5.1 header descriptor HC byte: second byte of XXH32(descriptor, 0).
+pub func:lz4_descriptor_hc = uint8(uint32:xxh32_val) pure never fails {
+    pass (((xxh32_val >> 8u32) & 255u32) =>! uint8);
+};
+
+pub func:lz4_header_checksum = uint8(fixed uint8[]:header_desc) never fails {
+    pass (raw lz4_descriptor_hc(raw xxh32(header_desc, 0u32)));
+};

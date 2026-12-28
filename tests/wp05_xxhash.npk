@@ -1,0 +1,288 @@
+mod:wp05_xxhash;
+
+use "../src/checksum/xxhash.npk".*;
+use "../src/session/bit_io.npk".*;
+
+func:u64_pair = uint64(uint32:hi, uint32:lo) pure never fails {
+    pass (((hi => uint64) << 32u64) | (lo => uint64));
+};
+
+// Fixed NIKOS proof harness exercising empty, short, 8/4/1-byte tails,
+// multi-stripe one-shot and streaming XXH32/XXH64, Zstd low-32, and LZ4 HC.
+pub func:nikos_proof_harness = int32() never fails {
+    uint8[70]:sample = [
+        49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8,
+        97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8,
+        107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8,
+        117u8, 118u8, 119u8, 120u8, 121u8, 122u8, 65u8, 66u8, 67u8, 68u8,
+        69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8,
+        79u8, 80u8, 81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8,
+        89u8, 90u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 255u8
+    ];
+
+    uint32:seed32 = 09E3779B1hexu32;
+    uint64:seed64 = raw u64_pair(09E3779B1hexu32, 085EBCA87hexu32);
+
+    // Empty vectors (seed 0 and non-zero seed).
+    if ((raw xxh32(sample[0i64...0i64], 0u32)) != 002CC5D05hexu32) { pass 1i32; }
+    if ((raw xxh32(sample[0i64...0i64], seed32)) != 036B78AE7hexu32) { pass 2i32; }
+    if ((raw xxh64(sample[0i64...0i64], 0u64)) != (raw u64_pair(0EF46DB37hexu32, 051D8E999hexu32))) {
+        pass 3i32;
+    }
+    if ((raw xxh64(sample[0i64...0i64], seed64)) != (raw u64_pair(06EC6D05Fhexu32, 061C7E7A7hexu32))) {
+        pass 4i32;
+    }
+
+    // "123456789" known-answer vectors + Zstd low-32 and LZ4 HC helpers.
+    fixed uint8[]:nine = sample[0i64...9i64];
+    uint32:h32_9 = raw xxh32(nine, 0u32);
+    if (h32_9 != 0937BAD67hexu32) { pass 5i32; }
+    if ((raw xxh32(nine, seed32)) != 09355E7EChexu32) { pass 6i32; }
+    if ((raw lz4_header_checksum(nine)) != 0ADhexu8) { pass 7i32; }
+
+    uint64:h64_9 = raw xxh64(nine, 0u64);
+    if (h64_9 != (raw u64_pair(08CB841DBhexu32, 040E6AE83hexu32))) { pass 8i32; }
+    if ((raw zstd_content_checksum(h64_9)) != 040E6AE83hexu32) { pass 9i32; }
+    if ((raw xxh64(nine, seed64)) != (raw u64_pair(03005BB41hexu32, 01ED586B8hexu32))) { pass 10i32; }
+
+    // 14-byte slice exercises the 8-byte + 4-byte + 2x1-byte tail cascade in XXH64.
+    uint64:h64_14 = raw xxh64(sample[0i64...14i64], 0u64);
+    Xxh64State:s14 = raw xxh64_init(0u64);
+    drop xxh64_update(@s14, sample[0i64...14i64]);
+    if ((raw xxh64_digest(@s14)) != h64_14) { pass 11i32; }
+
+    // 70-byte streaming: partial fill -> buffered stripe + full stripe -> remaining tail.
+    uint32:h32_70 = raw xxh32(sample[0i64...70i64], seed32);
+    Xxh32State:st32 = raw xxh32_init(seed32);
+    drop xxh32_update(@st32, sample[0i64...0i64]);
+    drop xxh32_update(@st32, sample[0i64...5i64]);
+    drop xxh32_update(@st32, sample[5i64...43i64]);
+    if ((raw xxh32_digest(@st32)) != (raw xxh32(sample[0i64...43i64], seed32))) { pass 12i32; }
+    drop xxh32_update(@st32, sample[43i64...70i64]);
+    if ((raw xxh32_digest(@st32)) != h32_70) { pass 13i32; }
+
+    uint64:h64_70 = raw xxh64(sample[0i64...70i64], seed64);
+    Xxh64State:st64 = raw xxh64_init(seed64);
+    drop xxh64_update(@st64, sample[0i64...0i64]);
+    drop xxh64_update(@st64, sample[0i64...7i64]);
+    drop xxh64_update(@st64, sample[7i64...69i64]);
+    if ((raw xxh64_digest(@st64)) != (raw xxh64(sample[0i64...69i64], seed64))) { pass 14i32; }
+    drop xxh64_update(@st64, sample[69i64...70i64]);
+    if ((raw xxh64_digest(@st64)) != h64_70) { pass 15i32; }
+
+    pass 0i32;
+};
+
+// Verify streaming state machines match one-shot across every alignment, tail,
+// chunk boundary, and non-destructive intermediate digest call.
+func:self_tests = int32() never fails {
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { pass rc; }
+
+    buffer:data = buffer_new(300i64);
+    int64:i = 0i64;
+    while (i < data.len) decreases (data.len - i) {
+        data[i] = ((i *% 251i64 +% 43i64) ^ (i >> 3i64)) =>! uint8;
+        i = i + 1i64;
+    }
+
+    uint32[3]:seeds32 = [0u32, 09E3779B1hexu32, 0FFFFFFFFhexu32];
+    uint64[3]:seeds64 = [
+        0u64,
+        raw u64_pair(09E3779B1hexu32, 085EBCA87hexu32),
+        raw u64_pair(0FFFFFFFFhexu32, 0FFFFFFFFhexu32)
+    ];
+    int64[8]:steps = [1i64, 3i64, 4i64, 7i64, 15i64, 16i64, 31i64, 33i64];
+
+    int64:si = 0i64;
+    while (si < 3i64) decreases (3i64 - si) {
+        uint32:s32 = seeds32[si];
+        uint64:s64 = seeds64[si];
+        int64:off = 0i64;
+        while (off < 16i64) decreases (16i64 - off) {
+            int64:n = 0i64;
+            while (n <= 97i64) decreases (98i64 - n) {
+                fixed uint8[]:full = data[off...(off + n)];
+                uint32:exp32 = raw xxh32(full, s32);
+                uint64:exp64 = raw xxh64(full, s64);
+                int64:ci = 0i64;
+                while (ci < 8i64) decreases (8i64 - ci) {
+                    int64:step = steps[ci];
+                    Xxh32State:st32 = raw xxh32_init(s32);
+                    Xxh64State:st64 = raw xxh64_init(s64);
+                    int64:p = 0i64;
+                    while (p < n) decreases (n - p) {
+                        int64:end_p = is (n - p > step) : (p + step) : n;
+                        drop xxh32_update(@st32, full[p...end_p]);
+                        drop xxh64_update(@st64, full[p...end_p]);
+                        p = end_p;
+                    }
+                    if ((raw xxh32_digest(@st32)) != exp32) { pass 20i32; }
+                    if ((raw xxh64_digest(@st64)) != exp64) { pass 21i32; }
+                    ci = ci + 1i64;
+                }
+                n = n + 11i64;
+            }
+            off = off + 5i64;
+        }
+        si = si + 1i64;
+    }
+
+    // Non-destructive intermediate digest check at every byte prefix 0..140.
+    Xxh32State:run32 = raw xxh32_init(012345678hexu32);
+    Xxh64State:run64 = raw xxh64_init(0123456789ABCDEFhexu64);
+    int64:k = 0i64;
+    while (k <= 140i64) decreases (141i64 - k) {
+        if ((raw xxh32_digest(@run32)) != (raw xxh32(data[0i64...k], 012345678hexu32))) {
+            pass 22i32;
+        }
+        if ((raw xxh64_digest(@run64)) != (raw xxh64(data[0i64...k], 0123456789ABCDEFhexu64))) {
+            pass 23i32;
+        }
+        if (k < 140i64) {
+            drop xxh32_update(@run32, data[k...(k + 1i64)]);
+            drop xxh64_update(@run64, data[k...(k + 1i64)]);
+        }
+        k = k + 1i64;
+    }
+    pass 0i32;
+};
+
+// Write one 16-byte record: (xxh32 | (zstd_low32 << 32), xxh64).
+func:write_record = bool(uint8[]:out, int64->:cursor, uint32:h32, uint32:zstd32, uint64:h64) never fails {
+    int64:p = <-cursor;
+    uint64:w0 = (h32 => uint64) | ((zstd32 => uint64) << 32u64);
+    if (!(raw store_le64(out, p, w0))) { pass false; }
+    if (!(raw store_le64(out, p + 8i64, h64))) { pass false; }
+    <-cursor = p + 16i64;
+    pass true;
+};
+
+// Shared 10 MiB + 16 B corpus across 35 sizes (0 B..10 MiB) x 16 alignments
+// (0..15) for both seed=0 and non-zero seeds, plus 4 streaming 10 MiB runs.
+func:build_corpus_and_digests = buffer() never fails {
+    fixed int64:PRIME_BLK = 65537i64;
+    fixed int64:TOTAL_CAP = 10485776i64;  // 10 MiB + 16 B
+    buffer:corpus = buffer_new(TOTAL_CAP);
+
+    uint64:seed = 01E3779B97F4A7C15hexu64;
+    int64:i = 0i64;
+    while (i < PRIME_BLK) decreases (PRIME_BLK - i) {
+        seed = seed ^ (seed << 13u64);
+        seed = seed ^ (seed >> 7u64);
+        seed = seed ^ (seed << 17u64);
+        corpus[i] = seed =>! uint8;
+        i = i + 1i64;
+    }
+    int64:filled = PRIME_BLK;
+    int64:chunk_idx = 1i64;
+    while (filled < TOTAL_CAP) decreases (TOTAL_CAP - filled) {
+        int64:take = is (TOTAL_CAP - filled > filled) : filled : (TOTAL_CAP - filled);
+        discard(raw copy_run(corpus[0i64...TOTAL_CAP], filled, 0i64, take));
+        corpus[filled] = corpus[filled] ^ ((chunk_idx *% 73i64) =>! uint8);
+        filled = filled + take;
+        chunk_idx = chunk_idx + 1i64;
+    }
+
+    int64[35]:sizes = [
+        0i64, 1i64, 2i64, 3i64, 4i64, 7i64, 8i64, 9i64,
+        15i64, 16i64, 17i64, 31i64, 32i64, 33i64, 63i64, 64i64, 65i64,
+        255i64, 256i64, 511i64, 1024i64, 4096i64,
+        5551i64, 5552i64, 5553i64, 11103i64, 11104i64, 11105i64,
+        65535i64, 65536i64, 65537i64,
+        262144i64, 1048576i64, 4194304i64, 10485760i64
+    ];
+
+    // 560 records (seed 0) + 35 records (non-zero seed, offset = si % 16) + 4 streaming 10 MiB = 599 records.
+    buffer:out = buffer_new(599i64 * 16i64);
+    int64:cursor = 0i64;
+    int64:si = 0i64;
+    while (si < 35i64) decreases (35i64 - si) {
+        int64:sz = sizes[si];
+        int64:off = 0i64;
+        while (off < 16i64) decreases (16i64 - off) {
+            fixed uint8[]:slice = corpus[off...(off + sz)];
+            uint32:h32 = raw xxh32(slice, 0u32);
+            uint64:h64 = raw xxh64(slice, 0u64);
+            uint32:z32 = (raw zstd_content_checksum(h64)) ^ ((raw lz4_header_checksum(slice)) => uint32);
+            if (!(raw write_record(out[0i64...out.len], @cursor, h32, z32, h64))) {
+                pass buffer_new(0i64);
+            }
+            off = off + 1i64;
+        }
+        si = si + 1i64;
+    }
+
+    uint32:alt_seed32 = 09E3779B1hexu32;
+    uint64:alt_seed64 = raw u64_pair(09E3779B1hexu32, 085EBCA87hexu32);
+    si = 0i64;
+    while (si < 35i64) decreases (35i64 - si) {
+        int64:sz = sizes[si];
+        int64:off = si % 16i64;
+        fixed uint8[]:slice = corpus[off...(off + sz)];
+        uint32:h32 = raw xxh32(slice, alt_seed32);
+        uint64:h64 = raw xxh64(slice, alt_seed64);
+        if (!(raw write_record(out[0i64...out.len], @cursor, h32, raw zstd_content_checksum(h64), h64))) {
+            pass buffer_new(0i64);
+        }
+        si = si + 1i64;
+    }
+
+    // Stream 10 MiB (offset 9) across 4 chunk sizes that straddle 16-B and 32-B stripes.
+    int64[4]:stream_steps = [13i64, 31i64, 4096i64, 65537i64];
+    int64:ci = 0i64;
+    while (ci < 4i64) decreases (4i64 - ci) {
+        int64:step = stream_steps[ci];
+        Xxh32State:st32 = raw xxh32_init(alt_seed32);
+        Xxh64State:st64 = raw xxh64_init(alt_seed64);
+        int64:pos = 9i64;
+        int64:end_all = 9i64 + 10485760i64;
+        while (pos < end_all) decreases (end_all - pos) {
+            int64:next_p = is (end_all - pos > step) : (pos + step) : end_all;
+            drop xxh32_update(@st32, corpus[pos...next_p]);
+            drop xxh64_update(@st64, corpus[pos...next_p]);
+            pos = next_p;
+        }
+        uint32:h32 = raw xxh32_digest(@st32);
+        uint64:h64 = raw xxh64_digest(@st64);
+        if (!(raw write_record(out[0i64...out.len], @cursor, h32, raw zstd_content_checksum(h64), h64))) {
+            pass buffer_new(0i64);
+        }
+        ci = ci + 1i64;
+    }
+    pass out;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 90i32; }
+    int32:rc = raw self_tests();
+    if (rc != 0i32) { exit rc; }
+    if (argv.len >= 2i64) {
+        buffer:digests = raw build_corpus_and_digests();
+        if (digests.len == 0i64) { exit 30i32; }
+        Result<NIL>:wr = write_file(argv[1i64], string_from_bytes(digests.ptr, digests.len));
+        if (wr.is_error) { exit 31i32; }
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
