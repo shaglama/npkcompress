@@ -1,0 +1,577 @@
+mod:wp15_brotli_dec;
+
+use "../src/brotli/brotli_dec.npk".*;
+
+fixed int64:BIG = 9223372036854775807i64;
+fixed int64:TEST_SMALL_TABLES = 16384i64;
+
+func:make_limits = CompressLimits(int64:max_out, int64:max_win,
+                                  int64:max_ratio, int64:max_ticks) pure never fails {
+    pass CompressLimits{
+        max_output_bytes: max_out,
+        max_window_bytes: max_win,
+        max_expansion_ratio: max_ratio,
+        max_members: 1i64,
+        max_header_bytes: 0i64,
+        max_ticks: max_ticks
+    };
+};
+
+func:fresh_brotli_stream = CmpStream() pure never fails {
+    pass CmpStream{
+        id: StreamId{ i: 1i64 },
+        active: true,
+        kind: CodecKind.Brotli,
+        level: -1i32,
+        dict: NO_DICT,
+        err: CmpStatus.Ok,
+        total_in: 0i64,
+        total_out: 0i64,
+        window_used: 0i64
+    };
+};
+
+func:alloc_tables = List<uint32>(int64:cap) never fails {
+    List<uint32>:lst = raw list_init::<uint32>(cap);
+    int64:i = 0i64;
+    while (i < cap) decreases (cap - i) {
+        drop list_push(@lst, 0u32);
+        i = i + 1i64;
+    }
+    pass lst;
+};
+
+func:read_u32_le = int64(fixed uint8[]:b, int64:off) never fails {
+    if ((off < 0i64) || (off > b.len - 4i64)) { pass -1i64; }
+    int64:b0 = b[off] => int64;
+    int64:b1 = b[off + 1i64] => int64;
+    int64:b2 = b[off + 2i64] => int64;
+    int64:b3 = b[off + 3i64] => int64;
+    pass (b0 | (b1 << 8i64) | (b2 << 16i64) | (b3 << 24i64));
+};
+
+func:write_u32_le = bool(uint8[]:b, int64:off, uint32:v) never fails {
+    if ((off < 0i64) || (off > b.len - 4i64)) { pass false; }
+    b[off] = (v & 0FFhexu32) =>! uint8;
+    b[off + 1i64] = ((v >> 8u32) & 0FFhexu32) =>! uint8;
+    b[off + 2i64] = ((v >> 16u32) & 0FFhexu32) =>! uint8;
+    b[off + 3i64] = ((v >> 24u32) & 0FFhexu32) =>! uint8;
+    pass true;
+};
+
+func:classify_err = uint8(CmpStatus:err) pure never fails {
+    if (err == CmpStatus.Ok)                         { pass 0u8; }
+    if (err == CmpStatus.ErrUnsupportedBrotliWindow) { pass 1u8; }
+    if (err == CmpStatus.ErrWindowLimitExceeded)     { pass 2u8; }
+    if (err == CmpStatus.ErrOutputLimitExceeded)     { pass 3u8; }
+    if (err == CmpStatus.ErrInvalidHeader)           { pass 4u8; }
+    if (err == CmpStatus.ErrInvalidBlockType)        { pass 5u8; }
+    if (err == CmpStatus.ErrInvalidBrotliContextMap) { pass 6u8; }
+    if (err == CmpStatus.ErrBlockSizeExceeded)       { pass 7u8; }
+    if (err == CmpStatus.ErrTruncatedInput)          { pass 8u8; }
+    if (err == CmpStatus.ErrTickBudgetExceeded)      { pass 9u8; }
+    if (err == CmpStatus.ErrCompressionBombDetected) { pass 10u8; }
+    if (err == CmpStatus.ErrInvalidFlush)            { pass 11u8; }
+    if (err == CmpStatus.ErrOversubscribedTree)      { pass 12u8; }
+    if (err == CmpStatus.ErrIncompleteTree)          { pass 13u8; }
+    if (err == CmpStatus.ErrCodeLengthOverrun)       { pass 14u8; }
+    pass 15u8;
+};
+
+// NIKOS static-analysis proof harness covering WBITS (10..24 and 0x11 rejection),
+// CVE-2026-111497 NBLTYPES == 1 block-switch rejection across all 3 categories,
+// empty/metadata/uncompressed/compressed meta-block decoding, and sticky errors.
+pub func:nikos_proof_harness = int32() never fails {
+    // Part A: Fast stack-only verification of WBITS VLC and CVE-2026-111497 block-switch guard.
+    uint8[2]:w16 = [06hexu8, 99hexu8];
+    BrotliBitBuf:bb = EMPTY_BROTLI_BITBUF;
+    int64:pos = 0i64;
+    BrotliSymRead:wr = raw brotli_read_wbits(@bb, w16[0i64...2i64], @pos);
+    if ((wr.status != BrotliReadStatus.Ok) || (wr.value != 16i64)) { pass 1i32; }
+
+    // Reserved 0010001 (0x11) Large-Window pattern must fail with ErrUnsupportedBrotliWindow!
+    uint8[1]:w_bad = [11hexu8];
+    bb = EMPTY_BROTLI_BITBUF;
+    pos = 0i64;
+    BrotliSymRead:wbad = raw brotli_read_wbits(@bb, w_bad[0i64...1i64], @pos);
+    if ((wbad.status != BrotliReadStatus.ErrFailed)
+        || (wbad.err != CmpStatus.ErrUnsupportedBrotliWindow)) {
+        pass 2i32;
+    }
+
+    // CVE-2026-111497: block switch when num_types == 1 must fail immediately (never NeedsMoreInput).
+    uint32[1]:tiny_tab = [0u32];
+    BrotliBlockSwitch:sw1 = raw brotli_block_switch_init(1i64, 0i64);
+    if ((raw brotli_block_switch_step(@sw1, 0i64, @bb, w16[0i64...2i64], @pos, tiny_tab[0i64...1i64])).status
+        != BrotliReadStatus.ErrFailed) {
+        pass 3i32;
+    }
+
+    // Part B: Heap-backed scratch arenas exercising full Sans-I/O brotli_dec_step.
+    List<uint32>:tables = raw alloc_tables(TEST_SMALL_TABLES);
+    buffer:lens_buf = buffer_new(BROTLI_DEC_LENS_BYTES);
+    buffer:meta_buf = buffer_new(BROTLI_DEC_META_BYTES);
+    buffer:win = buffer_new(65536i64);
+    uint8[16]:out = [];
+
+    // 1. RFC 7932 §11.1 empty stream [0x06] + 2 trailing bytes -> StreamDone, total_in == 1, total_out == 0.
+    uint8[3]:empty_br = [06hexu8, 0AAhexu8, 0BBhexu8];
+    CompressLimits:lim = raw make_limits(16i64, 65536i64, 0i64, 0i64);
+    BrotliDecState:st = raw brotli_dec_init();
+    CmpStream:cs = raw fresh_brotli_stream();
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    StepOutcome:res = raw brotli_dec_step(
+        @st, @cs, lim, @tb, empty_br[0i64...3i64], win[0i64...65536i64],
+        tables[0i64...TEST_SMALL_TABLES], lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
+        meta_buf[0i64...BROTLI_DEC_META_BYTES], out[0i64...16i64], FlushMode.NoFlush
+    );
+    if ((res.status != StepStatus.StreamDone) || (res.total_in != 1i64) || (res.total_out != 0i64)) {
+        pass 4i32;
+    }
+
+    // 2. RFC 7932 §11.1 trivial compressor stream for "Hi" (2 bytes):
+    //    [12] (WBITS=16 + 0-B metadata block) + [8, 0, 8] (MLEN=2, r=1: (1<<3)=8, 0, 8, ISUNCOMPRESSED=1)
+    //    + ['H', 'i'] + [3] (ISLAST=1, ISLASTEMPTY=1) = 7 bytes + 1 trailing byte [0xFE].
+    drop brotli_dec_reset(@st, win[0i64...65536i64]);
+    cs = raw fresh_brotli_stream();
+    uint8[8]:hi_br = [12u8, 8u8, 0u8, 8u8, 72u8, 105u8, 3u8, 0FEhexu8];
+    res = raw brotli_dec_step(
+        @st, @cs, lim, @tb, hi_br[0i64...8i64], win[0i64...65536i64],
+        tables[0i64...TEST_SMALL_TABLES], lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
+        meta_buf[0i64...BROTLI_DEC_META_BYTES], out[0i64...16i64], FlushMode.NoFlush
+    );
+    if ((res.status != StepStatus.StreamDone) || (res.total_in != 7i64)
+        || (res.total_out != 2i64) || (out[0i64] != 72u8) || (out[1i64] != 105u8)) {
+        pass 5i32;
+    }
+
+    // 3. Reject WBITS = 0x11 and verify sticky failure on subsequent calls.
+    drop brotli_dec_reset(@st, win[0i64...65536i64]);
+    cs = raw fresh_brotli_stream();
+    res = raw brotli_dec_step(
+        @st, @cs, lim, @tb, w_bad[0i64...1i64], win[0i64...65536i64],
+        tables[0i64...TEST_SMALL_TABLES], lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
+        meta_buf[0i64...BROTLI_DEC_META_BYTES], out[0i64...16i64], FlushMode.Finish
+    );
+    if ((res.status != StepStatus.ErrFailed)
+        || (res.err != CmpStatus.ErrUnsupportedBrotliWindow)) {
+        pass 6i32;
+    }
+    StepOutcome:res_sticky = raw brotli_dec_step(
+        @st, @cs, lim, @tb, empty_br[0i64...1i64], win[0i64...65536i64],
+        tables[0i64...TEST_SMALL_TABLES], lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
+        meta_buf[0i64...BROTLI_DEC_META_BYTES], out[0i64...16i64], FlushMode.Finish
+    );
+    if ((res_sticky.status != StepStatus.ErrFailed)
+        || (res_sticky.err != CmpStatus.ErrUnsupportedBrotliWindow)) {
+        pass 7i32;
+    }
+
+    pass 0i32;
+};
+
+func:self_unit_tests = int32() never fails {
+    int32:hrc = raw nikos_proof_harness();
+    if (hrc != 0i32) { pass hrc; }
+
+    // Direct 3-category CVE-2026-111497 & multi-switch test on `brotli_block_switch_step`.
+    List<uint32>:tables = raw alloc_tables(BROTLI_MIN_TABLE_WORDS);
+    uint8[4]:dummy = [0u8, 0u8, 0u8, 0u8];
+    BrotliBitBuf:bb = EMPTY_BROTLI_BITBUF;
+    int64:pos = 0i64;
+    int64:cat = 0i64;
+    while (cat < 3i64) decreases (3i64 - cat) {
+        BrotliBlockSwitch:sw1 = raw brotli_block_switch_init(1i64, 0i64);
+        BrotliSymRead:r1 = raw brotli_block_switch_step(
+            @sw1, cat, @bb, dummy[0i64...4i64], @pos,
+            tables[0i64...BROTLI_MIN_TABLE_WORDS]
+        );
+        if ((r1.status != BrotliReadStatus.ErrFailed)
+            || (r1.err != CmpStatus.ErrInvalidBlockType)) {
+            pass 20i32;
+        }
+        cat = cat + 1i64;
+    }
+
+    // Build real 3-category switch tables (num_types = 4 -> alphabet = 6) and exercise
+    // type_code = 0 (prev), 1 (cur+1 wrap), and 4 (-> type 2) across categories 0, 1, 2!
+    cat = 0i64;
+    while (cat < 3i64) decreases (3i64 - cat) {
+        int64:bt_off = BROTLI_BTYPE_TAB_OFF + cat * BROTLI_BLOCK_TYPE_ENOUGH;
+        int64:bl_off = BROTLI_BLEN_TAB_OFF + cat * BROTLI_BLOCK_COUNT_ENOUGH;
+        uint8[6]:bt_lens = [1u8, 2u8, 0u8, 0u8, 2u8, 0u8];  // syms 0 (len 1: 0), 1 (len 2: 10->01), 4 (len 2: 11->11)
+        BrotliPrefixMeta:m_bt = raw brotli_build_prefix_table(
+            bt_lens[0i64...6i64], 6i64, tables[bt_off...(bt_off + BROTLI_BLOCK_TYPE_ENOUGH)]
+        );
+        if (m_bt.status != CmpStatus.Ok) { pass 21i32; }
+        // Single-symbol count code 0 (base 1, 2 extra bits)
+        BrotliPrefixMeta:m_bl = raw brotli_build_single_symbol_table(
+            0i64, 26i64, tables[bl_off...(bl_off + BROTLI_BLOCK_COUNT_ENOUGH)]
+        );
+        if (m_bl.status != CmpStatus.Ok) { pass 22i32; }
+
+        // Switch 1: type_code 0 (1b: 0) + extra 3 (2b: 11) -> cur=1, prev=0, rem=4
+        // Switch 2: type_code 4 (2b: 11) + extra 1 (2b: 01) -> cur=2, prev=1, rem=2
+        // Switch 3: type_code 1 (2b LSB: 01) + extra 0 (2b: 00) -> cur=3, prev=2, rem=1
+        // Switch 4: type_code 1 (2b LSB: 01) + extra 2 (2b: 10) -> cur=0 (wrapped!), prev=3, rem=3
+        // Bits: 0 | 11 | 11 | 01 | 01 | 00 | 01 | 10 = 6 + (3<<3) + (1<<5) + (1<<7) + (1<<11) + (2<<13)
+        // = 6 + 24 + 32 + 128 + 2048 + 16384 = 18622 = 0x48BE -> [0xBE, 0x48]
+        uint8[2]:sw_stream = [0BEhexu8, 48hexu8];
+        BrotliBlockSwitch:sw = raw brotli_block_switch_init(4i64, 0i64);
+        bb = EMPTY_BROTLI_BITBUF;
+        pos = 0i64;
+
+        BrotliSymRead:s1 = raw brotli_block_switch_step(
+            @sw, cat, @bb, sw_stream[0i64...2i64], @pos, tables[0i64...BROTLI_MIN_TABLE_WORDS]
+        );
+        if ((s1.status != BrotliReadStatus.Ok) || (sw.cur_type != 1i64)
+            || (sw.prev_type != 0i64) || (sw.rem_count != 4i64)) {
+            pass 23i32;
+        }
+        sw.rem_count = 0i64;
+        BrotliSymRead:s2 = raw brotli_block_switch_step(
+            @sw, cat, @bb, sw_stream[0i64...2i64], @pos, tables[0i64...BROTLI_MIN_TABLE_WORDS]
+        );
+        if ((s2.status != BrotliReadStatus.Ok) || (sw.cur_type != 2i64)
+            || (sw.prev_type != 1i64) || (sw.rem_count != 2i64)) {
+            pass 24i32;
+        }
+        sw.rem_count = 0i64;
+        BrotliSymRead:s3 = raw brotli_block_switch_step(
+            @sw, cat, @bb, sw_stream[0i64...2i64], @pos, tables[0i64...BROTLI_MIN_TABLE_WORDS]
+        );
+        if ((s3.status != BrotliReadStatus.Ok) || (sw.cur_type != 3i64)
+            || (sw.prev_type != 2i64) || (sw.rem_count != 1i64)) {
+            pass 25i32;
+        }
+        sw.rem_count = 0i64;
+        BrotliSymRead:s4 = raw brotli_block_switch_step(
+            @sw, cat, @bb, sw_stream[0i64...2i64], @pos, tables[0i64...BROTLI_MIN_TABLE_WORDS]
+        );
+        if ((s4.status != BrotliReadStatus.Ok) || (sw.cur_type != 0i64)
+            || (sw.prev_type != 3i64) || (sw.rem_count != 3i64)) {
+            pass 26i32;
+        }
+        cat = cat + 1i64;
+    }
+
+    // Verify SyncFlush rejection on decoder.
+    uint8[4]:out4 = [];
+    CompressLimits:lim = raw make_limits(4i64, 65536i64, 0i64, 0i64);
+    BrotliDecState:st = raw brotli_dec_init();
+    CmpStream:cs = raw fresh_brotli_stream();
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    buffer:lens_buf = buffer_new(BROTLI_DEC_LENS_BYTES);
+    buffer:meta_buf = buffer_new(BROTLI_DEC_META_BYTES);
+    buffer:win = buffer_new(65536i64);
+    StepOutcome:sf = raw brotli_dec_step(
+        @st, @cs, lim, @tb, dummy[0i64...1i64], win[0i64...65536i64],
+        tables[0i64...BROTLI_MIN_TABLE_WORDS], lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
+        meta_buf[0i64...BROTLI_DEC_META_BYTES], out4[0i64...4i64], FlushMode.SyncFlush
+    );
+    if ((sf.status != StepStatus.ErrFailed) || (sf.err != CmpStatus.ErrInvalidFlush)) {
+        pass 27i32;
+    }
+
+    pass 0i32;
+};
+
+#[derive(Copy)]
+struct:StreamRunResult = {
+    StepStatus:status;
+    CmpStatus:err;
+    int64:total_in;
+    int64:total_out;
+    bool:sticky_ok;
+};
+
+func:run_chunked_brotli = StreamRunResult(BrotliDecState->:st, CompressLimits:lim,
+                                          fixed uint8[]:src, uint8[]:window,
+                                          uint32[]:tables, uint8[]:lens_buf,
+                                          uint8[]:meta_buf, uint8[]:dst,
+                                          int64:in_chunk, int64:out_chunk,
+                                          bool:finish_at_eof) never fails {
+    CmpStream:cs = raw fresh_brotli_stream();
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    int64:in_off = 0i64;
+    int64:out_off = 0i64;
+    int64:max_steps = src.len * 4i64 + dst.len * 4i64 + 64i64;
+    int64:steps = 0i64;
+
+    while (steps < max_steps) decreases (max_steps - steps) {
+        steps = steps + 1i64;
+        int64:rem_in = src.len - in_off;
+        int64:take_in = is (rem_in > in_chunk) : in_chunk : rem_in;
+        bool:at_eof = ((in_off + take_in) == src.len);
+        FlushMode:fl = is (finish_at_eof && at_eof) : FlushMode.Finish : FlushMode.NoFlush;
+
+        int64:rem_out = dst.len - out_off;
+        int64:take_out = is (rem_out > out_chunk) : out_chunk : rem_out;
+
+        StepOutcome:r = raw brotli_dec_step(
+            st, @cs, lim, @tb,
+            src[in_off...(in_off + take_in)], window,
+            tables, lens_buf, meta_buf,
+            dst[out_off...(out_off + take_out)], fl
+        );
+        in_off = in_off + r.bytes_read;
+        out_off = out_off + r.bytes_written;
+
+        if (r.status == StepStatus.StreamDone) {
+            pass StreamRunResult{
+                status: StepStatus.StreamDone,
+                err: CmpStatus.Ok,
+                total_in: cs.total_in,
+                total_out: cs.total_out,
+                sticky_ok: true
+            };
+        }
+        if (r.status == StepStatus.ErrFailed) {
+            // Verify error stays sticky on subsequent call!
+            uint8[1]:more = [06hexu8];
+            uint8[1]:dout = [0u8];
+            TickBudget:tb2 = raw cmp_tick_budget(lim);
+            StepOutcome:r2 = raw brotli_dec_step(
+                st, @cs, lim, @tb2, more[0i64...1i64], window,
+                tables, lens_buf, meta_buf, dout[0i64...1i64], FlushMode.Finish
+            );
+            bool:stk = ((r2.status == StepStatus.ErrFailed) && (r2.err == r.err)
+                && (r2.bytes_read == 0i64) && (r2.bytes_written == 0i64));
+            pass StreamRunResult{
+                status: StepStatus.ErrFailed,
+                err: r.err,
+                total_in: cs.total_in,
+                total_out: cs.total_out,
+                sticky_ok: stk
+            };
+        }
+        if ((r.status == StepStatus.NeedsMoreInput) && at_eof && (!finish_at_eof)) {
+            pass StreamRunResult{
+                status: StepStatus.NeedsMoreInput,
+                err: CmpStatus.Ok,
+                total_in: cs.total_in,
+                total_out: cs.total_out,
+                sticky_ok: true
+            };
+        }
+        if ((r.status == StepStatus.HasMoreOutput) && (rem_out == 0i64) && (r.bytes_written == 0i64)) {
+            pass StreamRunResult{
+                status: StepStatus.HasMoreOutput,
+                err: CmpStatus.Ok,
+                total_in: cs.total_in,
+                total_out: cs.total_out,
+                sticky_ok: true
+            };
+        }
+    }
+
+    pass StreamRunResult{
+        status: StepStatus.ErrFailed,
+        err: CmpStatus.ErrTickBudgetExceeded,
+        total_in: cs.total_in,
+        total_out: cs.total_out,
+        sticky_ok: false
+    };
+};
+
+func:same_result = bool(StreamRunResult:a, fixed uint8[]:da,
+                        StreamRunResult:b, fixed uint8[]:db) never fails {
+    if ((a.status != b.status) || (!b.sticky_ok)) { pass false; }
+    if (a.status == StepStatus.ErrFailed) {
+        pass (a.err == b.err);
+    }
+    if ((a.total_in != b.total_in) || (a.total_out != b.total_out)) { pass false; }
+    int64:i = 0i64;
+    while (i < a.total_out) decreases (a.total_out - i) {
+        if (da[i] != db[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:run_batch_cases = int32(cstring:in_path, cstring:out_path) never fails {
+    Result<string>:rd = read_file(in_path);
+    if (rd.is_error) { pass 80i32; }
+    int64:flen = rd.value.len;
+    buffer:in_buf = buffer_new(flen);
+    int64:bi = 0i64;
+    while (bi < flen) decreases (flen - bi) {
+        in_buf[bi] = rd.value.ptr[bi];
+        bi = bi + 1i64;
+    }
+    fixed uint8[]:blob = in_buf[0i64...flen];
+    if (blob.len < 4i64) { pass 81i32; }
+
+    int64:num_cases = raw read_u32_le(blob, 0i64);
+    int64:cursor = 4i64;
+    int64:out_cap_total = 1024i64;
+    int64:max_win_needed = 65536i64;
+    int64:ci = 0i64;
+    while (ci < num_cases) decreases (num_cases - ci) {
+        if (cursor > blob.len - 24i64) { pass 82i32; }
+        int64:out_cap = raw read_u32_le(blob, cursor + 4i64);
+        int64:win_cap = raw read_u32_le(blob, cursor + 8i64);
+        int64:slen = raw read_u32_le(blob, cursor + 20i64);
+        if ((out_cap < 0i64) || (slen < 0i64) || (cursor + 24i64 > blob.len - slen)) {
+            pass 83i32;
+        }
+        if (win_cap > max_win_needed) { max_win_needed = win_cap; }
+        out_cap_total = out_cap_total + 20i64 + out_cap;
+        cursor = cursor + 24i64 + slen;
+        ci = ci + 1i64;
+    }
+
+    buffer:out_file = buffer_new(out_cap_total);
+    int64:out_off = 0i64;
+
+    List<uint32>:tables = raw alloc_tables(BROTLI_DEC_TABLE_WORDS);
+    buffer:lens_buf = buffer_new(BROTLI_DEC_LENS_BYTES);
+    buffer:meta_buf = buffer_new(BROTLI_DEC_META_BYTES);
+    if (max_win_needed > BROTLI_MAX_WINDOW_ALLOC) { max_win_needed = BROTLI_MAX_WINDOW_ALLOC; }
+    buffer:win = buffer_new(max_win_needed);
+    BrotliDecState:shared_st = raw brotli_dec_init();
+
+    cursor = 4i64;
+    ci = 0i64;
+    while (ci < num_cases) decreases (num_cases - ci) {
+        int64:flags = raw read_u32_le(blob, cursor);
+        int64:out_cap = raw read_u32_le(blob, cursor + 4i64);
+        int64:max_win = raw read_u32_le(blob, cursor + 8i64);
+        int64:max_ratio = raw read_u32_le(blob, cursor + 12i64);
+        int64:max_ticks = raw read_u32_le(blob, cursor + 16i64);
+        int64:slen = raw read_u32_le(blob, cursor + 20i64);
+        cursor = cursor + 24i64;
+        fixed uint8[]:src = blob[cursor...(cursor + slen)];
+        cursor = cursor + slen;
+
+        bool:use_finish = ((flags & 1i64) != 0i64);
+        bool:check_1b = ((flags & 2i64) != 0i64);
+        bool:check_7b = ((flags & 4i64) != 0i64);
+        bool:check_oneshot = ((flags & 8i64) != 0i64);
+
+        CompressLimits:lim = raw make_limits(out_cap, max_win, max_ratio, max_ticks);
+        int64:dalloc = is (out_cap > 0i64) : out_cap : 1i64;
+        int64:wslice = is ((max_win > 0i64) && (max_win <= max_win_needed)) : max_win : max_win_needed;
+
+        buffer:dst_w = buffer_new(dalloc);
+        drop brotli_dec_reset(@shared_st, win[0i64...wslice]);
+        StreamRunResult:rw = raw run_chunked_brotli(
+            @shared_st, lim, src, win[0i64...wslice],
+            tables[0i64...BROTLI_DEC_TABLE_WORDS],
+            lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
+            meta_buf[0i64...BROTLI_DEC_META_BYTES],
+            dst_w[0i64...out_cap], 16777216i64, 16777216i64, use_finish
+        );
+
+        uint8:parity = is (rw.sticky_ok) : 1u8 : 0u8;
+
+        if (check_1b && (max_ticks == 0i64)) {
+            buffer:dst_1 = buffer_new(dalloc);
+            drop brotli_dec_reset(@shared_st, win[0i64...wslice]);
+            StreamRunResult:r1 = raw run_chunked_brotli(
+                @shared_st, lim, src, win[0i64...wslice],
+                tables[0i64...BROTLI_DEC_TABLE_WORDS],
+                lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
+                meta_buf[0i64...BROTLI_DEC_META_BYTES],
+                dst_1[0i64...out_cap], 1i64, 1i64, use_finish
+            );
+            if (!(raw same_result(rw, dst_w[0i64...out_cap], r1, dst_1[0i64...out_cap]))) {
+                parity = 0u8;
+            }
+        }
+
+        if (check_7b && (max_ticks == 0i64)) {
+            buffer:dst_7 = buffer_new(dalloc);
+            drop brotli_dec_reset(@shared_st, win[0i64...wslice]);
+            StreamRunResult:r7 = raw run_chunked_brotli(
+                @shared_st, lim, src, win[0i64...wslice],
+                tables[0i64...BROTLI_DEC_TABLE_WORDS],
+                lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
+                meta_buf[0i64...BROTLI_DEC_META_BYTES],
+                dst_7[0i64...out_cap], 7i64, 5i64, use_finish
+            );
+            if (!(raw same_result(rw, dst_w[0i64...out_cap], r7, dst_7[0i64...out_cap]))) {
+                parity = 0u8;
+            }
+        }
+
+        if (check_oneshot && use_finish) {
+            buffer:dst_all = buffer_new(dalloc);
+            StepOutcome:ra = raw brotli_decode_all(lim, src, dst_all[0i64...out_cap]);
+            StreamRunResult:ra_wrap = StreamRunResult{
+                status: ra.status,
+                err: ra.err,
+                total_in: ra.total_in,
+                total_out: ra.total_out,
+                sticky_ok: true
+            };
+            if (!(raw same_result(rw, dst_w[0i64...out_cap], ra_wrap, dst_all[0i64...out_cap]))) {
+                parity = 0u8;
+            }
+        }
+
+        uint8:scode = is (rw.status == StepStatus.StreamDone) : 0u8
+            : (is (rw.status == StepStatus.NeedsMoreInput) : 1u8
+                : (is (rw.status == StepStatus.HasMoreOutput) : 2u8 : 3u8));
+        int64:emit_len = is (scode == 0u8) : rw.total_out : 0i64;
+
+        out_file[out_off] = scode;
+        out_file[out_off + 1i64] = raw classify_err(rw.err);
+        out_file[out_off + 2i64] = parity;
+        out_file[out_off + 3i64] = 0u8;
+        if (!(raw write_u32_le(out_file[0i64...out_cap_total], out_off + 4i64, rw.total_in =>! uint32))) {
+            pass 84i32;
+        }
+        if (!(raw write_u32_le(out_file[0i64...out_cap_total], out_off + 8i64, rw.total_out =>! uint32))) {
+            pass 84i32;
+        }
+        if (!(raw write_u32_le(out_file[0i64...out_cap_total], out_off + 12i64, emit_len =>! uint32))) {
+            pass 84i32;
+        }
+        out_off = out_off + 16i64;
+        int64:m = 0i64;
+        while (m < emit_len) decreases (emit_len - m) {
+            out_file[out_off + m] = dst_w[m];
+            m = m + 1i64;
+        }
+        out_off = out_off + emit_len;
+        ci = ci + 1i64;
+    }
+
+    uint8[]:final_view = out_file[0i64...out_off];
+    Result<NIL>:wr = write_file(out_path, string_from_bytes(final_view.ptr, final_view.len));
+    if (wr.is_error) { pass 85i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 90i32; }
+    int32:rc = raw self_unit_tests();
+    if (rc != 0i32) { exit rc; }
+    if (argv.len >= 3i64) {
+        rc = raw run_batch_cases(argv[1i64], argv[2i64]);
+        if (rc != 0i32) { exit rc; }
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

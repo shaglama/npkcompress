@@ -1,0 +1,1581 @@
+mod:brotli_dec;
+
+pub use "../contracts/stream_types.npk".*;
+pub use "../session/cmp_session.npk".*;
+pub use "../session/bit_io.npk".*;
+pub use "../session/ring_window.npk".*;
+pub use "./static_dict.npk".*;
+pub use "./brotli_prefix_ctx.npk".*;
+
+// RFC 7932 §9.1–§9.2 & Blueprint §4.5 limits and fixed arena geometry.
+pub fixed int64:BROTLI_MIN_WBITS           = 10i64;
+pub fixed int64:BROTLI_MAX_WBITS           = 24i64;
+pub fixed int64:BROTLI_MAX_WINDOW_ALLOC    = 16777216i64;  // 1 << 24 (16 MiB ring capacity)
+pub fixed int64:BROTLI_MAX_BACKWARD_LIMIT  = 16777200i64;  // (1 << 24) - 16
+pub fixed int64:BROTLI_MAX_METABLOCK_BYTES = 16777216i64;  // 16 MiB
+pub fixed int64:BROTLI_SINGLE_TYPE_BLEN    = 16777216i64;  // §10 initial BLEN when NBLTYPES == 1
+pub fixed int64:BROTLI_MAX_CMDS_PER_STEP   = 65536i64;     // Blueprint §4.5 zero-output yield cap
+
+// Block-switch category indices (0 = Literal, 1 = Insert-and-Copy, 2 = Distance).
+pub fixed int64:BROTLI_CAT_LIT             = 0i64;
+pub fixed int64:BROTLI_CAT_IAC             = 1i64;
+pub fixed int64:BROTLI_CAT_DIST            = 2i64;
+
+// Fixed header table layout inside `tables: uint32[]`:
+//   [0 .. 1896):      3 x 632  HTREE_BTYPE_{L,I,D}
+//   [1896 .. 3084):   3 x 396  HTREE_BLEN_{L,I,D}
+//   [3084 .. 3730):   1 x 646  context-map prefix tree scratch
+//   [3730 .. ...):    packed HTREEL[0..NTREESL) (630 ea) + HTREEI[0..NBLTYPESI) (1080 ea) + HTREED[0..NTREESD) (920 ea)
+pub fixed int64:BROTLI_BTYPE_TAB_OFF       = 0i64;
+pub fixed int64:BROTLI_BLEN_TAB_OFF        = 1896i64;
+pub fixed int64:BROTLI_CTXMAP_TAB_OFF      = 3084i64;
+pub fixed int64:BROTLI_DYNAMIC_TREES_OFF   = 3730i64;
+pub fixed int64:BROTLI_MIN_TABLE_WORDS     = 6360i64;    // 3730 + 630 + 1080 + 920 (1 tree/category)
+pub fixed int64:BROTLI_DEC_TABLE_WORDS     = 677010i64;  // 3730 + 256*(630 + 1080 + 920) (worst-case 256 trees/cat)
+
+// Fixed byte-metadata layout:
+//   `lens_buf`: [0 .. 704) code-length scratch persisting across 1-byte streaming pauses
+//   `meta_buf`:
+//     [0 .. 256):       CMODE[0..NBLTYPESL) (2-bit literal context mode per literal block type)
+//     [256 .. 16640):   CMAPL[0 .. 64*NBLTYPESL) (literal context map, up to 16,384 B)
+//     [16640 .. 17664): CMAPD[0 .. 4*NBLTYPESD)  (distance context map, up to 1,024 B)
+//     [17664 .. 17702): 38-byte static-dictionary word transform buffer (WP-16)
+pub fixed int64:BROTLI_DEC_LENS_BYTES      = 704i64;
+pub fixed int64:BROTLI_META_CMODE_OFF      = 0i64;
+pub fixed int64:BROTLI_META_CMAPL_OFF      = 256i64;
+pub fixed int64:BROTLI_META_CMAPD_OFF      = 16640i64;
+pub fixed int64:BROTLI_META_DICT_OFF       = 17664i64;
+pub fixed int64:BROTLI_DEC_META_BYTES      = 17728i64;
+
+#[derive(Copy)]
+pub enum:BrotliDecPhase = {
+    StreamHeader;
+    MetaHeaderStart;
+    MetaLastEmpty;
+    MetaNibbles;
+    MetaSkipHeader;
+    MetaSkipLen;
+    MetaSkipAlign;
+    MetaSkipBody;
+    MetaMlen;
+    MetaUncompressedBit;
+    UncompressedCopy;
+    CompNbltypes;
+    CompBlkTypeTree;
+    CompBlkCountTree;
+    CompBlkInitCountSym;
+    CompBlkInitCountExtra;
+    CompDistParams;
+    CompLitCtxModes;
+    CompNtreesL;
+    CompCtxMapL;
+    CompNtreesD;
+    CompCtxMapD;
+    CompTrees;
+    CmdBegin;
+    CmdSwitchIac;
+    CmdReadIac;
+    CmdReadInsExtra;
+    CmdReadCopyExtra;
+    CmdInsertLits;
+    CmdCopyDistance;
+    MetaEnd;
+    Done;
+    Failed;
+};
+
+// Resumable 3-category block-type & block-count switch state (RFC 7932 §6 & §10).
+// `sub_phase`: 0 = read block-type code, 1 = read block-count code, 2 = read block-count extra bits.
+#[derive(Copy)]
+pub struct:BrotliBlockSwitch = {
+    int64:num_types;
+    int64:cur_type;
+    int64:prev_type;
+    int64:rem_count;
+    int64:pending_count_code;
+    int64:sub_phase;
+};
+
+// Plain #[derive(Copy)] Sans-I/O RFC 7932 Brotli streaming state machine.
+// Owns no `buffer` or `List` and embeds no large arrays so views into session
+// windows and scratch arenas pass inline without NITPICK-BORROW-015 or SROA blowup.
+#[derive(Copy)]
+pub struct:BrotliDecState = {
+    BrotliDecPhase:phase;
+    CmpStatus:last_err;
+    BrotliBitBuf:bb;
+    RingWindow:ring;
+    bool:window_ready;
+    int64:wbits;
+    int64:window_size;
+    uint8:p1;
+    uint8:p2;
+    int64[4]:dist_ring;
+
+    bool:is_last;
+    int64:mnibbles;
+    int64:mskipbytes;
+    int64:mlen;
+    int64:meta_produced;
+    int64:meta_rem;
+
+    int64:hdr_cat;
+    int64:hdr_idx;
+    int64:pending_code;
+    int64:npostfix;
+    int64:ndirect;
+    int64:dist_alphabet_size;
+    int64:ntrees_l;
+    int64:ntrees_d;
+    int64:lit_trees_off;
+    int64:iac_trees_off;
+    int64:dist_trees_off;
+
+    BrotliBlockSwitch:sw_lit;
+    BrotliBlockSwitch:sw_iac;
+    BrotliBlockSwitch:sw_dist;
+    BrotliPrefixReader:pref_reader;
+    BrotliContextMapReader:ctx_reader;
+
+    int64:cmd_ilen;
+    int64:cmd_clen;
+    int64:cmd_iextra;
+    int64:cmd_cextra;
+    bool:cmd_dist_zero;
+    bool:has_pending_lit;
+    uint8:pending_lit;
+};
+
+pub func:brotli_block_switch_init = BrotliBlockSwitch(int64:num_types,
+                                                      int64:initial_count) pure never fails {
+    pass BrotliBlockSwitch{
+        num_types: num_types,
+        cur_type: 0i64,
+        prev_type: 1i64,
+        rem_count: initial_count,
+        pending_count_code: 0i64,
+        sub_phase: 0i64
+    };
+};
+
+pub func:brotli_dec_init = BrotliDecState() pure never fails {
+    BrotliBlockSwitch:sw0 = raw brotli_block_switch_init(1i64, BROTLI_SINGLE_TYPE_BLEN);
+    // RFC 7932 §4: 4-last-distance ring initialized to 16, 15, 11, 4 (index 3 = last distance = 4).
+    int64[4]:dring = [16i64, 15i64, 11i64, 4i64];
+    pass BrotliDecState{
+        phase: BrotliDecPhase.StreamHeader,
+        last_err: CmpStatus.Ok,
+        bb: EMPTY_BROTLI_BITBUF,
+        ring: EMPTY_RING,
+        window_ready: false,
+        wbits: 0i64,
+        window_size: 0i64,
+        p1: 0u8,
+        p2: 0u8,
+        dist_ring: dring,
+        is_last: false,
+        mnibbles: 0i64,
+        mskipbytes: 0i64,
+        mlen: 0i64,
+        meta_produced: 0i64,
+        meta_rem: 0i64,
+        hdr_cat: 0i64,
+        hdr_idx: 0i64,
+        pending_code: 0i64,
+        npostfix: 0i64,
+        ndirect: 0i64,
+        dist_alphabet_size: 64i64,
+        ntrees_l: 1i64,
+        ntrees_d: 1i64,
+        lit_trees_off: BROTLI_DYNAMIC_TREES_OFF,
+        iac_trees_off: BROTLI_DYNAMIC_TREES_OFF + BROTLI_LIT_ENOUGH,
+        dist_trees_off: BROTLI_DYNAMIC_TREES_OFF + BROTLI_LIT_ENOUGH + BROTLI_IAC_ENOUGH,
+        sw_lit: sw0,
+        sw_iac: sw0,
+        sw_dist: sw0,
+        pref_reader: raw brotli_prefix_reader_init(256i64),
+        ctx_reader: raw brotli_ctx_map_reader_init(1i64, 64i64),
+        cmd_ilen: 0i64,
+        cmd_clen: 0i64,
+        cmd_iextra: 0i64,
+        cmd_cextra: 0i64,
+        cmd_dist_zero: false,
+        has_pending_lit: false,
+        pending_lit: 0u8
+    };
+};
+
+pub func:brotli_dec_reset = NIL(BrotliDecState->:st, uint8[]:window) never fails {
+    RingWindow:rw = st.ring;
+    bool:was_ready = st.window_ready;
+    <-st = raw brotli_dec_init();
+    if (was_ready && (window.len > 0i64)) {
+        discard(raw ring_reset(@rw, window));
+    }
+    pass NIL;
+};
+
+// RFC 7932 §9.1 atomic 1..7-bit WBITS parser (10..24; rejects 0010001 = 0x11 with ErrUnsupportedBrotliWindow).
+pub func:brotli_read_wbits = BrotliSymRead(BrotliBitBuf->:bb, fixed uint8[]:src,
+                                           int64->:pos) never fails {
+    drop brotli_bit_pull(bb, src, pos);
+    if (bb.avail < 1i64) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.NeedsMoreInput,
+            err: CmpStatus.Ok,
+            value: 0i64
+        };
+    }
+    if ((bb.bits & 1u64) == 0u64) {
+        bb.bits = bb.bits >> 1u64;
+        bb.avail = bb.avail - 1i64;
+        pass BrotliSymRead{ status: BrotliReadStatus.Ok, err: CmpStatus.Ok, value: 16i64 };
+    }
+    if (bb.avail < 4i64) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.NeedsMoreInput,
+            err: CmpStatus.Ok,
+            value: 0i64
+        };
+    }
+    int64:mid3 = ((bb.bits >> 1u64) & 7u64) =>! int64;
+    if (mid3 != 0i64) {
+        bb.bits = bb.bits >> 4u64;
+        bb.avail = bb.avail - 4i64;
+        pass BrotliSymRead{
+            status: BrotliReadStatus.Ok,
+            err: CmpStatus.Ok,
+            value: 17i64 + mid3
+        };
+    }
+    if (bb.avail < 7i64) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.NeedsMoreInput,
+            err: CmpStatus.Ok,
+            value: 0i64
+        };
+    }
+    int64:hi3 = ((bb.bits >> 4u64) & 7u64) =>! int64;
+    bb.bits = bb.bits >> 7u64;
+    bb.avail = bb.avail - 7i64;
+    if (hi3 == 1i64) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.ErrFailed,
+            err: CmpStatus.ErrUnsupportedBrotliWindow,
+            value: 0i64
+        };
+    }
+    int64:wb = is (hi3 == 0i64) : 17i64 : (8i64 + hi3);
+    pass BrotliSymRead{ status: BrotliReadStatus.Ok, err: CmpStatus.Ok, value: wb };
+};
+
+// Resumable RFC 7932 §6 block-switch command decoder for category `cat in 0..2`.
+// CVE-2026-111497 defense: a block switch when `num_types <= 1` immediately returns
+// `ErrFailed(ErrInvalidBlockType)` and never reports `NeedsMoreInput`.
+pub func:brotli_block_switch_step = BrotliSymRead(BrotliBlockSwitch->:sw, int64:cat,
+                                                  BrotliBitBuf->:bb, fixed uint8[]:src,
+                                                  int64->:pos, fixed uint32[]:tables) never fails {
+    if ((cat < 0i64) || (cat > 2i64) || (tables.len < BROTLI_CTXMAP_TAB_OFF)) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.ErrFailed,
+            err: CmpStatus.ErrInvalidHeader,
+            value: 0i64
+        };
+    }
+    if (sw.num_types <= 1i64) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.ErrFailed,
+            err: CmpStatus.ErrInvalidBlockType,
+            value: 0i64
+        };
+    }
+
+    int64:bt_off = BROTLI_BTYPE_TAB_OFF + cat * BROTLI_BLOCK_TYPE_ENOUGH;
+    int64:bl_off = BROTLI_BLEN_TAB_OFF + cat * BROTLI_BLOCK_COUNT_ENOUGH;
+
+    if (sw.sub_phase == 0i64) {
+        BrotliSymRead:tr = raw brotli_decode_symbol(
+            bb, src, pos, tables[bt_off...(bt_off + BROTLI_BLOCK_TYPE_ENOUGH)]
+        );
+        if (tr.status != BrotliReadStatus.Ok) { pass tr; }
+        int64:nxt = raw brotli_next_block_type(tr.value, sw.cur_type, sw.prev_type, sw.num_types);
+        if (nxt < 0i64) {
+            pass BrotliSymRead{
+                status: BrotliReadStatus.ErrFailed,
+                err: CmpStatus.ErrInvalidBlockType,
+                value: 0i64
+            };
+        }
+        sw.prev_type = sw.cur_type;
+        sw.cur_type = nxt;
+        sw.sub_phase = 1i64;
+    }
+
+    if (sw.sub_phase == 1i64) {
+        BrotliSymRead:cr = raw brotli_decode_symbol(
+            bb, src, pos, tables[bl_off...(bl_off + BROTLI_BLOCK_COUNT_ENOUGH)]
+        );
+        if (cr.status != BrotliReadStatus.Ok) { pass cr; }
+        if ((cr.value < 0i64) || (cr.value >= BROTLI_BLOCK_COUNT_SYMS)) {
+            pass BrotliSymRead{
+                status: BrotliReadStatus.ErrFailed,
+                err: CmpStatus.ErrInvalidHeader,
+                value: 0i64
+            };
+        }
+        sw.pending_count_code = cr.value;
+        sw.sub_phase = 2i64;
+    }
+
+    if (sw.sub_phase == 2i64) {
+        int64:ebits = raw brotli_block_count_extra(sw.pending_count_code);
+        int64:bbase = raw brotli_block_count_base(sw.pending_count_code);
+        if ((ebits < 0i64) || (bbase < 1i64)) {
+            pass BrotliSymRead{
+                status: BrotliReadStatus.ErrFailed,
+                err: CmpStatus.ErrInvalidHeader,
+                value: 0i64
+            };
+        }
+        BrotliSymRead:er = raw brotli_bit_read(bb, src, pos, ebits);
+        if (er.status != BrotliReadStatus.Ok) { pass er; }
+        sw.rem_count = bbase + er.value;
+        sw.pending_count_code = 0i64;
+        sw.sub_phase = 0i64;
+        pass BrotliSymRead{
+            status: BrotliReadStatus.Ok,
+            err: CmpStatus.Ok,
+            value: sw.cur_type
+        };
+    }
+
+    pass BrotliSymRead{
+        status: BrotliReadStatus.ErrFailed,
+        err: CmpStatus.ErrInvalidHeader,
+        value: 0i64
+    };
+};
+
+func:fail_brotli = NIL(BrotliDecState->:st, CmpStream->:stream, CmpStatus:err) never fails {
+    CmpStatus:actual = is (err != CmpStatus.Ok) : err : CmpStatus.ErrInvalidHeader;
+    st.phase = BrotliDecPhase.Failed;
+    st.last_err = actual;
+    stream.err = actual;
+    pass NIL;
+};
+
+// Hand back unread whole lookahead bytes loaded during THIS call (`<= *pos`).
+func:release_lookahead_bytes = NIL(BrotliBitBuf->:bb, int64->:pos) never fails {
+    if ((bb.avail < 8i64) || (<-pos <= 0i64)) { pass NIL; }
+    int64:can_return = bb.avail >> 3i64;
+    if (can_return > <-pos) { can_return = <-pos; }
+    if (can_return > 0i64) {
+        <-pos = <-pos - can_return;
+        int64:keep = bb.avail - (can_return << 3i64);
+        bb.avail = keep;
+        if (keep <= 0i64) {
+            bb.bits = 0u64;
+        } else {
+            bb.bits = bb.bits & ((1u64 << (keep =>! uint64)) - 1u64);
+        }
+    }
+    pass NIL;
+};
+
+// Bytes of `src` irrevocably consumed so far (excluding whole lookahead bytes in `bb`).
+func:logical_consumed_in = int64(BrotliBitBuf:bb, int64:in_pos) pure never fails {
+    if ((bb.avail < 8i64) || (in_pos <= 0i64)) { pass in_pos; }
+    int64:can_return = bb.avail >> 3i64;
+    if (can_return > in_pos) { can_return = in_pos; }
+    pass (in_pos - can_return);
+};
+
+func:charge_input_progress = bool(BrotliDecState->:st, CmpStream->:stream,
+                                  CompressLimits:lim, TickBudget->:ticks,
+                                  int64:in_pos, int64->:committed_in,
+                                  int64:entries) never fails {
+    int64:safe_in = raw logical_consumed_in(st.bb, in_pos);
+    int64:delta_in = is (safe_in > <-committed_in) : (safe_in - <-committed_in) : 0i64;
+    if ((delta_in == 0i64) && (entries == 0i64)) { pass true; }
+    CmpStatus:cerr = raw cmp_advance(stream, lim, ticks, delta_in, 0i64, entries);
+    if (cerr != CmpStatus.Ok) {
+        drop fail_brotli(st, stream, cerr);
+        pass false;
+    }
+    <-committed_in = <-committed_in + delta_in;
+    pass true;
+};
+
+func:tree_array_count = int64(BrotliDecState:st, int64:cat) pure never fails {
+    if (cat == 0i64) { pass st.ntrees_l; }
+    if (cat == 1i64) { pass st.sw_iac.num_types; }
+    pass st.ntrees_d;
+};
+
+func:tree_array_alpha = int64(BrotliDecState:st, int64:cat) pure never fails {
+    if (cat == 0i64) { pass BROTLI_LIT_SYMS; }
+    if (cat == 1i64) { pass BROTLI_IAC_SYMS; }
+    pass st.dist_alphabet_size;
+};
+
+func:tree_array_stride = int64(int64:cat) pure never fails {
+    if (cat == 0i64) { pass BROTLI_LIT_ENOUGH; }
+    if (cat == 1i64) { pass BROTLI_IAC_ENOUGH; }
+    pass BROTLI_DIST_ENOUGH;
+};
+
+func:tree_array_base = int64(BrotliDecState:st, int64:cat) pure never fails {
+    if (cat == 0i64) { pass st.lit_trees_off; }
+    if (cat == 1i64) { pass st.iac_trees_off; }
+    pass st.dist_trees_off;
+};
+
+// Core Sans-I/O Brotli decoder step supporting both RingWindow (`contiguous == false`)
+// and zero-window contiguous (`contiguous == true`, where `dst` holds the full output) modes.
+func:brotli_dec_step_core = StepOutcome(BrotliDecState->:st, CmpStream->:stream,
+                                        CompressLimits:lim, TickBudget->:ticks,
+                                        fixed uint8[]:src, uint8[]:window,
+                                        uint32[]:tables, uint8[]:lens_buf,
+                                        uint8[]:meta_buf, uint8[]:dst,
+                                        FlushMode:flush, bool:contiguous) never fails {
+    if (stream.err != CmpStatus.Ok) {
+        st.last_err = stream.err;
+        st.phase = BrotliDecPhase.Failed;
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (st.phase == BrotliDecPhase.Failed) {
+        CmpStatus:sticky = is (st.last_err != CmpStatus.Ok) : st.last_err : CmpStatus.ErrInvalidHeader;
+        stream.err = sticky;
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: sticky,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (flush == FlushMode.SyncFlush) {
+        drop fail_brotli(st, stream, CmpStatus.ErrInvalidFlush);
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (st.phase == BrotliDecPhase.Done) {
+        pass StepOutcome{
+            status: StepStatus.StreamDone, err: CmpStatus.Ok,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if ((tables.len < BROTLI_MIN_TABLE_WORDS)
+        || (lens_buf.len < BROTLI_DEC_LENS_BYTES)
+        || (meta_buf.len < BROTLI_DEC_META_BYTES)) {
+        drop fail_brotli(st, stream, CmpStatus.ErrInvalidHeader);
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+
+    int64:in_pos = 0i64;
+    int64:committed_in = 0i64;
+    int64:out_pos = 0i64;
+    int64:cmds_this_step = 0i64;
+    StepStatus:stop_status = StepStatus.NeedsMoreInput;
+
+    // Strict finite iteration ceiling per step call: covers header transitions,
+    // up to 774 tree headers, and up to 65,536 commands + literals in one step.
+    int64:max_iters = src.len * 16i64 + dst.len * 4i64 + 70000i64;
+    int64:iter = 0i64;
+
+    fsm: while (iter < max_iters) decreases (max_iters - iter) {
+        iter = iter + 1i64;
+        pick (st.phase) {
+            (BrotliDecPhase.StreamHeader) {
+                BrotliSymRead:wr = raw brotli_read_wbits(@st.bb, src, @in_pos);
+                if (wr.status == BrotliReadStatus.NeedsMoreInput) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if (wr.status != BrotliReadStatus.Ok) {
+                    drop fail_brotli(st, stream, wr.err);
+                    break fsm;
+                }
+                int64:wb = wr.value;
+                if ((wb < BROTLI_MIN_WBITS) || (wb > BROTLI_MAX_WBITS)) {
+                    drop fail_brotli(st, stream, CmpStatus.ErrUnsupportedBrotliWindow);
+                    break fsm;
+                }
+                int64:req_win = 1i64 << wb;
+                if ((lim.max_window_bytes > 0i64) && (req_win > lim.max_window_bytes)) {
+                    drop fail_brotli(st, stream, CmpStatus.ErrWindowLimitExceeded);
+                    break fsm;
+                }
+                if (!contiguous) {
+                    if (window.len < req_win) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrWindowLimitExceeded);
+                        break fsm;
+                    }
+                    CmpStatus:rerr = raw ring_init(@st.ring, window[0i64...req_win], 0i64, req_win);
+                    if (rerr != CmpStatus.Ok) {
+                        drop fail_brotli(st, stream, rerr);
+                        break fsm;
+                    }
+                    st.window_ready = true;
+                }
+                st.wbits = wb;
+                st.window_size = req_win - 16i64;
+                st.phase = BrotliDecPhase.MetaHeaderStart;
+            },
+
+            (BrotliDecPhase.MetaHeaderStart) {
+                BrotliSymRead:ir = raw brotli_bit_read(@st.bb, src, @in_pos, 1i64);
+                if (ir.status != BrotliReadStatus.Ok) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                st.is_last = (ir.value == 1i64);
+                st.phase = is (st.is_last)
+                    : BrotliDecPhase.MetaLastEmpty
+                    : BrotliDecPhase.MetaNibbles;
+            },
+
+            (BrotliDecPhase.MetaLastEmpty) {
+                BrotliSymRead:er = raw brotli_bit_read(@st.bb, src, @in_pos, 1i64);
+                if (er.status != BrotliReadStatus.Ok) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if (er.value == 1i64) {
+                    CmpStatus:aerr = raw brotli_bit_align_zero(@st.bb);
+                    if (aerr != CmpStatus.Ok) {
+                        drop fail_brotli(st, stream, aerr);
+                        break fsm;
+                    }
+                    drop release_lookahead_bytes(@st.bb, @in_pos);
+                    st.bb = EMPTY_BROTLI_BITBUF;
+                    st.phase = BrotliDecPhase.Done;
+                    stop_status = StepStatus.StreamDone;
+                    break fsm;
+                }
+                st.phase = BrotliDecPhase.MetaNibbles;
+            },
+
+            (BrotliDecPhase.MetaNibbles) {
+                BrotliSymRead:nr = raw brotli_bit_read(@st.bb, src, @in_pos, 2i64);
+                if (nr.status != BrotliReadStatus.Ok) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if (nr.value == 3i64) {
+                    st.mnibbles = 0i64;
+                    st.phase = BrotliDecPhase.MetaSkipHeader;
+                } else {
+                    st.mnibbles = nr.value + 4i64;
+                    st.phase = BrotliDecPhase.MetaMlen;
+                }
+            },
+
+            (BrotliDecPhase.MetaSkipHeader) {
+                BrotliSymRead:sr = raw brotli_bit_read(@st.bb, src, @in_pos, 3i64);
+                if (sr.status != BrotliReadStatus.Ok) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if ((sr.value & 1i64) != 0i64) {
+                    drop fail_brotli(st, stream, CmpStatus.ErrInvalidHeader);
+                    break fsm;
+                }
+                st.mskipbytes = (sr.value >> 1i64) & 3i64;
+                if (st.mskipbytes == 0i64) {
+                    st.meta_rem = 0i64;
+                    st.phase = BrotliDecPhase.MetaSkipAlign;
+                } else {
+                    st.phase = BrotliDecPhase.MetaSkipLen;
+                }
+            },
+
+            (BrotliDecPhase.MetaSkipLen) {
+                int64:nbits = st.mskipbytes * 8i64;
+                BrotliSymRead:lr = raw brotli_bit_read(@st.bb, src, @in_pos, nbits);
+                if (lr.status != BrotliReadStatus.Ok) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if ((st.mskipbytes > 1i64)
+                    && ((lr.value >> ((st.mskipbytes - 1i64) * 8i64)) == 0i64)) {
+                    drop fail_brotli(st, stream, CmpStatus.ErrInvalidHeader);
+                    break fsm;
+                }
+                st.meta_rem = lr.value + 1i64;
+                st.phase = BrotliDecPhase.MetaSkipAlign;
+            },
+
+            (BrotliDecPhase.MetaSkipAlign) {
+                CmpStatus:aerr = raw brotli_bit_align_zero(@st.bb);
+                if (aerr != CmpStatus.Ok) {
+                    drop fail_brotli(st, stream, aerr);
+                    break fsm;
+                }
+                drop release_lookahead_bytes(@st.bb, @in_pos);
+                if (st.bb.avail != 0i64) {
+                    drop fail_brotli(st, stream, CmpStatus.ErrInvalidHeader);
+                    break fsm;
+                }
+                if (!(raw charge_input_progress(st, stream, lim, ticks, in_pos, @committed_in, 0i64))) {
+                    break fsm;
+                }
+                st.phase = BrotliDecPhase.MetaSkipBody;
+            },
+
+            (BrotliDecPhase.MetaSkipBody) {
+                if (st.meta_rem > 0i64) {
+                    int64:avail_in = src.len - in_pos;
+                    if (avail_in <= 0i64) {
+                        if (flush == FlushMode.Finish) {
+                            drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                        } else {
+                            stop_status = StepStatus.NeedsMoreInput;
+                        }
+                        break fsm;
+                    }
+                    int64:take = is (st.meta_rem < avail_in) : st.meta_rem : avail_in;
+                    in_pos = in_pos + take;
+                    if (!(raw charge_input_progress(st, stream, lim, ticks, in_pos, @committed_in, 0i64))) {
+                        break fsm;
+                    }
+                    st.meta_rem = st.meta_rem - take;
+                }
+                if (st.meta_rem == 0i64) {
+                    if (st.is_last) {
+                        st.phase = BrotliDecPhase.Done;
+                        stop_status = StepStatus.StreamDone;
+                        break fsm;
+                    }
+                    st.phase = BrotliDecPhase.MetaHeaderStart;
+                }
+            },
+
+            (BrotliDecPhase.MetaMlen) {
+                int64:nbits = st.mnibbles * 4i64;
+                BrotliSymRead:mr = raw brotli_bit_read(@st.bb, src, @in_pos, nbits);
+                if (mr.status != BrotliReadStatus.Ok) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if ((st.mnibbles > 4i64)
+                    && ((mr.value >> ((st.mnibbles - 1i64) * 4i64)) == 0i64)) {
+                    drop fail_brotli(st, stream, CmpStatus.ErrInvalidHeader);
+                    break fsm;
+                }
+                st.mlen = mr.value + 1i64;
+                st.meta_produced = 0i64;
+                if (st.mlen > lim.max_output_bytes - stream.total_out) {
+                    drop fail_brotli(st, stream, CmpStatus.ErrOutputLimitExceeded);
+                    break fsm;
+                }
+                if (!st.is_last) {
+                    st.phase = BrotliDecPhase.MetaUncompressedBit;
+                } else {
+                    st.hdr_cat = 0i64;
+                    st.phase = BrotliDecPhase.CompNbltypes;
+                }
+            },
+
+            (BrotliDecPhase.MetaUncompressedBit) {
+                BrotliSymRead:ur = raw brotli_bit_read(@st.bb, src, @in_pos, 1i64);
+                if (ur.status != BrotliReadStatus.Ok) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if (ur.value == 1i64) {
+                    CmpStatus:aerr = raw brotli_bit_align_zero(@st.bb);
+                    if (aerr != CmpStatus.Ok) {
+                        drop fail_brotli(st, stream, aerr);
+                        break fsm;
+                    }
+                    drop release_lookahead_bytes(@st.bb, @in_pos);
+                    if (st.bb.avail != 0i64) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrInvalidHeader);
+                        break fsm;
+                    }
+                    if (!(raw charge_input_progress(st, stream, lim, ticks, in_pos, @committed_in, 0i64))) {
+                        break fsm;
+                    }
+                    st.meta_rem = st.mlen;
+                    st.phase = BrotliDecPhase.UncompressedCopy;
+                } else {
+                    st.hdr_cat = 0i64;
+                    st.phase = BrotliDecPhase.CompNbltypes;
+                }
+            },
+
+            (BrotliDecPhase.UncompressedCopy) {
+                if (st.meta_rem > 0i64) {
+                    if (out_pos >= dst.len) {
+                        stop_status = StepStatus.HasMoreOutput;
+                        break fsm;
+                    }
+                    int64:avail_in = src.len - in_pos;
+                    if (avail_in <= 0i64) {
+                        if (flush == FlushMode.Finish) {
+                            drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                        } else {
+                            stop_status = StepStatus.NeedsMoreInput;
+                        }
+                        break fsm;
+                    }
+                    int64:avail_out = dst.len - out_pos;
+                    int64:take = st.meta_rem;
+                    if (avail_in < take) { take = avail_in; }
+                    if (avail_out < take) { take = avail_out; }
+
+                    int64:delta_in = (in_pos - committed_in) + take;
+                    CmpStatus:cerr = raw cmp_advance(stream, lim, ticks, delta_in, take, 0i64);
+                    if (cerr != CmpStatus.Ok) {
+                        drop fail_brotli(st, stream, cerr);
+                        break fsm;
+                    }
+                    committed_in = in_pos + take;
+
+                    int64:k = 0i64;
+                    while (k < take) decreases (take - k) {
+                        dst[out_pos + k] = src[in_pos + k];
+                        k = k + 1i64;
+                    }
+                    if (!contiguous) {
+                        int64:req_win = 1i64 << st.wbits;
+                        CmpStatus:werr = raw ring_append(
+                            @st.ring, window[0i64...req_win], src[in_pos...(in_pos + take)]
+                        );
+                        if (werr != CmpStatus.Ok) {
+                            drop fail_brotli(st, stream, werr);
+                            break fsm;
+                        }
+                        stream.window_used = st.ring.window_have;
+                    }
+                    if (take == 1i64) {
+                        st.p2 = st.p1;
+                        st.p1 = src[in_pos];
+                    } else {
+                        st.p2 = src[in_pos + take - 2i64];
+                        st.p1 = src[in_pos + take - 1i64];
+                    }
+
+                    in_pos = in_pos + take;
+                    out_pos = out_pos + take;
+                    st.meta_rem = st.meta_rem - take;
+                    st.meta_produced = st.meta_produced + take;
+                }
+                if (st.meta_rem == 0i64) {
+                    st.phase = BrotliDecPhase.MetaHeaderStart;
+                }
+            },
+
+            (BrotliDecPhase.CompNbltypes) {
+                BrotliSymRead:nr = raw brotli_read_varlen_uint8(@st.bb, src, @in_pos);
+                if (nr.status == BrotliReadStatus.NeedsMoreInput) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if (nr.status != BrotliReadStatus.Ok) {
+                    drop fail_brotli(st, stream, nr.err);
+                    break fsm;
+                }
+                int64:cat = st.hdr_cat;
+                if ((cat < 0i64) || (cat > 2i64)) {
+                    drop fail_brotli(st, stream, CmpStatus.ErrInvalidHeader);
+                    break fsm;
+                }
+                int64:nbt = nr.value;
+                BrotliBlockSwitch:sw_new = raw brotli_block_switch_init(nbt, BROTLI_SINGLE_TYPE_BLEN);
+                if (cat == 0i64) {
+                    st.sw_lit = sw_new;
+                } else if (cat == 1i64) {
+                    st.sw_iac = sw_new;
+                } else {
+                    st.sw_dist = sw_new;
+                }
+                if (nbt == 1i64) {
+                    if (cat < 2i64) {
+                        st.hdr_cat = cat + 1i64;
+                    } else {
+                        st.phase = BrotliDecPhase.CompDistParams;
+                    }
+                } else {
+                    st.pref_reader = raw brotli_prefix_reader_init(nbt + 2i64);
+                    st.phase = BrotliDecPhase.CompBlkTypeTree;
+                }
+            },
+
+            (BrotliDecPhase.CompBlkTypeTree) {
+                int64:cat = st.hdr_cat;
+                if ((cat < 0i64) || (cat > 2i64)) {
+                    drop fail_brotli(st, stream, CmpStatus.ErrInvalidHeader);
+                    break fsm;
+                }
+                int64:off = BROTLI_BTYPE_TAB_OFF + cat * BROTLI_BLOCK_TYPE_ENOUGH;
+                BrotliReadStatus:pst = raw brotli_prefix_reader_step(
+                    @st.pref_reader, @st.bb, src, @in_pos,
+                    lens_buf[0i64...BROTLI_IAC_SYMS],
+                    tables[off...(off + BROTLI_BLOCK_TYPE_ENOUGH)]
+                );
+                if (pst == BrotliReadStatus.NeedsMoreInput) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if (pst != BrotliReadStatus.Ok) {
+                    drop fail_brotli(st, stream, st.pref_reader.err);
+                    break fsm;
+                }
+                if (!(raw charge_input_progress(
+                    st, stream, lim, ticks, in_pos, @committed_in, st.pref_reader.meta.entries_used
+                ))) {
+                    break fsm;
+                }
+                st.pref_reader = raw brotli_prefix_reader_init(BROTLI_BLOCK_COUNT_SYMS);
+                st.phase = BrotliDecPhase.CompBlkCountTree;
+            },
+
+            (BrotliDecPhase.CompBlkCountTree) {
+                int64:cat = st.hdr_cat;
+                if ((cat < 0i64) || (cat > 2i64)) {
+                    drop fail_brotli(st, stream, CmpStatus.ErrInvalidHeader);
+                    break fsm;
+                }
+                int64:off = BROTLI_BLEN_TAB_OFF + cat * BROTLI_BLOCK_COUNT_ENOUGH;
+                BrotliReadStatus:pst = raw brotli_prefix_reader_step(
+                    @st.pref_reader, @st.bb, src, @in_pos,
+                    lens_buf[0i64...BROTLI_IAC_SYMS],
+                    tables[off...(off + BROTLI_BLOCK_COUNT_ENOUGH)]
+                );
+                if (pst == BrotliReadStatus.NeedsMoreInput) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if (pst != BrotliReadStatus.Ok) {
+                    drop fail_brotli(st, stream, st.pref_reader.err);
+                    break fsm;
+                }
+                if (!(raw charge_input_progress(
+                    st, stream, lim, ticks, in_pos, @committed_in, st.pref_reader.meta.entries_used
+                ))) {
+                    break fsm;
+                }
+                st.phase = BrotliDecPhase.CompBlkInitCountSym;
+            },
+
+            (BrotliDecPhase.CompBlkInitCountSym) {
+                int64:cat = st.hdr_cat;
+                if ((cat < 0i64) || (cat > 2i64)) {
+                    drop fail_brotli(st, stream, CmpStatus.ErrInvalidHeader);
+                    break fsm;
+                }
+                int64:off = BROTLI_BLEN_TAB_OFF + cat * BROTLI_BLOCK_COUNT_ENOUGH;
+                BrotliSymRead:cr = raw brotli_decode_symbol(
+                    @st.bb, src, @in_pos, tables[off...(off + BROTLI_BLOCK_COUNT_ENOUGH)]
+                );
+                if (cr.status == BrotliReadStatus.NeedsMoreInput) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if (cr.status != BrotliReadStatus.Ok) {
+                    drop fail_brotli(st, stream, cr.err);
+                    break fsm;
+                }
+                st.pending_code = cr.value;
+                st.phase = BrotliDecPhase.CompBlkInitCountExtra;
+            },
+
+            (BrotliDecPhase.CompBlkInitCountExtra) {
+                int64:cat = st.hdr_cat;
+                int64:ebits = raw brotli_block_count_extra(st.pending_code);
+                int64:bbase = raw brotli_block_count_base(st.pending_code);
+                if ((cat < 0i64) || (cat > 2i64) || (ebits < 0i64) || (bbase < 1i64)) {
+                    drop fail_brotli(st, stream, CmpStatus.ErrInvalidHeader);
+                    break fsm;
+                }
+                BrotliSymRead:er = raw brotli_bit_read(@st.bb, src, @in_pos, ebits);
+                if (er.status != BrotliReadStatus.Ok) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                int64:init_cnt = bbase + er.value;
+                if (cat == 0i64) {
+                    st.sw_lit.rem_count = init_cnt;
+                } else if (cat == 1i64) {
+                    st.sw_iac.rem_count = init_cnt;
+                } else {
+                    st.sw_dist.rem_count = init_cnt;
+                }
+                if (cat < 2i64) {
+                    st.hdr_cat = cat + 1i64;
+                    st.phase = BrotliDecPhase.CompNbltypes;
+                } else {
+                    st.phase = BrotliDecPhase.CompDistParams;
+                }
+            },
+
+            (BrotliDecPhase.CompDistParams) {
+                BrotliSymRead:dr = raw brotli_bit_read(@st.bb, src, @in_pos, 6i64);
+                if (dr.status != BrotliReadStatus.Ok) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                st.npostfix = dr.value & 3i64;
+                st.ndirect = ((dr.value >> 2i64) & 15i64) << st.npostfix;
+                st.dist_alphabet_size = raw brotli_distance_alphabet_size(st.npostfix, st.ndirect);
+                st.hdr_idx = 0i64;
+                st.phase = BrotliDecPhase.CompLitCtxModes;
+            },
+
+            (BrotliDecPhase.CompLitCtxModes) {
+                int64:nbt_l = st.sw_lit.num_types;
+                bool:need_more = false;
+                while (st.hdr_idx < nbt_l) decreases (nbt_l - st.hdr_idx) {
+                    BrotliSymRead:mr = raw brotli_bit_read(@st.bb, src, @in_pos, 2i64);
+                    if (mr.status != BrotliReadStatus.Ok) {
+                        need_more = true;
+                        break;
+                    }
+                    int64: dst_i = BROTLI_META_CMODE_OFF + st.hdr_idx;
+                    if ((dst_i >= BROTLI_META_CMODE_OFF) && (dst_i < BROTLI_META_CMAPL_OFF)) {
+                        meta_buf[dst_i] = mr.value =>! uint8;
+                    }
+                    st.hdr_idx = st.hdr_idx + 1i64;
+                }
+                if (need_more) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                st.phase = BrotliDecPhase.CompNtreesL;
+            },
+
+            (BrotliDecPhase.CompNtreesL) {
+                BrotliSymRead:nr = raw brotli_read_varlen_uint8(@st.bb, src, @in_pos);
+                if (nr.status != BrotliReadStatus.Ok) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                st.ntrees_l = nr.value;
+                int64:map_sz = 64i64 * st.sw_lit.num_types;
+                st.ctx_reader = raw brotli_meta_ctx_map_init(
+                    st.ntrees_l, map_sz,
+                    meta_buf[BROTLI_META_CMAPL_OFF...(BROTLI_META_CMAPL_OFF + map_sz)]
+                );
+                st.phase = BrotliDecPhase.CompCtxMapL;
+            },
+
+            (BrotliDecPhase.CompCtxMapL) {
+                int64:map_sz = 64i64 * st.sw_lit.num_types;
+                BrotliReadStatus:cst = raw brotli_ctx_map_reader_step(
+                    @st.ctx_reader, @st.bb, src, @in_pos,
+                    tables[BROTLI_CTXMAP_TAB_OFF...(BROTLI_CTXMAP_TAB_OFF + BROTLI_CTX_MAP_ENOUGH)],
+                    lens_buf[0i64...BROTLI_IAC_SYMS],
+                    meta_buf[BROTLI_META_CMAPL_OFF...(BROTLI_META_CMAPL_OFF + map_sz)]
+                );
+                if (cst == BrotliReadStatus.NeedsMoreInput) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if (cst != BrotliReadStatus.Ok) {
+                    drop fail_brotli(st, stream, st.ctx_reader.err);
+                    break fsm;
+                }
+                int64:ents = is (st.ntrees_l >= 2i64) : st.ctx_reader.tree_reader.meta.entries_used : 0i64;
+                if (!(raw charge_input_progress(st, stream, lim, ticks, in_pos, @committed_in, ents))) {
+                    break fsm;
+                }
+                st.phase = BrotliDecPhase.CompNtreesD;
+            },
+
+            (BrotliDecPhase.CompNtreesD) {
+                BrotliSymRead:nr = raw brotli_read_varlen_uint8(@st.bb, src, @in_pos);
+                if (nr.status != BrotliReadStatus.Ok) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                st.ntrees_d = nr.value;
+                int64:map_sz = 4i64 * st.sw_dist.num_types;
+                st.ctx_reader = raw brotli_meta_ctx_map_init(
+                    st.ntrees_d, map_sz,
+                    meta_buf[BROTLI_META_CMAPD_OFF...(BROTLI_META_CMAPD_OFF + map_sz)]
+                );
+                st.phase = BrotliDecPhase.CompCtxMapD;
+            },
+
+            (BrotliDecPhase.CompCtxMapD) {
+                int64:map_sz = 4i64 * st.sw_dist.num_types;
+                BrotliReadStatus:cst = raw brotli_ctx_map_reader_step(
+                    @st.ctx_reader, @st.bb, src, @in_pos,
+                    tables[BROTLI_CTXMAP_TAB_OFF...(BROTLI_CTXMAP_TAB_OFF + BROTLI_CTX_MAP_ENOUGH)],
+                    lens_buf[0i64...BROTLI_IAC_SYMS],
+                    meta_buf[BROTLI_META_CMAPD_OFF...(BROTLI_META_CMAPD_OFF + map_sz)]
+                );
+                if (cst == BrotliReadStatus.NeedsMoreInput) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if (cst != BrotliReadStatus.Ok) {
+                    drop fail_brotli(st, stream, st.ctx_reader.err);
+                    break fsm;
+                }
+                int64:ents = is (st.ntrees_d >= 2i64) : st.ctx_reader.tree_reader.meta.entries_used : 0i64;
+                if (!(raw charge_input_progress(st, stream, lim, ticks, in_pos, @committed_in, ents))) {
+                    break fsm;
+                }
+
+                st.lit_trees_off = BROTLI_DYNAMIC_TREES_OFF;
+                st.iac_trees_off = st.lit_trees_off + st.ntrees_l * BROTLI_LIT_ENOUGH;
+                st.dist_trees_off = st.iac_trees_off + st.sw_iac.num_types * BROTLI_IAC_ENOUGH;
+                int64:needed_words = st.dist_trees_off + st.ntrees_d * BROTLI_DIST_ENOUGH;
+                if (tables.len < needed_words) {
+                    drop fail_brotli(st, stream, CmpStatus.ErrInvalidHeader);
+                    break fsm;
+                }
+
+                st.hdr_cat = 0i64;
+                st.hdr_idx = 0i64;
+                st.pref_reader = raw brotli_prefix_reader_init(BROTLI_LIT_SYMS);
+                st.phase = BrotliDecPhase.CompTrees;
+            },
+
+            (BrotliDecPhase.CompTrees) {
+                int64:cat = st.hdr_cat;
+                int64:cnt = raw tree_array_count(<-st, cat);
+                int64:stride = raw tree_array_stride(cat);
+                int64:tbase = (raw tree_array_base(<-st, cat)) + st.hdr_idx * stride;
+                if ((tbase < 0i64) || (tbase > tables.len - stride)) {
+                    drop fail_brotli(st, stream, CmpStatus.ErrInvalidHeader);
+                    break fsm;
+                }
+                BrotliReadStatus:pst = raw brotli_prefix_reader_step(
+                    @st.pref_reader, @st.bb, src, @in_pos,
+                    lens_buf[0i64...BROTLI_IAC_SYMS],
+                    tables[tbase...(tbase + stride)]
+                );
+                if (pst == BrotliReadStatus.NeedsMoreInput) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if (pst != BrotliReadStatus.Ok) {
+                    drop fail_brotli(st, stream, st.pref_reader.err);
+                    break fsm;
+                }
+                if (!(raw charge_input_progress(
+                    st, stream, lim, ticks, in_pos, @committed_in, st.pref_reader.meta.entries_used
+                ))) {
+                    break fsm;
+                }
+
+                st.hdr_idx = st.hdr_idx + 1i64;
+                if (st.hdr_idx < cnt) {
+                    st.pref_reader = raw brotli_prefix_reader_init(raw tree_array_alpha(<-st, cat));
+                } else {
+                    if (cat < 2i64) {
+                        int64:ncat = cat + 1i64;
+                        st.hdr_cat = ncat;
+                        st.hdr_idx = 0i64;
+                        st.pref_reader = raw brotli_prefix_reader_init(raw tree_array_alpha(<-st, ncat));
+                    } else {
+                        st.phase = BrotliDecPhase.CmdBegin;
+                    }
+                }
+            },
+
+            (BrotliDecPhase.CmdBegin) {
+                if (cmds_this_step >= BROTLI_MAX_CMDS_PER_STEP) {
+                    stop_status = StepStatus.HasMoreOutput;
+                    break fsm;
+                }
+                if (!(raw charge_input_progress(st, stream, lim, ticks, in_pos, @committed_in, 1i64))) {
+                    break fsm;
+                }
+                cmds_this_step = cmds_this_step + 1i64;
+                st.phase = is (st.sw_iac.rem_count == 0i64)
+                    : BrotliDecPhase.CmdSwitchIac
+                    : BrotliDecPhase.CmdReadIac;
+            },
+
+            (BrotliDecPhase.CmdSwitchIac) {
+                BrotliSymRead:swr = raw brotli_block_switch_step(
+                    @st.sw_iac, BROTLI_CAT_IAC, @st.bb, src, @in_pos, tables
+                );
+                if (swr.status == BrotliReadStatus.NeedsMoreInput) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if (swr.status != BrotliReadStatus.Ok) {
+                    drop fail_brotli(st, stream, swr.err);
+                    break fsm;
+                }
+                st.phase = BrotliDecPhase.CmdReadIac;
+            },
+
+            (BrotliDecPhase.CmdReadIac) {
+                int64:bt_i = st.sw_iac.cur_type;
+                int64:off = st.iac_trees_off + bt_i * BROTLI_IAC_ENOUGH;
+                if ((off < 0i64) || (off > tables.len - BROTLI_IAC_ENOUGH)) {
+                    drop fail_brotli(st, stream, CmpStatus.ErrInvalidHeader);
+                    break fsm;
+                }
+                BrotliSymRead:cr = raw brotli_decode_symbol(
+                    @st.bb, src, @in_pos, tables[off...(off + BROTLI_IAC_ENOUGH)]
+                );
+                if (cr.status == BrotliReadStatus.NeedsMoreInput) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if (cr.status != BrotliReadStatus.Ok) {
+                    drop fail_brotli(st, stream, cr.err);
+                    break fsm;
+                }
+                st.sw_iac.rem_count = st.sw_iac.rem_count - 1i64;
+                BrotliIacEntry:iac = raw brotli_lookup_iac(cr.value);
+                st.cmd_ilen = iac.insert_base;
+                st.cmd_clen = iac.copy_base;
+                st.cmd_iextra = iac.insert_extra;
+                st.cmd_cextra = iac.copy_extra;
+                st.cmd_dist_zero = iac.dist_code_zero;
+                st.phase = BrotliDecPhase.CmdReadInsExtra;
+            },
+
+            (BrotliDecPhase.CmdReadInsExtra) {
+                if (st.cmd_iextra > 0i64) {
+                    BrotliSymRead:er = raw brotli_bit_read(@st.bb, src, @in_pos, st.cmd_iextra);
+                    if (er.status != BrotliReadStatus.Ok) {
+                        if (flush == FlushMode.Finish) {
+                            drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                        } else {
+                            stop_status = StepStatus.NeedsMoreInput;
+                        }
+                        break fsm;
+                    }
+                    st.cmd_ilen = st.cmd_ilen + er.value;
+                    st.cmd_iextra = 0i64;
+                }
+                if (st.cmd_ilen > st.mlen - st.meta_produced) {
+                    drop fail_brotli(st, stream, CmpStatus.ErrBlockSizeExceeded);
+                    break fsm;
+                }
+                st.phase = BrotliDecPhase.CmdReadCopyExtra;
+            },
+
+            (BrotliDecPhase.CmdReadCopyExtra) {
+                if (st.cmd_cextra > 0i64) {
+                    BrotliSymRead:er = raw brotli_bit_read(@st.bb, src, @in_pos, st.cmd_cextra);
+                    if (er.status != BrotliReadStatus.Ok) {
+                        if (flush == FlushMode.Finish) {
+                            drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                        } else {
+                            stop_status = StepStatus.NeedsMoreInput;
+                        }
+                        break fsm;
+                    }
+                    st.cmd_clen = st.cmd_clen + er.value;
+                    st.cmd_cextra = 0i64;
+                }
+                st.phase = BrotliDecPhase.CmdInsertLits;
+            },
+
+            (BrotliDecPhase.CmdInsertLits) {
+                if (st.has_pending_lit) {
+                    if (out_pos >= dst.len) {
+                        stop_status = StepStatus.HasMoreOutput;
+                        break fsm;
+                    }
+                    int64:safe_in0 = raw logical_consumed_in(st.bb, in_pos);
+                    int64:delta_in = is (safe_in0 > committed_in) : (safe_in0 - committed_in) : 0i64;
+                    CmpStatus:cerr = raw cmp_advance(stream, lim, ticks, delta_in, 1i64, 0i64);
+                    if (cerr != CmpStatus.Ok) {
+                        drop fail_brotli(st, stream, cerr);
+                        break fsm;
+                    }
+                    committed_in = committed_in + delta_in;
+
+                    uint8:bval = st.pending_lit;
+                    dst[out_pos] = bval;
+                    if (!contiguous) {
+                        uint8[1]:one = [bval];
+                        int64:req_win = 1i64 << st.wbits;
+                        CmpStatus:werr = raw ring_append(
+                            @st.ring, window[0i64...req_win], one[0i64...1i64]
+                        );
+                        if (werr != CmpStatus.Ok) {
+                            drop fail_brotli(st, stream, werr);
+                            break fsm;
+                        }
+                        stream.window_used = st.ring.window_have;
+                    }
+                    st.p2 = st.p1;
+                    st.p1 = bval;
+                    out_pos = out_pos + 1i64;
+                    st.meta_produced = st.meta_produced + 1i64;
+                    st.cmd_ilen = st.cmd_ilen - 1i64;
+                    st.has_pending_lit = false;
+                }
+
+                bool:paused = false;
+                while (st.cmd_ilen > 0i64) decreases st.cmd_ilen {
+                    if (st.sw_lit.rem_count == 0i64) {
+                        BrotliSymRead:swr = raw brotli_block_switch_step(
+                            @st.sw_lit, BROTLI_CAT_LIT, @st.bb, src, @in_pos, tables
+                        );
+                        if (swr.status == BrotliReadStatus.NeedsMoreInput) {
+                            if (flush == FlushMode.Finish) {
+                                drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                            } else {
+                                stop_status = StepStatus.NeedsMoreInput;
+                            }
+                            paused = true;
+                            break;
+                        }
+                        if (swr.status != BrotliReadStatus.Ok) {
+                            drop fail_brotli(st, stream, swr.err);
+                            paused = true;
+                            break;
+                        }
+                    }
+
+                    int64:bt_l = st.sw_lit.cur_type;
+                    int64:cmode = meta_buf[BROTLI_META_CMODE_OFF + bt_l] => int64;
+                    int64:cid_l = raw brotli_literal_context_id(cmode, st.p1, st.p2);
+                    int64:tree_l = meta_buf[BROTLI_META_CMAPL_OFF + (bt_l << 6i64) + cid_l] => int64;
+                    if ((tree_l < 0i64) || (tree_l >= st.ntrees_l)) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrInvalidBrotliContextMap);
+                        paused = true;
+                        break;
+                    }
+                    int64:toff = st.lit_trees_off + tree_l * BROTLI_LIT_ENOUGH;
+                    if ((toff < 0i64) || (toff > tables.len - BROTLI_LIT_ENOUGH)) {
+                        drop fail_brotli(st, stream, CmpStatus.ErrInvalidHeader);
+                        paused = true;
+                        break;
+                    }
+
+                    BrotliSymRead:lr = raw brotli_decode_symbol(
+                        @st.bb, src, @in_pos, tables[toff...(toff + BROTLI_LIT_ENOUGH)]
+                    );
+                    if (lr.status == BrotliReadStatus.NeedsMoreInput) {
+                        if (flush == FlushMode.Finish) {
+                            drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                        } else {
+                            stop_status = StepStatus.NeedsMoreInput;
+                        }
+                        paused = true;
+                        break;
+                    }
+                    if (lr.status != BrotliReadStatus.Ok) {
+                        drop fail_brotli(st, stream, lr.err);
+                        paused = true;
+                        break;
+                    }
+
+                    st.sw_lit.rem_count = st.sw_lit.rem_count - 1i64;
+                    uint8:bval = lr.value =>! uint8;
+
+                    if (out_pos >= dst.len) {
+                        st.pending_lit = bval;
+                        st.has_pending_lit = true;
+                        stop_status = StepStatus.HasMoreOutput;
+                        paused = true;
+                        break;
+                    }
+
+                    int64:safe_in0 = raw logical_consumed_in(st.bb, in_pos);
+                    int64:delta_in = is (safe_in0 > committed_in) : (safe_in0 - committed_in) : 0i64;
+                    CmpStatus:cerr = raw cmp_advance(stream, lim, ticks, delta_in, 1i64, 0i64);
+                    if (cerr != CmpStatus.Ok) {
+                        drop fail_brotli(st, stream, cerr);
+                        paused = true;
+                        break;
+                    }
+                    committed_in = committed_in + delta_in;
+
+                    dst[out_pos] = bval;
+                    if (!contiguous) {
+                        uint8[1]:one = [bval];
+                        int64:req_win = 1i64 << st.wbits;
+                        CmpStatus:werr = raw ring_append(
+                            @st.ring, window[0i64...req_win], one[0i64...1i64]
+                        );
+                        if (werr != CmpStatus.Ok) {
+                            drop fail_brotli(st, stream, werr);
+                            paused = true;
+                            break;
+                        }
+                        stream.window_used = st.ring.window_have;
+                    }
+                    st.p2 = st.p1;
+                    st.p1 = bval;
+                    out_pos = out_pos + 1i64;
+                    st.meta_produced = st.meta_produced + 1i64;
+                    st.cmd_ilen = st.cmd_ilen - 1i64;
+                }
+
+                if (paused) { break fsm; }
+
+                if (st.meta_produced == st.mlen) {
+                    st.phase = BrotliDecPhase.MetaEnd;
+                } else {
+                    st.phase = BrotliDecPhase.CmdCopyDistance;
+                }
+            },
+
+            (BrotliDecPhase.CmdCopyDistance) {
+                // Distance-category block switch & WP-16 backward/dictionary copy hook.
+                if ((!st.cmd_dist_zero) && (st.sw_dist.rem_count == 0i64)) {
+                    BrotliSymRead:swr = raw brotli_block_switch_step(
+                        @st.sw_dist, BROTLI_CAT_DIST, @st.bb, src, @in_pos, tables
+                    );
+                    if (swr.status == BrotliReadStatus.NeedsMoreInput) {
+                        if (flush == FlushMode.Finish) {
+                            drop fail_brotli(st, stream, CmpStatus.ErrTruncatedInput);
+                        } else {
+                            stop_status = StepStatus.NeedsMoreInput;
+                        }
+                        break fsm;
+                    }
+                    if (swr.status != BrotliReadStatus.Ok) {
+                        drop fail_brotli(st, stream, swr.err);
+                        break fsm;
+                    }
+                }
+                // Scheduled for WP-16 (4-distance ring, NPOSTFIX/NDIRECT & static dictionary transforms).
+                drop fail_brotli(st, stream, CmpStatus.ErrUnsupportedCodec);
+                break fsm;
+            },
+
+            (BrotliDecPhase.MetaEnd) {
+                if (st.is_last) {
+                    CmpStatus:aerr = raw brotli_bit_align_zero(@st.bb);
+                    if (aerr != CmpStatus.Ok) {
+                        drop fail_brotli(st, stream, aerr);
+                        break fsm;
+                    }
+                    drop release_lookahead_bytes(@st.bb, @in_pos);
+                    st.bb = EMPTY_BROTLI_BITBUF;
+                    st.phase = BrotliDecPhase.Done;
+                    stop_status = StepStatus.StreamDone;
+                    break fsm;
+                }
+                st.phase = BrotliDecPhase.MetaHeaderStart;
+            },
+
+            (*) {
+                break fsm;
+            }
+        }
+    }
+
+    if ((stop_status == StepStatus.HasMoreOutput) || (st.phase == BrotliDecPhase.Failed)) {
+        drop release_lookahead_bytes(@st.bb, @in_pos);
+    }
+
+    if ((st.phase != BrotliDecPhase.Failed) && (in_pos > committed_in)) {
+        CmpStatus:ferr = raw cmp_advance(stream, lim, ticks, in_pos - committed_in, 0i64, 0i64);
+        if (ferr != CmpStatus.Ok) {
+            drop fail_brotli(st, stream, ferr);
+        } else {
+            committed_in = in_pos;
+        }
+    }
+
+    if (st.phase == BrotliDecPhase.Failed) {
+        CmpStatus:err_out = is (stream.err != CmpStatus.Ok) : stream.err : st.last_err;
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: err_out,
+            bytes_read: committed_in, bytes_written: out_pos,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+
+    pass StepOutcome{
+        status: stop_status, err: CmpStatus.Ok,
+        bytes_read: committed_in, bytes_written: out_pos,
+        total_in: stream.total_in, total_out: stream.total_out
+    };
+};
+
+// Sans-I/O streaming RFC 7932 Brotli decoder step (RingWindow history mode).
+pub func:brotli_dec_step = StepOutcome(BrotliDecState->:st, CmpStream->:stream,
+                                       CompressLimits:lim, TickBudget->:ticks,
+                                       fixed uint8[]:src, uint8[]:window,
+                                       uint32[]:tables, uint8[]:lens_buf,
+                                       uint8[]:meta_buf, uint8[]:dst,
+                                       FlushMode:flush) never fails {
+    pass (raw brotli_dec_step_core(
+        st, stream, lim, ticks, src, window, tables, lens_buf, meta_buf, dst, flush, false
+    ));
+};
+
+// Zero-window contiguous one-shot RFC 7932 Brotli decoder (`dst` holds the complete output).
+pub func:brotli_decode_all = StepOutcome(CompressLimits:lim, fixed uint8[]:src,
+                                         uint8[]:dst) never fails {
+    List<uint32>:tables = raw list_init::<uint32>(BROTLI_DEC_TABLE_WORDS);
+    int64:ti = 0i64;
+    while (ti < BROTLI_DEC_TABLE_WORDS) decreases (BROTLI_DEC_TABLE_WORDS - ti) {
+        drop list_push(@tables, 0u32);
+        ti = ti + 1i64;
+    }
+    buffer:lens_buf = buffer_new(BROTLI_DEC_LENS_BYTES);
+    buffer:meta_buf = buffer_new(BROTLI_DEC_META_BYTES);
+    uint8[1]:no_win = [0u8];
+
+    CompressLimits:eff = lim;
+    if (eff.max_output_bytes > dst.len) { eff.max_output_bytes = dst.len; }
+
+    BrotliDecState:st = raw brotli_dec_init();
+    CmpStream:cs = CmpStream{
+        id: StreamId{ i: 1i64 },
+        active: true,
+        kind: CodecKind.Brotli,
+        level: -1i32,
+        dict: NO_DICT,
+        err: CmpStatus.Ok,
+        total_in: 0i64,
+        total_out: 0i64,
+        window_used: 0i64
+    };
+    TickBudget:tb = raw cmp_tick_budget(eff);
+
+    int64:in_off = 0i64;
+    int64:out_off = 0i64;
+    // Loop across `65,536`-command yield quanta if a stream contains > 65,536 commands.
+    int64:max_quanta = 512i64;
+    int64:q = 0i64;
+    while (q < max_quanta) decreases (max_quanta - q) {
+        q = q + 1i64;
+        StepOutcome:res = raw brotli_dec_step_core(
+            @st, @cs, eff, @tb,
+            src[in_off...src.len], no_win[0i64...0i64],
+            tables[0i64...BROTLI_DEC_TABLE_WORDS],
+            lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
+            meta_buf[0i64...BROTLI_DEC_META_BYTES],
+            dst[out_off...dst.len], FlushMode.Finish, true
+        );
+        in_off = in_off + res.bytes_read;
+        out_off = out_off + res.bytes_written;
+        if (res.status == StepStatus.StreamDone) {
+            pass StepOutcome{
+                status: StepStatus.StreamDone, err: CmpStatus.Ok,
+                bytes_read: in_off, bytes_written: out_off,
+                total_in: cs.total_in, total_out: cs.total_out
+            };
+        }
+        if (res.status == StepStatus.ErrFailed) {
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: res.err,
+                bytes_read: in_off, bytes_written: out_off,
+                total_in: cs.total_in, total_out: cs.total_out
+            };
+        }
+        if ((res.status == StepStatus.HasMoreOutput) && (out_off == dst.len) && (res.bytes_written == 0i64)) {
+            // dst is full before stream finished -> output limit exceeded!
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: CmpStatus.ErrOutputLimitExceeded,
+                bytes_read: in_off, bytes_written: out_off,
+                total_in: cs.total_in, total_out: cs.total_out
+            };
+        }
+    }
+
+    pass StepOutcome{
+        status: StepStatus.ErrFailed, err: CmpStatus.ErrTickBudgetExceeded,
+        bytes_read: in_off, bytes_written: out_off,
+        total_in: cs.total_in, total_out: cs.total_out
+    };
+};
