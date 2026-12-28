@@ -1,0 +1,412 @@
+mod:wp08_deflate_enc;
+
+use "../src/deflate/deflate_enc.npk".*;
+use "../src/deflate/inflate.npk".*;
+
+func:enc_limits = CompressLimits(int64:max_out) pure never fails {
+    pass CompressLimits{
+        max_output_bytes: max_out,
+        max_window_bytes: DEFLATE_ENC_WINDOW_BYTES,
+        max_expansion_ratio: 0i64,
+        max_members: 1i64,
+        max_header_bytes: 0i64,
+        max_ticks: 0i64
+    };
+};
+
+func:fresh_enc_stream = CmpStream(int32:level) pure never fails {
+    pass CmpStream{
+        id: StreamId{ i: 1i64 },
+        active: true,
+        kind: CodecKind.DeflateRaw,
+        level: level,
+        dict: NO_DICT,
+        err: CmpStatus.Ok,
+        total_in: 0i64,
+        total_out: 0i64,
+        window_used: 0i64
+    };
+};
+
+// Fixed NIKOS proof harness exercising Levels 0..3 & FastPng, SyncFlush,
+// preset dictionary seeding, invalid level rejection, sticky errors, and
+// round-trip verification through `inflate_all` with heap-backed workspaces.
+pub func:nikos_proof_harness = int32() never fails {
+    buffer:hist_buf = buffer_new(DEFLATE_ENC_HIST_CAP);
+    List<uint32>:sym_buf = raw list_init::<uint32>(DEFLATE_ENC_SYM_CAP);
+    int64:si = 0i64;
+    while (si < DEFLATE_ENC_SYM_CAP) decreases (DEFLATE_ENC_SYM_CAP - si) {
+        drop list_push(@sym_buf, 0u32);
+        si = si + 1i64;
+    }
+    buffer:bit_out = buffer_new(DEFLATE_ENC_BIT_OUT_CAP);
+    List<int64>:hash_buf = raw list_init::<int64>(DEFLATE_ENC_HASH_CAP);
+    int64:hi = 0i64;
+    while (hi < DEFLATE_ENC_HASH_CAP) decreases (DEFLATE_ENC_HASH_CAP - hi) {
+        drop list_push(@hash_buf, 0i64);
+        hi = hi + 1i64;
+    }
+
+    uint8[24]:sample = [
+        65u8, 66u8, 67u8, 68u8, 65u8, 66u8, 67u8, 68u8,
+        65u8, 66u8, 67u8, 68u8, 65u8, 66u8, 67u8, 68u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+    ];
+    uint8[4]:dict = [65u8, 66u8, 67u8, 68u8];
+    uint8[64]:comp = [];
+    uint8[32]:round = [];
+
+    // 1. Level 0 (Stored), Level 1, FastPng, Level 2, Level 3 round-trip and bound checks.
+    int64:bound24 = raw deflate_encode_bound(24i64);
+    if (bound24 != 29i64) { pass 1i32; }
+
+    int32:lvl = 0i32;
+    while (lvl <= 3i32) decreases (4i64 - (lvl => int64)) {
+        DeflateEncState:st = raw deflate_enc_init(lvl);
+        drop deflate_enc_reset(@st, hash_buf[0i64...DEFLATE_ENC_HASH_CAP]);
+        CmpStream:cs = raw fresh_enc_stream(lvl);
+        CompressLimits:lim = raw enc_limits(64i64);
+        TickBudget:tb = raw cmp_tick_budget(lim);
+        StepOutcome:er = raw deflate_enc_step(
+            @st, @cs, lim, @tb,
+            sample[0i64...24i64], dict[0i64...0i64],
+            hist_buf[0i64...DEFLATE_ENC_HIST_CAP],
+            sym_buf[0i64...DEFLATE_ENC_SYM_CAP],
+            bit_out[0i64...DEFLATE_ENC_BIT_OUT_CAP],
+            hash_buf[0i64...DEFLATE_ENC_HASH_CAP],
+            comp[0i64...64i64], FlushMode.Finish
+        );
+        if ((er.status != StepStatus.StreamDone) || (er.total_in != 24i64)
+            || (er.total_out <= 0i64) || (er.total_out > bound24)) {
+            pass 2i32;
+        }
+        StepOutcome:dr = raw inflate_all(
+            raw enc_limits(24i64), comp[0i64...er.total_out],
+            dict[0i64...0i64], round[0i64...32i64]
+        );
+        if ((dr.status != StepStatus.StreamDone) || (dr.total_out != 24i64)
+            || (round[0i64] != 65u8) || (round[23i64] != 0u8)) {
+            pass 3i32;
+        }
+        lvl = lvl + 1i32;
+    }
+
+    // 2. FastPng + preset dictionary round-trip.
+    DeflateEncState:pst = raw deflate_enc_init_fast_png();
+    drop deflate_enc_reset(@pst, hash_buf[0i64...DEFLATE_ENC_HASH_CAP]);
+    CmpStream:pcs = raw fresh_enc_stream(1i32);
+    CompressLimits:plim = raw enc_limits(64i64);
+    TickBudget:ptb = raw cmp_tick_budget(plim);
+    StepOutcome:per = raw deflate_enc_step(
+        @pst, @pcs, plim, @ptb,
+        sample[0i64...24i64], dict[0i64...4i64],
+        hist_buf[0i64...DEFLATE_ENC_HIST_CAP],
+        sym_buf[0i64...DEFLATE_ENC_SYM_CAP],
+        bit_out[0i64...DEFLATE_ENC_BIT_OUT_CAP],
+        hash_buf[0i64...DEFLATE_ENC_HASH_CAP],
+        comp[0i64...64i64], FlushMode.Finish
+    );
+    if ((per.status != StepStatus.StreamDone) || (per.total_out > bound24)) {
+        pass 4i32;
+    }
+    StepOutcome:pdr = raw inflate_all(
+        raw enc_limits(24i64), comp[0i64...per.total_out],
+        dict[0i64...4i64], round[0i64...32i64]
+    );
+    if ((pdr.status != StepStatus.StreamDone) || (pdr.total_out != 24i64) || (round[4i64] != 65u8)) {
+        pass 5i32;
+    }
+
+    // 3. Invalid level (-1 and 99) rejected with sticky ErrUnsupportedCodec.
+    DeflateEncState:bad_st = raw deflate_enc_init(-1i32);
+    CmpStream:bad_cs = raw fresh_enc_stream(-1i32);
+    StepOutcome:bad_r = raw deflate_enc_step(
+        @bad_st, @bad_cs, plim, @ptb,
+        sample[0i64...4i64], dict[0i64...0i64],
+        hist_buf[0i64...DEFLATE_ENC_HIST_CAP],
+        sym_buf[0i64...DEFLATE_ENC_SYM_CAP],
+        bit_out[0i64...DEFLATE_ENC_BIT_OUT_CAP],
+        hash_buf[0i64...DEFLATE_ENC_HASH_CAP],
+        comp[0i64...64i64], FlushMode.Finish
+    );
+    if ((bad_r.status != StepStatus.ErrFailed) || (bad_r.err != CmpStatus.ErrUnsupportedCodec)) {
+        pass 6i32;
+    }
+
+    pass 0i32;
+};
+
+// Streaming 1-byte src / 1-byte dst and SyncFlush verification.
+func:streaming_and_sync_tests = int32() never fails {
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { pass rc; }
+
+    buffer:hist_buf = buffer_new(DEFLATE_ENC_HIST_CAP);
+    List<uint32>:sym_buf = raw list_init::<uint32>(DEFLATE_ENC_SYM_CAP);
+    int64:si = 0i64;
+    while (si < DEFLATE_ENC_SYM_CAP) decreases (DEFLATE_ENC_SYM_CAP - si) {
+        drop list_push(@sym_buf, 0u32);
+        si = si + 1i64;
+    }
+    buffer:bit_out = buffer_new(DEFLATE_ENC_BIT_OUT_CAP);
+    List<int64>:hash_buf = raw list_init::<int64>(DEFLATE_ENC_HASH_CAP);
+    int64:hi = 0i64;
+    while (hi < DEFLATE_ENC_HASH_CAP) decreases (DEFLATE_ENC_HASH_CAP - hi) {
+        drop list_push(@hash_buf, 0i64);
+        hi = hi + 1i64;
+    }
+
+    // 1. SyncFlush test: encode first 32 bytes with SyncFlush, verify streaming inflater
+    //    immediately produces all 32 bytes before second half is encoded, then Finish!
+    uint8[64]:msg = [];
+    int64:mi = 0i64;
+    while (mi < 64i64) decreases (64i64 - mi) {
+        msg[mi] = ((mi * 13i64 + (mi / 4i64)) & 255i64) =>! uint8;
+        mi = mi + 1i64;
+    }
+    uint8[128]:enc_out = [];
+    uint8[1]:no_dict = [0u8];
+
+    DeflateEncState:est = raw deflate_enc_init(2i32);
+    CmpStream:ecs = raw fresh_enc_stream(2i32);
+    CompressLimits:elim = raw enc_limits(128i64);
+    TickBudget:etb = raw cmp_tick_budget(elim);
+
+    StepOutcome:s1 = raw deflate_enc_step(
+        @est, @ecs, elim, @etb,
+        msg[0i64...32i64], no_dict[0i64...0i64],
+        hist_buf[0i64...DEFLATE_ENC_HIST_CAP],
+        sym_buf[0i64...DEFLATE_ENC_SYM_CAP],
+        bit_out[0i64...DEFLATE_ENC_BIT_OUT_CAP],
+        hash_buf[0i64...DEFLATE_ENC_HASH_CAP],
+        enc_out[0i64...128i64], FlushMode.SyncFlush
+    );
+    if ((s1.status != StepStatus.NeedsMoreInput) || (s1.bytes_read != 32i64) || (s1.bytes_written <= 0i64)) {
+        pass 20i32;
+    }
+
+    // Verify inflate_step decodes all 32 bytes immediately from `enc_out[0...s1.bytes_written]`!
+    buffer:iwin = buffer_new(DEFLATE_WINDOW_BYTES);
+    List<uint32>:itables = raw list_init::<uint32>(DEFLATE_TABLE_WORDS);
+    int64:ti = 0i64;
+    while (ti < DEFLATE_TABLE_WORDS) decreases (DEFLATE_TABLE_WORDS - ti) {
+        drop list_push(@itables, 0u32);
+        ti = ti + 1i64;
+    }
+    buffer:ilens = buffer_new(DEFLATE_LENS_SCRATCH);
+    InflateState:ist = raw inflate_init();
+    CmpStream:ics = CmpStream{
+        id: StreamId{ i: 2i64 }, active: true, kind: CodecKind.DeflateRaw,
+        level: -1i32, dict: NO_DICT, err: CmpStatus.Ok,
+        total_in: 0i64, total_out: 0i64, window_used: 0i64
+    };
+    CompressLimits:ilim = raw enc_limits(64i64);
+    TickBudget:itb = raw cmp_tick_budget(ilim);
+    uint8[64]:dec_out = [];
+
+    StepOutcome:d1 = raw inflate_step(
+        @ist, @ics, ilim, @itb,
+        enc_out[0i64...s1.bytes_written],
+        iwin[0i64...DEFLATE_WINDOW_BYTES], no_dict[0i64...0i64],
+        itables[0i64...DEFLATE_TABLE_WORDS], ilens[0i64...DEFLATE_LENS_SCRATCH],
+        dec_out[0i64...64i64], FlushMode.NoFlush
+    );
+    if ((d1.status != StepStatus.NeedsMoreInput) || (d1.total_out != 32i64)) {
+        pass 21i32;
+    }
+
+    // Now finish second 32 bytes and verify remaining 32 bytes inflate to StreamDone!
+    StepOutcome:s2 = raw deflate_enc_step(
+        @est, @ecs, elim, @etb,
+        msg[32i64...64i64], no_dict[0i64...0i64],
+        hist_buf[0i64...DEFLATE_ENC_HIST_CAP],
+        sym_buf[0i64...DEFLATE_ENC_SYM_CAP],
+        bit_out[0i64...DEFLATE_ENC_BIT_OUT_CAP],
+        hash_buf[0i64...DEFLATE_ENC_HASH_CAP],
+        enc_out[s1.bytes_written...128i64], FlushMode.Finish
+    );
+    if (s2.status != StepStatus.StreamDone) {
+        pass 22i32;
+    }
+    StepOutcome:d2 = raw inflate_step(
+        @ist, @ics, ilim, @itb,
+        enc_out[s1.bytes_written...(s1.bytes_written + s2.bytes_written)],
+        iwin[0i64...DEFLATE_WINDOW_BYTES], no_dict[0i64...0i64],
+        itables[0i64...DEFLATE_TABLE_WORDS], ilens[0i64...DEFLATE_LENS_SCRATCH],
+        dec_out[32i64...64i64], FlushMode.Finish
+    );
+    if ((d2.status != StepStatus.StreamDone) || (d2.total_out != 64i64)) {
+        pass 23i32;
+    }
+    int64:chk = 0i64;
+    while (chk < 64i64) decreases (64i64 - chk) {
+        if (dec_out[chk] != msg[chk]) { pass 24i32; }
+        chk = chk + 1i64;
+    }
+
+    // 2. 1-byte input / 1-byte output streaming parity against one-shot `deflate_encode_all`!
+    buffer:msg2 = buffer_new(512i64);
+    int64:m2 = 0i64;
+    while (m2 < 512i64) decreases (512i64 - m2) {
+        msg2[m2] = ((m2 % 17i64) * 11i64) =>! uint8;
+        m2 = m2 + 1i64;
+    }
+    int64:b512 = raw deflate_encode_bound(512i64);
+    buffer:one_out = buffer_new(b512);
+    StepOutcome:one_r = raw deflate_encode_all(
+        raw enc_limits(b512), 3i32, msg2[0i64...512i64], no_dict[0i64...0i64], one_out[0i64...b512]
+    );
+    if ((one_r.status != StepStatus.StreamDone) || (one_r.total_out > b512)) {
+        pass 25i32;
+    }
+
+    drop deflate_enc_reset(@est, hash_buf[0i64...DEFLATE_ENC_HASH_CAP]);
+    est = raw deflate_enc_init(3i32);
+    drop deflate_enc_reset(@est, hash_buf[0i64...DEFLATE_ENC_HASH_CAP]);
+    ecs = raw fresh_enc_stream(3i32);
+    CompressLimits:lim512 = raw enc_limits(b512);
+    buffer:str_out = buffer_new(b512);
+    int64:ic = 0i64;
+    int64:oc = 0i64;
+    int64:iters = 0i64;
+    while (iters < 4096i64) decreases (4096i64 - iters) {
+        int64:itake = is (ic < 512i64) : 1i64 : 0i64;
+        int64:otake = is (oc < b512) : 1i64 : 0i64;
+        FlushMode:fm = is (ic + itake == 512i64) : FlushMode.Finish : FlushMode.NoFlush;
+        TickBudget:tb1 = raw cmp_tick_budget(lim512);
+        StepOutcome:sr = raw deflate_enc_step(
+            @est, @ecs, lim512, @tb1,
+            msg2[ic...(ic + itake)], no_dict[0i64...0i64],
+            hist_buf[0i64...DEFLATE_ENC_HIST_CAP],
+            sym_buf[0i64...DEFLATE_ENC_SYM_CAP],
+            bit_out[0i64...DEFLATE_ENC_BIT_OUT_CAP],
+            hash_buf[0i64...DEFLATE_ENC_HASH_CAP],
+            str_out[oc...(oc + otake)], fm
+        );
+        ic = ic + sr.bytes_read;
+        oc = oc + sr.bytes_written;
+        if (sr.status == StepStatus.StreamDone) { break; }
+        if (sr.status == StepStatus.ErrFailed) { pass 26i32; }
+        iters = iters + 1i64;
+    }
+    if (oc != one_r.total_out) { pass 27i32; }
+    int64:bi = 0i64;
+    while (bi < oc) decreases (oc - bi) {
+        if (str_out[bi] != one_out[bi]) { pass 28i32; }
+        bi = bi + 1i64;
+    }
+
+    pass 0i32;
+};
+
+// CLI mode for external corpus differential testing:
+// `wp08_deflate_enc <mode_code> <in_file> <out_deflate_file>`
+// where `mode_code` is `"0"`, `"1"`, `"2"`, `"3"`, or `"png"`.
+// Compresses `<in_file>`, verifies `total_out <= deflate_encode_bound(in_len)`,
+// verifies `inflate_all` reproduces `<in_file>` 0-byte-diff, and writes the raw
+// RFC 1951 bitstream to `<out_deflate_file>` so Python `zlib` also verifies it!
+func:parse_mode = int32(cstring:arg, int32->:lvl_out, DeflateStrategy->:strat_out) never fails {
+    if (arg.len == 1i64) {
+        uint8:c = arg.ptr[0i64];
+        if ((c >= 48u8) && (c <= 51u8)) {
+            <-lvl_out = (c - 48u8) => int32;
+            <-strat_out = DeflateStrategy.Default;
+            pass 0i32;
+        }
+    }
+    if ((arg.len == 3i64) && (arg.ptr[0i64] == 112u8)
+        && (arg.ptr[1i64] == 110u8) && (arg.ptr[2i64] == 103u8)) {
+        <-lvl_out = 1i32;
+        <-strat_out = DeflateStrategy.FastPng;
+        pass 0i32;
+    }
+    pass 50i32;
+};
+
+func:encode_and_self_verify_file = int32(cstring:mode_arg, cstring:in_path, cstring:out_path) never fails {
+    int32:lvl = 0i32;
+    DeflateStrategy:strat = DeflateStrategy.Default;
+    int32:prc = raw parse_mode(mode_arg, @lvl, @strat);
+    if (prc != 0i32) { pass prc; }
+
+    Result<string>:rd = read_file(in_path);
+    if (rd.is_error) { pass 51i32; }
+    int64:n = rd.value.len;
+    int64:alloc_in = is (n > 0i64) : n : 1i64;
+    buffer:src_buf = buffer_new(alloc_in);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        src_buf[i] = rd.value.ptr[i];
+        i = i + 1i64;
+    }
+
+    int64:bound = raw deflate_encode_bound(n);
+    buffer:comp_buf = buffer_new(bound);
+    uint8[1]:no_dict = [0u8];
+
+    StepOutcome:enc_res = raw deflate_encode_all_mode(
+        raw enc_limits(bound), lvl, strat,
+        src_buf[0i64...n], no_dict[0i64...0i64], comp_buf[0i64...bound]
+    );
+    if ((enc_res.status != StepStatus.StreamDone)
+        || (enc_res.total_in != n)
+        || (enc_res.total_out <= 0i64)
+        || (enc_res.total_out > bound)) {
+        pass 52i32;
+    }
+
+    // Round-trip through our own `inflate_all` (`PORT-CMP-04`) first!
+    buffer:dec_buf = buffer_new(alloc_in);
+    StepOutcome:dec_res = raw inflate_all(
+        raw enc_limits(n), comp_buf[0i64...enc_res.total_out],
+        no_dict[0i64...0i64], dec_buf[0i64...n]
+    );
+    if ((dec_res.status != StepStatus.StreamDone)
+        || (dec_res.total_in != enc_res.total_out)
+        || (dec_res.total_out != n)) {
+        pass 53i32;
+    }
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        if (dec_buf[k] != src_buf[k]) {
+            pass 54i32;
+        }
+        k = k + 1i64;
+    }
+
+    uint8[]:out_view = comp_buf[0i64...enc_res.total_out];
+    Result<NIL>:wr = write_file(out_path, string_from_bytes(out_view.ptr, out_view.len));
+    if (wr.is_error) { pass 55i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 90i32; }
+    if (argv.len >= 4i64) {
+        int32:frc = raw encode_and_self_verify_file(argv[1i64], argv[2i64], argv[3i64]);
+        exit frc;
+    }
+    int32:rc = raw streaming_and_sync_tests();
+    exit rc;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

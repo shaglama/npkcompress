@@ -1,0 +1,1284 @@
+mod:deflate_enc;
+
+pub use "../contracts/stream_types.npk".*;
+pub use "../session/cmp_session.npk".*;
+pub use "../session/bit_io.npk".*;
+pub use "./huff_tables.npk".*;
+
+// Disjoint-buffer RFC 1951 encoder arena capacities (CVE-2018-25032 proof):
+// - `hist_buf` (`uint8[]`): 32 KiB sliding lookback + up to 262,140 B (`4 * 65,535`) uncompressed block.
+// - `sym_buf`  (`uint32[]`): up to 65,535 packed literal / `(len, dist)` tokens (never overlaid on bytes!).
+// - `bit_out`  (`uint8[]`): up to 262,208 B serialized compressed block output (worst-case 4 stored sub-blocks + sync pad).
+// - `hash_buf` (`int64[]`): 32,768 `head` slots + 32,768 `prev` chain slots holding monotonic 1-based global offsets.
+pub fixed int64:DEFLATE_ENC_WINDOW_BYTES  = 32768i64;
+pub fixed int64:DEFLATE_ENC_RAW_BLOCK_CAP = 262140i64;  // 4 * 65,535
+pub fixed int64:DEFLATE_ENC_HIST_CAP      = 294912i64;  // 32,768 + 262,144
+pub fixed int64:DEFLATE_ENC_SYM_CAP       = 65535i64;
+pub fixed int64:DEFLATE_ENC_BIT_OUT_CAP   = 262208i64;
+pub fixed int64:DEFLATE_ENC_HASH_BITS     = 15i64;
+pub fixed int64:DEFLATE_ENC_HASH_SIZE     = 32768i64;
+pub fixed int64:DEFLATE_ENC_HASH_CAP      = 65536i64;   // [0..32768) head, [32768..65536) prev
+
+fixed uint32:HASH_MUL32    = 506832829u32;              // 0x1E35A7BD (`fdeflate` 4-byte hash multiplier)
+fixed uint32:SYM_MATCH_BIT = 1u32 << 31u32;
+fixed int64:MIN_MATCH      = 3i64;
+fixed int64:MAX_MATCH      = 258i64;
+fixed int64:STORED_MAX_LEN = 65535i64;
+
+#[derive(Copy)]
+pub enum:DeflateStrategy = {
+    Default;
+    FastPng;
+};
+
+#[derive(Copy)]
+pub enum:DeflateEncPhase = {
+    Active;
+    Done;
+    Failed;
+};
+
+// Plain #[derive(Copy)] state owning no buffer or List (NITPICK-BORROW-015 safe).
+#[derive(Copy)]
+pub struct:DeflateEncState = {
+    sealed DeflateEncPhase:phase;
+    sealed CmpStatus:last_err;
+    sealed int32:level;
+    sealed DeflateStrategy:strategy;
+    sealed bool:dict_seeded;
+    sealed bool:emitted_any_block;
+    sealed bool:synced_at_boundary;
+    sealed bool:finish_latched;
+    sealed BitWriter:bw;
+    sealed int64:base_gpos;    // monotonic 1-based global position of `hist_buf[0]`
+    sealed int64:block_start;  // local offset in `hist_buf` where current uncompressed block starts
+    sealed int64:write_end;    // local offset in `hist_buf` where next `src` byte lands
+    sealed int64:out_pos;      // read cursor in `bit_out`
+    sealed int64:out_len;      // valid end in `bit_out`
+};
+
+// O(1) RFC 1951 §3.2.5 length (3..258 -> slot 0..28, sym = 257 + slot) lookup table.
+fixed uint8[256]:LEN_SLOT_LUT = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+    8u8, 8u8, 9u8, 9u8, 10u8, 10u8, 11u8, 11u8,
+    12u8, 12u8, 12u8, 12u8, 13u8, 13u8, 13u8, 13u8,
+    14u8, 14u8, 14u8, 14u8, 15u8, 15u8, 15u8, 15u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 17u8,
+    18u8, 18u8, 18u8, 18u8, 18u8, 18u8, 18u8, 18u8,
+    19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8, 19u8,
+    20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8,
+    20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8,
+    21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8,
+    21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8,
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8,
+    23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8,
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8,
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8,
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8,
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8,
+    25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8,
+    25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8,
+    25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8,
+    25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8,
+    26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8,
+    26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8,
+    26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8,
+    26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8,
+    27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8,
+    27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8,
+    27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8,
+    27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 28u8
+];
+
+// O(1) RFC 1951 §3.2.5 two-tier distance lookup (`d = dist - 1`: `d < 256 ? LO[d] : HI[d >> 7]`).
+fixed uint8[256]:DIST_SLOT_LO = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 4u8, 5u8, 5u8,
+    6u8, 6u8, 6u8, 6u8, 7u8, 7u8, 7u8, 7u8,
+    8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8,
+    9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+    10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8,
+    10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8,
+    11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8,
+    11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8,
+    12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8,
+    12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8,
+    12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8,
+    12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8,
+    13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8,
+    13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8,
+    13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8,
+    13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8,
+    14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8,
+    14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8,
+    14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8,
+    14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8,
+    14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8,
+    14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8,
+    14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8,
+    14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8
+];
+
+fixed uint8[256]:DIST_SLOT_HI = [
+    0u8, 0u8, 16u8, 17u8, 18u8, 18u8, 19u8, 19u8,
+    20u8, 20u8, 20u8, 20u8, 21u8, 21u8, 21u8, 21u8,
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8,
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8,
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8,
+    25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8,
+    25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8,
+    26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8,
+    26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8,
+    26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8,
+    26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8, 26u8,
+    27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8,
+    27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8,
+    27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8,
+    27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8, 27u8,
+    28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8,
+    28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8,
+    28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8,
+    28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8,
+    28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8,
+    28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8,
+    28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8,
+    28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8,
+    29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8,
+    29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8,
+    29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8,
+    29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8,
+    29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8,
+    29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8,
+    29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8,
+    29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8
+];
+
+// Worst-case compressed byte bound for raw RFC 1951 DEFLATE (`cmp_encode_bound`).
+// Shortest-of-{stored, fixed, dynamic} guarantees incompressible input grows by
+// at most 5 bytes per 65,535-byte stored sub-block (5 bytes total for 0-byte input).
+pub func:deflate_encode_bound = int64(int64:src_len) pure never fails {
+    if (src_len <= 0i64) {
+        pass 5i64;
+    }
+    int64:blocks = ((src_len - 1i64) / STORED_MAX_LEN) + 1i64;
+    pass (src_len + blocks * 5i64);
+};
+
+// WP-08 supports levels 0..3 plus FastPng (levels 4..9 land in WP-09).
+pub func:deflate_enc_init_mode = DeflateEncState(int32:level, DeflateStrategy:strategy) pure never fails {
+    bool:ok = (level >= 0i32) && (level <= 3i32);
+    pass DeflateEncState{
+        phase: is (ok) : DeflateEncPhase.Active : DeflateEncPhase.Failed,
+        last_err: is (ok) : CmpStatus.Ok : CmpStatus.ErrUnsupportedCodec,
+        level: level,
+        strategy: strategy,
+        dict_seeded: false,
+        emitted_any_block: false,
+        synced_at_boundary: false,
+        finish_latched: false,
+        bw: EMPTY_WRITER,
+        base_gpos: 1i64,
+        block_start: 0i64,
+        write_end: 0i64,
+        out_pos: 0i64,
+        out_len: 0i64
+    };
+};
+
+pub func:deflate_enc_init = DeflateEncState(int32:level) pure never fails {
+    pass (raw deflate_enc_init_mode(level, DeflateStrategy.Default));
+};
+
+pub func:deflate_enc_init_fast_png = DeflateEncState() pure never fails {
+    pass (raw deflate_enc_init_mode(1i32, DeflateStrategy.FastPng));
+};
+
+pub func:deflate_enc_reset = NIL(DeflateEncState->:st, int64[]:hash_buf) never fails {
+    <-st = raw deflate_enc_init_mode(st.level, st.strategy);
+    int64:n = is (hash_buf.len < DEFLATE_ENC_HASH_CAP) : hash_buf.len : DEFLATE_ENC_HASH_CAP;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        hash_buf[i] = 0i64;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:fail_enc = NIL(DeflateEncState->:st, CmpStream->:stream, CmpStatus:err) never fails {
+    stream.err = err;
+    st.last_err = err;
+    st.phase = DeflateEncPhase.Failed;
+    pass NIL;
+};
+
+func:pack_lit_token = uint32(uint8:b) pure never fails {
+    pass (b => uint32);
+};
+
+func:pack_match_token = uint32(int64:mlen, int64:mdist) pure never fails {
+    uint32:l = ((mlen - 3i64) & 255i64) =>! uint32;
+    uint32:d = ((mdist - 1i64) & 32767i64) =>! uint32;
+    pass (SYM_MATCH_BIT | (l << 16u32) | d);
+};
+
+func:dist_to_slot = int64(int64:dist) pure never fails {
+    int64:d = dist - 1i64;
+    if (d < 256i64) {
+        pass (DIST_SLOT_LO[d & 255i64] => int64);
+    }
+    pass (DIST_SLOT_HI[(d >> 7i64) & 255i64] => int64);
+};
+
+// 4-byte multiplicative hash `((u32_le *% 0x1E35A7BD) >> 17)` in `0..32767`.
+func:hash4_at = int64(fixed uint8[]:buf, int64:pos) never fails {
+    BitValue:w = raw load_le64(buf, pos);
+    if (w.ok) {
+        uint32:u = w.value =>! uint32;
+        pass (((u *% HASH_MUL32) >> 17u32) => int64);
+    }
+    uint32:b0 = buf[pos] => uint32;
+    uint32:b1 = buf[pos + 1i64] => uint32;
+    uint32:b2 = buf[pos + 2i64] => uint32;
+    uint32:b3 = buf[pos + 3i64] => uint32;
+    uint32:u4 = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32);
+    pass (((u4 *% HASH_MUL32) >> 17u32) => int64);
+};
+
+// Compare `buf[cur...]` and `buf[cand...]` up to `max_len` (<= 258) 8 bytes at a time.
+func:match_len_at = int64(fixed uint8[]:buf, int64:cand, int64:cur, int64:max_len) never fails {
+    int64:m = 0i64;
+    while (m + 8i64 <= max_len) decreases (max_len - m) {
+        BitValue:va = raw load_le64(buf, cand + m);
+        BitValue:vb = raw load_le64(buf, cur + m);
+        if ((!va.ok) || (!vb.ok)) {
+            break;
+        }
+        uint64:diff = va.value ^ vb.value;
+        if (diff == 0u64) {
+            m = m + 8i64;
+        } else {
+            while ((m < max_len) && ((diff & 255u64) == 0u64)) decreases (max_len - m) {
+                m = m + 1i64;
+                diff = diff >> 8u64;
+            }
+            pass m;
+        }
+    }
+    while (m < max_len) decreases (max_len - m) {
+        if (buf[cand + m] != buf[cur + m]) {
+            break;
+        }
+        m = m + 1i64;
+    }
+    pass m;
+};
+
+// Seed preset dictionary bytes into `hist_buf[0...seed_len]` and warm the hash table.
+func:seed_dictionary = NIL(DeflateEncState->:st, uint8[]:hist_buf,
+                           int64[]:hash_buf, fixed uint8[]:dict) never fails {
+    st.dict_seeded = true;
+    if (dict.len <= 0i64) {
+        pass NIL;
+    }
+    int64:seed = is (dict.len > DEFLATE_ENC_WINDOW_BYTES) : DEFLATE_ENC_WINDOW_BYTES : dict.len;
+    int64:src_off = dict.len - seed;
+    int64:i = 0i64;
+    while (i < seed) decreases (seed - i) {
+        hist_buf[i] = dict[src_off + i];
+        i = i + 1i64;
+    }
+    st.block_start = seed;
+    st.write_end = seed;
+    if ((st.level >= 1i32) && (seed >= 4i64)) {
+        int64:p = 0i64;
+        while (p <= seed - 4i64) decreases (seed - p) {
+            int64:h = raw hash4_at(hist_buf[0i64...seed], p);
+            int64:gpos = st.base_gpos + p;
+            int64:prev_g = hash_buf[h];
+            hash_buf[DEFLATE_ENC_HASH_SIZE + (gpos & 32767i64)] = prev_g;
+            hash_buf[h] = gpos;
+            p = p + 1i64;
+        }
+    }
+    pass NIL;
+};
+
+// Slide `hist_buf` so at most 32 KiB of already-encoded lookback precedes `st.block_start`
+// while preserving any remaining uncompressed bytes in `[st.block_start ... st.write_end)`.
+// Monotonic `base_gpos` keeps `hash_buf` valid with zero per-block clearing.
+func:slide_history = NIL(DeflateEncState->:st, uint8[]:hist_buf) never fails {
+    int64:bstart = st.block_start;
+    int64:wend = st.write_end;
+    int64:buffered = wend - bstart;
+    int64:keep_hist = is (bstart > DEFLATE_ENC_WINDOW_BYTES) : DEFLATE_ENC_WINDOW_BYTES : bstart;
+    int64:slide = bstart - keep_hist;
+    if (slide > 0i64) {
+        int64:live_len = keep_hist + buffered;
+        if (live_len > 0i64) {
+            if (slide >= live_len) {
+                discard(raw copy_run(hist_buf, 0i64, slide, live_len));
+            } else {
+                int64:i = 0i64;
+                while (i < live_len) decreases (live_len - i) {
+                    hist_buf[i] = hist_buf[slide + i];
+                    i = i + 1i64;
+                }
+            }
+        }
+        st.base_gpos = st.base_gpos + slide;
+        st.block_start = keep_hist;
+        st.write_end = keep_hist + buffered;
+    }
+    pass NIL;
+};
+
+// Fast single-pass L1 / FastPng LZ77 tokenizer into `sym_buf[0...sym_cap]`.
+// Returns packed `(bytes_consumed, sym_count)` via `consumed_out`.
+func:tokenize_fast_l1 = int64(DeflateEncState->:st, fixed uint8[]:hist_buf,
+                              int64:bstart, int64:bend, int64[]:hash_buf,
+                              uint32[]:sym_buf, int64->:consumed_out) never fails {
+    bool:is_png = (st.strategy == DeflateStrategy.FastPng);
+    int64:pos = bstart;
+    int64:scount = 0i64;
+    int64:misses = 0i64;
+
+    while ((pos < bend) && (scount < sym_buf.len)) decreases (bend - pos) {
+        int64:rem = bend - pos;
+        if (rem < 4i64) {
+            sym_buf[scount] = raw pack_lit_token(hist_buf[pos]);
+            scount = scount + 1i64;
+            pos = pos + 1i64;
+        } else {
+            int64:h = raw hash4_at(hist_buf, pos);
+            int64:cur_g = st.base_gpos + pos;
+            int64:cand_g = hash_buf[h];
+            hash_buf[h] = cur_g;
+
+            int64:best_len = 0i64;
+            int64:best_dist = 0i64;
+
+            // FastPng extra check: filtered PNG scanlines heavily repeat dist=1..4 runs.
+            if (is_png && (pos > 0i64)) {
+                int64:max_l = is (rem < MAX_MATCH) : rem : MAX_MATCH;
+                int64:rle_l = raw match_len_at(hist_buf, pos - 1i64, pos, max_l);
+                if (rle_l >= MIN_MATCH) {
+                    best_len = rle_l;
+                    best_dist = 1i64;
+                }
+            }
+
+            if ((best_len < 32i64) && (cand_g >= st.base_gpos)) {
+                int64:dist = cur_g - cand_g;
+                if ((dist >= 1i64) && (dist <= DEFLATE_ENC_WINDOW_BYTES)) {
+                    int64:cand = cand_g - st.base_gpos;
+                    if ((hist_buf[cand] == hist_buf[pos]) && (hist_buf[cand + 2i64] == hist_buf[pos + 2i64])) {
+                        int64:max_l = is (rem < MAX_MATCH) : rem : MAX_MATCH;
+                        int64:ml = raw match_len_at(hist_buf, cand, pos, max_l);
+                        if (ml > best_len) {
+                            best_len = ml;
+                            best_dist = dist;
+                        }
+                    }
+                }
+            }
+
+            if (best_len >= MIN_MATCH) {
+                sym_buf[scount] = raw pack_match_token(best_len, best_dist);
+                scount = scount + 1i64;
+                misses = 0i64;
+                // Anchor one intermediate hash position on medium matches for better follow-up hits.
+                if ((best_len >= 6i64) && (pos + best_len - 2i64 <= bend - 4i64)) {
+                    int64:mid = pos + best_len - 2i64;
+                    int64:mh = raw hash4_at(hist_buf, mid);
+                    hash_buf[mh] = st.base_gpos + mid;
+                }
+                pos = pos + best_len;
+            } else {
+                misses = misses + 1i64;
+                int64:step = is (is_png) : 1i64 : (1i64 + (misses >> 5i64));
+                int64:room_syms = sym_buf.len - scount;
+                if (step > rem) { step = rem; }
+                if (step > room_syms) { step = room_syms; }
+                int64:s = 0i64;
+                while (s < step) decreases (step - s) {
+                    sym_buf[scount] = raw pack_lit_token(hist_buf[pos]);
+                    scount = scount + 1i64;
+                    pos = pos + 1i64;
+                    s = s + 1i64;
+                }
+            }
+        }
+    }
+    <-consumed_out = pos - bstart;
+    pass scount;
+};
+
+// Greedy hash-chain L2 / L3 LZ77 tokenizer (`level == 2`: chain 6 / nice 48; `level == 3`: chain 16 / nice 128).
+func:tokenize_greedy_chain = int64(DeflateEncState->:st, fixed uint8[]:hist_buf,
+                                   int64:bstart, int64:bend, int64[]:hash_buf,
+                                   uint32[]:sym_buf, int64->:consumed_out) never fails {
+    int64:max_chain = is (st.level <= 2i32) : 6i64 : 16i64;
+    int64:nice_len = is (st.level <= 2i32) : 48i64 : 128i64;
+    int64:pos = bstart;
+    int64:scount = 0i64;
+
+    while ((pos < bend) && (scount < sym_buf.len)) decreases (bend - pos) {
+        int64:rem = bend - pos;
+        if (rem < 4i64) {
+            sym_buf[scount] = raw pack_lit_token(hist_buf[pos]);
+            scount = scount + 1i64;
+            pos = pos + 1i64;
+        } else {
+            int64:h = raw hash4_at(hist_buf, pos);
+            int64:cur_g = st.base_gpos + pos;
+            int64:cand_g = hash_buf[h];
+            hash_buf[DEFLATE_ENC_HASH_SIZE + (cur_g & 32767i64)] = cand_g;
+            hash_buf[h] = cur_g;
+
+            int64:max_l = is (rem < MAX_MATCH) : rem : MAX_MATCH;
+            int64:target_nice = is (nice_len < max_l) : nice_len : max_l;
+            int64:best_len = 2i64;
+            int64:best_dist = 0i64;
+
+            int64:steps = 0i64;
+            while ((steps < max_chain) && (cand_g >= st.base_gpos)) decreases (max_chain - steps) {
+                int64:dist = cur_g - cand_g;
+                if ((dist < 1i64) || (dist > DEFLATE_ENC_WINDOW_BYTES)) {
+                    break;
+                }
+                int64:cand = cand_g - st.base_gpos;
+                int64:guard_idx = is (best_len < max_l) : best_len : (max_l - 1i64);
+                if ((hist_buf[cand + guard_idx] == hist_buf[pos + guard_idx])
+                    && (hist_buf[cand] == hist_buf[pos])) {
+                    int64:ml = raw match_len_at(hist_buf, cand, pos, max_l);
+                    if (ml > best_len) {
+                        best_len = ml;
+                        best_dist = dist;
+                        if (best_len >= target_nice) {
+                            break;
+                        }
+                    }
+                }
+                if (dist == DEFLATE_ENC_WINDOW_BYTES) {
+                    break;
+                }
+                cand_g = hash_buf[DEFLATE_ENC_HASH_SIZE + (cand_g & 32767i64)];
+                steps = steps + 1i64;
+            }
+
+            if (best_len >= MIN_MATCH) {
+                sym_buf[scount] = raw pack_match_token(best_len, best_dist);
+                scount = scount + 1i64;
+                // Insert interior positions (up to 32 steps) so later chains stay rich.
+                int64:ins_cap = is (best_len < 32i64) : best_len : 32i64;
+                int64:k = 1i64;
+                while (k < ins_cap) decreases (ins_cap - k) {
+                    int64:ip = pos + k;
+                    if (ip <= bend - 4i64) {
+                        int64:ih = raw hash4_at(hist_buf, ip);
+                        int64:ig = st.base_gpos + ip;
+                        hash_buf[DEFLATE_ENC_HASH_SIZE + (ig & 32767i64)] = hash_buf[ih];
+                        hash_buf[ih] = ig;
+                    }
+                    k = k + 1i64;
+                }
+                pos = pos + best_len;
+            } else {
+                sym_buf[scount] = raw pack_lit_token(hist_buf[pos]);
+                scount = scount + 1i64;
+                pos = pos + 1i64;
+            }
+        }
+    }
+    <-consumed_out = pos - bstart;
+    pass scount;
+};
+
+func:fixed_lit_bits = int64(int64:sym) pure never fails {
+    if (sym <= 143i64) { pass 8i64; }
+    if (sym <= 255i64) { pass 9i64; }
+    if (sym <= 279i64) { pass 7i64; }
+    pass 8i64;
+};
+
+// RLE-encode `combined_lens[0...total_syms]` (`HLIT + HDIST`) into `cl_syms` / `cl_extra_val` / `cl_extra_bits`
+// and accumulate `cl_freq[0..19]`. Returns count of RLE code-length tokens (`<= 318`).
+func:encode_codelen_rle = int64(fixed uint8[]:combined_lens, int64:total_syms,
+                                uint8[]:cl_syms, uint8[]:cl_extra_val, uint8[]:cl_extra_bits,
+                                int64[]:cl_freq) never fails {
+    int64:i = 0i64;
+    while (i < 19i64) decreases (19i64 - i) {
+        cl_freq[i] = 0i64;
+        i = i + 1i64;
+    }
+
+    int64:out_n = 0i64;
+    int64:pos = 0i64;
+    while (pos < total_syms) decreases (total_syms - pos) {
+        uint8:val = combined_lens[pos];
+        int64:run_end = pos + 1i64;
+        while ((run_end < total_syms) && (combined_lens[run_end] == val)) decreases (total_syms - run_end) {
+            run_end = run_end + 1i64;
+        }
+        int64:run = run_end - pos;
+        pos = run_end;
+
+        if (val == 0u8) {
+            while (run >= 11i64) decreases run {
+                int64:take = is (run > 138i64) : 138i64 : run;
+                cl_syms[out_n] = 18u8;
+                cl_extra_val[out_n] = (take - 11i64) =>! uint8;
+                cl_extra_bits[out_n] = 7u8;
+                cl_freq[18i64] = cl_freq[18i64] + 1i64;
+                out_n = out_n + 1i64;
+                run = run - take;
+            }
+            if (run >= 3i64) {
+                cl_syms[out_n] = 17u8;
+                cl_extra_val[out_n] = (run - 3i64) =>! uint8;
+                cl_extra_bits[out_n] = 3u8;
+                cl_freq[17i64] = cl_freq[17i64] + 1i64;
+                out_n = out_n + 1i64;
+                run = 0i64;
+            }
+            while (run > 0i64) decreases run {
+                cl_syms[out_n] = 0u8;
+                cl_extra_val[out_n] = 0u8;
+                cl_extra_bits[out_n] = 0u8;
+                cl_freq[0i64] = cl_freq[0i64] + 1i64;
+                out_n = out_n + 1i64;
+                run = run - 1i64;
+            }
+        } else {
+            cl_syms[out_n] = val;
+            cl_extra_val[out_n] = 0u8;
+            cl_extra_bits[out_n] = 0u8;
+            int64:vi = val => int64;
+            cl_freq[vi] = cl_freq[vi] + 1i64;
+            out_n = out_n + 1i64;
+            int64:rem = run - 1i64;
+            while (rem >= 3i64) decreases rem {
+                int64:take = is (rem > 6i64) : 6i64 : rem;
+                cl_syms[out_n] = 16u8;
+                cl_extra_val[out_n] = (take - 3i64) =>! uint8;
+                cl_extra_bits[out_n] = 2u8;
+                cl_freq[16i64] = cl_freq[16i64] + 1i64;
+                out_n = out_n + 1i64;
+                rem = rem - take;
+            }
+            while (rem > 0i64) decreases rem {
+                cl_syms[out_n] = val;
+                cl_extra_val[out_n] = 0u8;
+                cl_extra_bits[out_n] = 0u8;
+                cl_freq[vi] = cl_freq[vi] + 1i64;
+                out_n = out_n + 1i64;
+                rem = rem - 1i64;
+            }
+        }
+    }
+    pass out_n;
+};
+
+// Emit `raw_slice` as 1..4 RFC 1951 Stored (`BTYPE=00`) sub-blocks of <= 65,535 bytes.
+func:emit_stored_subblocks = bool(BitWriter->:bw, uint8[]:bit_out, int64->:bit_pos,
+                                  fixed uint8[]:raw_slice, bool:bfinal) never fails {
+    int64:total = raw_slice.len;
+    if (total == 0i64) {
+        uint64:hdr = is (bfinal) : 1u64 : 0u64;
+        if (!(raw write_bits(bw, bit_out, bit_pos, hdr, 3i64))) { pass false; }
+        if (!(raw finish_write(bw, bit_out, bit_pos))) { pass false; }
+        int64:p = <-bit_pos;
+        if (p > bit_out.len - 4i64) { pass false; }
+        bit_out[p] = 0u8;
+        bit_out[p + 1i64] = 0u8;
+        bit_out[p + 2i64] = 255u8;
+        bit_out[p + 3i64] = 255u8;
+        <-bit_pos = p + 4i64;
+        pass true;
+    }
+
+    int64:off = 0i64;
+    while (off < total) decreases (total - off) {
+        int64:rem = total - off;
+        int64:chunk = is (rem > STORED_MAX_LEN) : STORED_MAX_LEN : rem;
+        bool:is_last = bfinal && (off + chunk == total);
+        uint64:hdr = is (is_last) : 1u64 : 0u64;
+        if (!(raw write_bits(bw, bit_out, bit_pos, hdr, 3i64))) { pass false; }
+        if (!(raw finish_write(bw, bit_out, bit_pos))) { pass false; }
+        int64:p = <-bit_pos;
+        if (p > bit_out.len - (4i64 + chunk)) { pass false; }
+        uint32:len_u = chunk =>! uint32;
+        uint32:nlen_u = (len_u ^ 0FFFFhexu32) & 0FFFFhexu32;
+        bit_out[p] = (len_u & 255u32) =>! uint8;
+        bit_out[p + 1i64] = ((len_u >> 8u32) & 255u32) =>! uint8;
+        bit_out[p + 2i64] = (nlen_u & 255u32) =>! uint8;
+        bit_out[p + 3i64] = ((nlen_u >> 8u32) & 255u32) =>! uint8;
+        p = p + 4i64;
+        int64:c = 0i64;
+        while (c < chunk) decreases (chunk - c) {
+            bit_out[p + c] = raw_slice[off + c];
+            c = c + 1i64;
+        }
+        <-bit_pos = p + chunk;
+        off = off + chunk;
+    }
+    pass true;
+};
+
+// Emit `sym_buf[0...sym_count]` + `EOB` (`256`) using prebuilt LSB-reversed `lit_codes/lit_lens` and `dist_codes/dist_lens`.
+func:emit_huffman_tokens = bool(BitWriter->:bw, uint8[]:bit_out, int64->:bit_pos,
+                                fixed uint32[]:sym_buf, int64:sym_count,
+                                fixed uint16[]:lit_codes, fixed uint8[]:lit_lens,
+                                fixed uint16[]:dist_codes, fixed uint8[]:dist_lens) never fails {
+    int64:i = 0i64;
+    while (i < sym_count) decreases (sym_count - i) {
+        uint32:tok = sym_buf[i];
+        if ((tok & SYM_MATCH_BIT) == 0u32) {
+            int64:lit = (tok & 255u32) => int64;
+            if (!(raw write_bits(bw, bit_out, bit_pos, lit_codes[lit] => uint64, lit_lens[lit] => int64))) {
+                pass false;
+            }
+        } else {
+            int64:mlen = (((tok >> 16u32) & 255u32) => int64) + 3i64;
+            int64:mdist = ((tok & 32767u32) => int64) + 1i64;
+
+            int64:lslot = LEN_SLOT_LUT[mlen - 3i64] => int64;
+            int64:lsym = 257i64 + lslot;
+            int64:lclen = lit_lens[lsym] => int64;
+            int64:lex_b = DEFLATE_LEN_EXTRA[lslot] => int64;
+            uint64:lex_v = (mlen - (DEFLATE_LEN_BASE[lslot] => int64)) =>! uint64;
+            uint64:lword = (lit_codes[lsym] => uint64) | (lex_v << (lclen =>! uint64));
+            if (!(raw write_bits(bw, bit_out, bit_pos, lword, lclen + lex_b))) {
+                pass false;
+            }
+
+            int64:dslot = raw dist_to_slot(mdist);
+            int64:dclen = dist_lens[dslot] => int64;
+            int64:dex_b = DEFLATE_DIST_EXTRA[dslot] => int64;
+            uint64:dex_v = (mdist - (DEFLATE_DIST_BASE[dslot] => int64)) =>! uint64;
+            uint64:dword = (dist_codes[dslot] => uint64) | (dex_v << (dclen =>! uint64));
+            if (!(raw write_bits(bw, bit_out, bit_pos, dword, dclen + dex_b))) {
+                pass false;
+            }
+        }
+        i = i + 1i64;
+    }
+
+    // End-of-block symbol 256.
+    pass (raw write_bits(bw, bit_out, bit_pos, lit_codes[256i64] => uint64, lit_lens[256i64] => int64));
+};
+
+// Compress and serialize `raw_slice` (`hist_buf[bstart...(bstart + consumed)]`, tokenized into
+// `sym_buf[0...sym_count]` when `level >= 1`) into `bit_out` starting at `*bit_pos`, choosing
+// whichever of Stored, Fixed, and Dynamic uses the fewest output bits.
+func:emit_best_block = CmpStatus(DeflateEncState->:st, uint8[]:bit_out, int64->:bit_pos,
+                                 fixed uint8[]:raw_slice, fixed uint32[]:sym_buf,
+                                 int64:sym_count, bool:bfinal, int64->:entries_built) never fails {
+    <-entries_built = 0i64;
+    if (st.level == 0i32) {
+        if (!(raw emit_stored_subblocks(@st.bw, bit_out, bit_pos, raw_slice, bfinal))) {
+            pass CmpStatus.ErrOutputLimitExceeded;
+        }
+        pass CmpStatus.Ok;
+    }
+
+    // 1. Histogram literals/lengths (0..285, including EOB 256) and distances (0..29).
+    int64[286]:lit_freq = [];
+    int64[30]:dist_freq = [];
+    lit_freq[256i64] = 1i64;
+
+    int64:i = 0i64;
+    while (i < sym_count) decreases (sym_count - i) {
+        uint32:tok = sym_buf[i];
+        if ((tok & SYM_MATCH_BIT) == 0u32) {
+            int64:lit = (tok & 255u32) => int64;
+            lit_freq[lit] = lit_freq[lit] + 1i64;
+        } else {
+            int64:mlen = (((tok >> 16u32) & 255u32) => int64) + 3i64;
+            int64:mdist = ((tok & 32767u32) => int64) + 1i64;
+            int64:lslot = LEN_SLOT_LUT[mlen - 3i64] => int64;
+            int64:dslot = raw dist_to_slot(mdist);
+            lit_freq[257i64 + lslot] = lit_freq[257i64 + lslot] + 1i64;
+            dist_freq[dslot] = dist_freq[dslot] + 1i64;
+        }
+        i = i + 1i64;
+    }
+
+    // 2. Build 15-bit Package-Merge optimal lengths for lit/len and distance alphabets.
+    uint8[286]:dyn_lit_lens = [];
+    uint8[30]:dyn_dist_lens = [];
+    CmpStatus:pm1 = raw package_merge_lengths(lit_freq[0i64...286i64], 15i64, dyn_lit_lens[0i64...286i64]);
+    if (pm1 != CmpStatus.Ok) { pass pm1; }
+    CmpStatus:pm2 = raw package_merge_lengths(dist_freq[0i64...30i64], 15i64, dyn_dist_lens[0i64...30i64]);
+    if (pm2 != CmpStatus.Ok) { pass pm2; }
+
+    int64:hlit = 286i64;
+    while ((hlit > 257i64) && (dyn_lit_lens[hlit - 1i64] == 0u8)) decreases hlit {
+        hlit = hlit - 1i64;
+    }
+    int64:hdist = 30i64;
+    while ((hdist > 1i64) && (dyn_dist_lens[hdist - 1i64] == 0u8)) decreases hdist {
+        hdist = hdist - 1i64;
+    }
+
+    uint8[316]:combined_lens = [];
+    int64:cidx = 0i64;
+    while (cidx < hlit) decreases (hlit - cidx) {
+        combined_lens[cidx] = dyn_lit_lens[cidx];
+        cidx = cidx + 1i64;
+    }
+    int64:didx = 0i64;
+    while (didx < hdist) decreases (hdist - didx) {
+        combined_lens[hlit + didx] = dyn_dist_lens[didx];
+        didx = didx + 1i64;
+    }
+
+    uint8[316]:cl_syms = [];
+    uint8[316]:cl_ex_val = [];
+    uint8[316]:cl_ex_bits = [];
+    int64[19]:cl_freq = [];
+    int64:cl_count = raw encode_codelen_rle(
+        combined_lens[0i64...(hlit + hdist)],
+        hlit + hdist,
+        cl_syms[0i64...316i64],
+        cl_ex_val[0i64...316i64],
+        cl_ex_bits[0i64...316i64],
+        cl_freq[0i64...19i64]
+    );
+
+    uint8[19]:cl_lens = [];
+    CmpStatus:pm3 = raw package_merge_lengths(cl_freq[0i64...19i64], 7i64, cl_lens[0i64...19i64]);
+    if (pm3 != CmpStatus.Ok) { pass pm3; }
+
+    int64:hclen = 19i64;
+    while (hclen > 4i64) decreases hclen {
+        int64:ord_sym = DEFLATE_CODELEN_ORDER[hclen - 1i64] => int64;
+        if (cl_lens[ord_sym] != 0u8) {
+            break;
+        }
+        hclen = hclen - 1i64;
+    }
+    <-entries_built = hlit + hdist + 19i64;
+
+    // 3. Exact bit-cost comparison of Stored vs Fixed vs Dynamic.
+    int64:pending_mod8 = st.bw.pending % 8i64;
+    int64:pad0 = (8i64 - ((pending_mod8 + 3i64) % 8i64)) % 8i64;
+    int64:num_stored = is (raw_slice.len == 0i64) : 1i64 : (((raw_slice.len - 1i64) / STORED_MAX_LEN) + 1i64);
+    int64:stored_bits = (3i64 + pad0 + 32i64) + (num_stored - 1i64) * 40i64 + raw_slice.len * 8i64;
+
+    int64:fixed_bits = 3i64;
+    int64:dyn_bits = 3i64 + 5i64 + 5i64 + 4i64 + 3i64 * hclen;
+
+    int64:ci = 0i64;
+    while (ci < cl_count) decreases (cl_count - ci) {
+        int64:cs = cl_syms[ci] => int64;
+        dyn_bits = dyn_bits + (cl_lens[cs] => int64) + (cl_ex_bits[ci] => int64);
+        ci = ci + 1i64;
+    }
+
+    int64:s = 0i64;
+    while (s < 286i64) decreases (286i64 - s) {
+        int64:f = lit_freq[s];
+        if (f > 0i64) {
+            int64:ex = is (s >= 257i64) : (DEFLATE_LEN_EXTRA[s - 257i64] => int64) : 0i64;
+            fixed_bits = fixed_bits + f * ((raw fixed_lit_bits(s)) + ex);
+            dyn_bits = dyn_bits + f * ((dyn_lit_lens[s] => int64) + ex);
+        }
+        s = s + 1i64;
+    }
+
+    int64:d = 0i64;
+    while (d < 30i64) decreases (30i64 - d) {
+        int64:df = dist_freq[d];
+        if (df > 0i64) {
+            int64:dex = DEFLATE_DIST_EXTRA[d] => int64;
+            fixed_bits = fixed_bits + df * (5i64 + dex);
+            dyn_bits = dyn_bits + df * ((dyn_dist_lens[d] => int64) + dex);
+        }
+        d = d + 1i64;
+    }
+
+    // Compare final byte-rounded stream offsets so non-byte-aligned Fixed/Dynamic blocks
+    // never cause a subsequent Stored block to exceed `deflate_encode_bound`.
+    int64:stored_end_bytes = (pending_mod8 + stored_bits + 7i64) / 8i64;
+    int64:fixed_end_bytes = (pending_mod8 + fixed_bits + 7i64) / 8i64;
+    int64:dyn_end_bytes = (pending_mod8 + dyn_bits + 7i64) / 8i64;
+
+    bool:use_fixed = (fixed_bits <= dyn_bits);
+    int64:huff_bits = is (use_fixed) : fixed_bits : dyn_bits;
+    int64:huff_end_bytes = is (use_fixed) : fixed_end_bytes : dyn_end_bytes;
+
+    if ((stored_bits <= huff_bits) || (stored_end_bytes < huff_end_bytes)) {
+        if (!(raw emit_stored_subblocks(@st.bw, bit_out, bit_pos, raw_slice, bfinal))) {
+            pass CmpStatus.ErrOutputLimitExceeded;
+        }
+        pass CmpStatus.Ok;
+    }
+
+    if (use_fixed) {
+        uint8[288]:fix_lit_lens = [];
+        uint8[32]:fix_dist_lens = [];
+        int64:fi = 0i64;
+        while (fi < 288i64) decreases (288i64 - fi) {
+            fix_lit_lens[fi] = (raw fixed_lit_bits(fi)) =>! uint8;
+            fi = fi + 1i64;
+        }
+        int64:fdi = 0i64;
+        while (fdi < 32i64) decreases (32i64 - fdi) {
+            fix_dist_lens[fdi] = 5u8;
+            fdi = fdi + 1i64;
+        }
+        uint16[288]:fix_lit_codes = [];
+        uint16[32]:fix_dist_codes = [];
+        if ((raw build_canonical_codes(fix_lit_lens[0i64...288i64], 15i64, fix_lit_codes[0i64...288i64])) != CmpStatus.Ok) {
+            pass CmpStatus.ErrInvalidHeader;
+        }
+        if ((raw build_canonical_codes(fix_dist_lens[0i64...32i64], 15i64, fix_dist_codes[0i64...32i64])) != CmpStatus.Ok) {
+            pass CmpStatus.ErrInvalidHeader;
+        }
+        uint64:fhdr = (is (bfinal) : 1u64 : 0u64) | 2u64;  // BTYPE = 01
+        if (!(raw write_bits(@st.bw, bit_out, bit_pos, fhdr, 3i64))) {
+            pass CmpStatus.ErrOutputLimitExceeded;
+        }
+        if (!(raw emit_huffman_tokens(
+            @st.bw, bit_out, bit_pos, sym_buf, sym_count,
+            fix_lit_codes[0i64...288i64], fix_lit_lens[0i64...288i64],
+            fix_dist_codes[0i64...32i64], fix_dist_lens[0i64...32i64]
+        ))) {
+            pass CmpStatus.ErrOutputLimitExceeded;
+        }
+    } else {
+        uint16[286]:dyn_lit_codes = [];
+        uint16[30]:dyn_dist_codes = [];
+        uint16[19]:cl_codes = [];
+        if ((raw build_canonical_codes(dyn_lit_lens[0i64...286i64], 15i64, dyn_lit_codes[0i64...286i64])) != CmpStatus.Ok) {
+            pass CmpStatus.ErrInvalidHeader;
+        }
+        if ((raw build_canonical_codes(dyn_dist_lens[0i64...30i64], 15i64, dyn_dist_codes[0i64...30i64])) != CmpStatus.Ok) {
+            pass CmpStatus.ErrInvalidHeader;
+        }
+        if ((raw build_canonical_codes(cl_lens[0i64...19i64], 7i64, cl_codes[0i64...19i64])) != CmpStatus.Ok) {
+            pass CmpStatus.ErrInvalidHeader;
+        }
+
+        // Dynamic block header: BFINAL (1) | BTYPE=10 (2) | HLIT-257 (5) | HDIST-1 (5) | HCLEN-4 (4) = 17 bits.
+        uint64:dhdr = (is (bfinal) : 1u64 : 0u64)
+            | 4u64
+            | (((hlit - 257i64) =>! uint64) << 3u64)
+            | (((hdist - 1i64) =>! uint64) << 8u64)
+            | (((hclen - 4i64) =>! uint64) << 13u64);
+        if (!(raw write_bits(@st.bw, bit_out, bit_pos, dhdr, 17i64))) {
+            pass CmpStatus.ErrOutputLimitExceeded;
+        }
+
+        int64:hi = 0i64;
+        while (hi < hclen) decreases (hclen - hi) {
+            int64:ord_sym = DEFLATE_CODELEN_ORDER[hi] => int64;
+            if (!(raw write_bits(@st.bw, bit_out, bit_pos, cl_lens[ord_sym] => uint64, 3i64))) {
+                pass CmpStatus.ErrOutputLimitExceeded;
+            }
+            hi = hi + 1i64;
+        }
+
+        int64:ri = 0i64;
+        while (ri < cl_count) decreases (cl_count - ri) {
+            int64:cs = cl_syms[ri] => int64;
+            int64:clen = cl_lens[cs] => int64;
+            int64:ceb = cl_ex_bits[ri] => int64;
+            uint64:cword = (cl_codes[cs] => uint64) | ((cl_ex_val[ri] => uint64) << (clen =>! uint64));
+            if (!(raw write_bits(@st.bw, bit_out, bit_pos, cword, clen + ceb))) {
+                pass CmpStatus.ErrOutputLimitExceeded;
+            }
+            ri = ri + 1i64;
+        }
+
+        if (!(raw emit_huffman_tokens(
+            @st.bw, bit_out, bit_pos, sym_buf, sym_count,
+            dyn_lit_codes[0i64...286i64], dyn_lit_lens[0i64...286i64],
+            dyn_dist_codes[0i64...30i64], dyn_dist_lens[0i64...30i64]
+        ))) {
+            pass CmpStatus.ErrOutputLimitExceeded;
+        }
+    }
+
+    if (bfinal) {
+        if (!(raw finish_write(@st.bw, bit_out, bit_pos))) {
+            pass CmpStatus.ErrOutputLimitExceeded;
+        }
+    } else {
+        discard(raw flush_bytes(@st.bw, bit_out, bit_pos));
+    }
+    pass CmpStatus.Ok;
+};
+
+// Compress one buffered chunk from `hist_buf[st.block_start ... st.write_end]` into `bit_out`.
+// Note: if `sym_buf` fills (`65,535` symbols) before `st.write_end`, only the `consumed` prefix
+// is emitted and `st.block_start` advances to `st.block_start + consumed`!
+func:compress_pending_block = CmpStatus(DeflateEncState->:st, uint8[]:hist_buf,
+                                        uint32[]:sym_buf, uint8[]:bit_out,
+                                        int64[]:hash_buf, bool:want_final,
+                                        bool:append_sync_marker,
+                                        int64->:entries_out) never fails {
+    int64:bstart = st.block_start;
+    int64:bend = st.write_end;
+    int64:avail_raw = bend - bstart;
+    int64:consumed = avail_raw;
+    int64:sym_count = 0i64;
+
+    if ((st.level >= 1i32) && (avail_raw > 0i64)) {
+        if (st.level == 1i32) {
+            sym_count = raw tokenize_fast_l1(
+                st, hist_buf[0i64...bend], bstart, bend, hash_buf, sym_buf, @consumed
+            );
+        } else {
+            sym_count = raw tokenize_greedy_chain(
+                st, hist_buf[0i64...bend], bstart, bend, hash_buf, sym_buf, @consumed
+            );
+        }
+    }
+
+    bool:is_final_now = want_final && (bstart + consumed == bend);
+    int64:bit_pos = st.out_len;
+    int64:entries = 0i64;
+
+    if ((avail_raw > 0i64) || is_final_now) {
+        CmpStatus:berr = raw emit_best_block(
+            st, bit_out, @bit_pos,
+            hist_buf[bstart...(bstart + consumed)],
+            sym_buf, sym_count, is_final_now, @entries
+        );
+        if (berr != CmpStatus.Ok) {
+            pass berr;
+        }
+        st.emitted_any_block = true;
+    }
+
+    st.block_start = bstart + consumed;
+    if (st.block_start == st.write_end) {
+        drop slide_history(st, hist_buf);
+    }
+
+    if (append_sync_marker && (st.block_start == st.write_end) && (!is_final_now)) {
+        uint8[1]:empty_b = [0u8];
+        if (!(raw emit_stored_subblocks(@st.bw, bit_out, @bit_pos, empty_b[0i64...0i64], false))) {
+            pass CmpStatus.ErrOutputLimitExceeded;
+        }
+        st.emitted_any_block = true;
+        st.synced_at_boundary = true;
+    }
+
+    st.out_len = bit_pos;
+    if (is_final_now) {
+        st.finish_latched = true;
+    }
+    <-entries_out = entries;
+    pass CmpStatus.Ok;
+};
+
+func:drain_bit_out = int64(DeflateEncState->:st, fixed uint8[]:bit_out,
+                           uint8[]:dst, int64->:dst_pos) never fails {
+    int64:pend = st.out_len - st.out_pos;
+    int64:room = dst.len - <-dst_pos;
+    if ((pend <= 0i64) || (room <= 0i64)) {
+        if (pend <= 0i64) {
+            st.out_pos = 0i64;
+            st.out_len = 0i64;
+        }
+        pass 0i64;
+    }
+    int64:take = is (pend < room) : pend : room;
+    int64:dp = <-dst_pos;
+    int64:sp = st.out_pos;
+    int64:i = 0i64;
+    while (i < take) decreases (take - i) {
+        dst[dp + i] = bit_out[sp + i];
+        i = i + 1i64;
+    }
+    <-dst_pos = dp + take;
+    st.out_pos = sp + take;
+    if (st.out_pos >= st.out_len) {
+        st.out_pos = 0i64;
+        st.out_len = 0i64;
+    }
+    pass take;
+};
+
+// Sans-I/O streaming RFC 1951 DEFLATE encoder step (`WP-08` Levels 0..3 & `FastPng`).
+pub func:deflate_enc_step = StepOutcome(DeflateEncState->:st, CmpStream->:stream,
+                                        CompressLimits:lim, TickBudget->:ticks,
+                                        fixed uint8[]:src, fixed uint8[]:dict,
+                                        uint8[]:hist_buf, uint32[]:sym_buf,
+                                        uint8[]:bit_out, int64[]:hash_buf,
+                                        uint8[]:dst, FlushMode:flush) never fails {
+    if (stream.err != CmpStatus.Ok) {
+        st.last_err = stream.err;
+        st.phase = DeflateEncPhase.Failed;
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (st.phase == DeflateEncPhase.Failed) {
+        CmpStatus:sticky = is (st.last_err != CmpStatus.Ok) : st.last_err : CmpStatus.ErrUnsupportedCodec;
+        stream.err = sticky;
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: sticky,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (st.phase == DeflateEncPhase.Done) {
+        pass StepOutcome{
+            status: StepStatus.StreamDone, err: CmpStatus.Ok,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if ((hist_buf.len < DEFLATE_ENC_HIST_CAP)
+        || (sym_buf.len < DEFLATE_ENC_SYM_CAP)
+        || (bit_out.len < DEFLATE_ENC_BIT_OUT_CAP)
+        || (hash_buf.len < DEFLATE_ENC_HASH_CAP)) {
+        drop fail_enc(st, stream, CmpStatus.ErrWindowLimitExceeded);
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+
+    if (!st.dict_seeded) {
+        drop seed_dictionary(st, hist_buf, hash_buf, dict);
+    }
+
+    int64:in_pos = 0i64;
+    int64:out_pos = 0i64;
+    int64:max_loops = src.len + dst.len + 16i64;
+    int64:loop_i = 0i64;
+
+    while (loop_i < max_loops) decreases (max_loops - loop_i) {
+        loop_i = loop_i + 1i64;
+
+        // 1. Always drain pending serialized bits first.
+        if (st.out_pos < st.out_len) {
+            int64:preview_pend = st.out_len - st.out_pos;
+            int64:preview_room = dst.len - out_pos;
+            if (preview_room <= 0i64) {
+                pass StepOutcome{
+                    status: StepStatus.HasMoreOutput, err: CmpStatus.Ok,
+                    bytes_read: in_pos, bytes_written: out_pos,
+                    total_in: stream.total_in, total_out: stream.total_out
+                };
+            }
+            int64:take_out = is (preview_pend < preview_room) : preview_pend : preview_room;
+            CmpStatus:derr = raw cmp_advance(stream, lim, ticks, 0i64, take_out, 0i64);
+            if (derr != CmpStatus.Ok) {
+                drop fail_enc(st, stream, derr);
+                pass StepOutcome{
+                    status: StepStatus.ErrFailed, err: derr,
+                    bytes_read: in_pos, bytes_written: out_pos,
+                    total_in: stream.total_in, total_out: stream.total_out
+                };
+            }
+            discard(raw drain_bit_out(st, bit_out, dst, @out_pos));
+            if (st.out_pos < st.out_len) {
+                pass StepOutcome{
+                    status: StepStatus.HasMoreOutput, err: CmpStatus.Ok,
+                    bytes_read: in_pos, bytes_written: out_pos,
+                    total_in: stream.total_in, total_out: stream.total_out
+                };
+            }
+        }
+
+        if (st.finish_latched) {
+            st.phase = DeflateEncPhase.Done;
+            pass StepOutcome{
+                status: StepStatus.StreamDone, err: CmpStatus.Ok,
+                bytes_read: in_pos, bytes_written: out_pos,
+                total_in: stream.total_in, total_out: stream.total_out
+            };
+        }
+
+        // 2. Absorb new `src` bytes into `hist_buf` up to `DEFLATE_ENC_RAW_BLOCK_CAP`.
+        int64:buffered = st.write_end - st.block_start;
+        int64:room_block = DEFLATE_ENC_RAW_BLOCK_CAP - buffered;
+        if ((st.write_end + room_block) > DEFLATE_ENC_HIST_CAP) {
+            drop slide_history(st, hist_buf);
+            buffered = st.write_end - st.block_start;
+            room_block = DEFLATE_ENC_RAW_BLOCK_CAP - buffered;
+        }
+        int64:in_rem = src.len - in_pos;
+        if ((in_rem > 0i64) && (room_block > 0i64)) {
+            int64:take_in = is (in_rem < room_block) : in_rem : room_block;
+            CmpStatus:ierr = raw cmp_advance(stream, lim, ticks, take_in, 0i64, 0i64);
+            if (ierr != CmpStatus.Ok) {
+                drop fail_enc(st, stream, ierr);
+                pass StepOutcome{
+                    status: StepStatus.ErrFailed, err: ierr,
+                    bytes_read: in_pos, bytes_written: out_pos,
+                    total_in: stream.total_in, total_out: stream.total_out
+                };
+            }
+            int64:we = st.write_end;
+            int64:c = 0i64;
+            while (c < take_in) decreases (take_in - c) {
+                hist_buf[we + c] = src[in_pos + c];
+                c = c + 1i64;
+            }
+            st.write_end = we + take_in;
+            in_pos = in_pos + take_in;
+            st.synced_at_boundary = false;
+            buffered = st.write_end - st.block_start;
+        }
+
+        // 3. Decide whether to compress a block now.
+        bool:at_src_end = (in_pos >= src.len);
+        bool:block_full = (buffered >= DEFLATE_ENC_RAW_BLOCK_CAP);
+        bool:do_sync = (flush == FlushMode.SyncFlush) && at_src_end && ((buffered > 0i64) || (!st.synced_at_boundary));
+        bool:do_finish = (flush == FlushMode.Finish) && at_src_end;
+
+        if ((!block_full) && (!do_sync) && (!do_finish)) {
+            pass StepOutcome{
+                status: StepStatus.NeedsMoreInput, err: CmpStatus.Ok,
+                bytes_read: in_pos, bytes_written: out_pos,
+                total_in: stream.total_in, total_out: stream.total_out
+            };
+        }
+
+        int64:entries_built = 0i64;
+        CmpStatus:cerr = raw compress_pending_block(
+            st, hist_buf, sym_buf, bit_out, hash_buf,
+            do_finish, do_sync, @entries_built
+        );
+        if (cerr != CmpStatus.Ok) {
+            drop fail_enc(st, stream, cerr);
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: cerr,
+                bytes_read: in_pos, bytes_written: out_pos,
+                total_in: stream.total_in, total_out: stream.total_out
+            };
+        }
+        if (entries_built > 0i64) {
+            CmpStatus:terr = raw cmp_advance(stream, lim, ticks, 0i64, 0i64, entries_built);
+            if (terr != CmpStatus.Ok) {
+                drop fail_enc(st, stream, terr);
+                pass StepOutcome{
+                    status: StepStatus.ErrFailed, err: terr,
+                    bytes_read: in_pos, bytes_written: out_pos,
+                    total_in: stream.total_in, total_out: stream.total_out
+                };
+            }
+        }
+    }
+
+    pass StepOutcome{
+        status: is (st.out_pos < st.out_len) : StepStatus.HasMoreOutput : StepStatus.NeedsMoreInput,
+        err: CmpStatus.Ok,
+        bytes_read: in_pos,
+        bytes_written: out_pos,
+        total_in: stream.total_in,
+        total_out: stream.total_out
+    };
+};
+
+// One-shot RFC 1951 DEFLATE encoder with explicit strategy (`Default` or `FastPng`).
+pub func:deflate_encode_all_mode = StepOutcome(CompressLimits:lim, int32:level,
+                                               DeflateStrategy:strategy,
+                                               fixed uint8[]:src, fixed uint8[]:dict,
+                                               uint8[]:dst) never fails {
+    DeflateEncState:st = raw deflate_enc_init_mode(level, strategy);
+    CmpStream:stream = CmpStream{
+        id: StreamId{ i: 1i64 },
+        active: true,
+        kind: CodecKind.DeflateRaw,
+        level: level,
+        dict: NO_DICT,
+        err: CmpStatus.Ok,
+        total_in: 0i64,
+        total_out: 0i64,
+        window_used: 0i64
+    };
+    TickBudget:ticks = raw cmp_tick_budget(lim);
+    buffer:hist_buf = buffer_new(DEFLATE_ENC_HIST_CAP);
+    List<uint32>:sym_buf = raw list_init::<uint32>(DEFLATE_ENC_SYM_CAP);
+    int64:si = 0i64;
+    while (si < DEFLATE_ENC_SYM_CAP) decreases (DEFLATE_ENC_SYM_CAP - si) {
+        drop list_push(@sym_buf, 0u32);
+        si = si + 1i64;
+    }
+    buffer:bit_out = buffer_new(DEFLATE_ENC_BIT_OUT_CAP);
+    List<int64>:hash_buf = raw list_init::<int64>(DEFLATE_ENC_HASH_CAP);
+    int64:hi = 0i64;
+    while (hi < DEFLATE_ENC_HASH_CAP) decreases (DEFLATE_ENC_HASH_CAP - hi) {
+        drop list_push(@hash_buf, 0i64);
+        hi = hi + 1i64;
+    }
+
+    int64:in_cur = 0i64;
+    int64:out_cur = 0i64;
+    int64:max_steps = (src.len / STORED_MAX_LEN) + 32i64;
+    int64:step_i = 0i64;
+    while (step_i < max_steps) decreases (max_steps - step_i) {
+        StepOutcome:res = raw deflate_enc_step(
+            @st, @stream, lim, @ticks,
+            src[in_cur...src.len], dict,
+            hist_buf[0i64...DEFLATE_ENC_HIST_CAP],
+            sym_buf[0i64...DEFLATE_ENC_SYM_CAP],
+            bit_out[0i64...DEFLATE_ENC_BIT_OUT_CAP],
+            hash_buf[0i64...DEFLATE_ENC_HASH_CAP],
+            dst[out_cur...dst.len],
+            FlushMode.Finish
+        );
+        in_cur = in_cur + res.bytes_read;
+        out_cur = out_cur + res.bytes_written;
+        if (res.status == StepStatus.StreamDone) {
+            pass StepOutcome{
+                status: StepStatus.StreamDone,
+                err: CmpStatus.Ok,
+                bytes_read: in_cur,
+                bytes_written: out_cur,
+                total_in: res.total_in,
+                total_out: res.total_out
+            };
+        }
+        if (res.status == StepStatus.ErrFailed) {
+            pass res;
+        }
+        if ((res.status == StepStatus.HasMoreOutput) && (out_cur >= dst.len)) {
+            pass StepOutcome{
+                status: StepStatus.ErrFailed,
+                err: CmpStatus.ErrOutputLimitExceeded,
+                bytes_read: in_cur,
+                bytes_written: out_cur,
+                total_in: res.total_in,
+                total_out: res.total_out
+            };
+        }
+        step_i = step_i + 1i64;
+    }
+    pass StepOutcome{
+        status: StepStatus.ErrFailed,
+        err: CmpStatus.ErrOutputLimitExceeded,
+        bytes_read: in_cur,
+        bytes_written: out_cur,
+        total_in: stream.total_in,
+        total_out: stream.total_out
+    };
+};
+
+pub func:deflate_encode_all = StepOutcome(CompressLimits:lim, int32:level,
+                                          fixed uint8[]:src, fixed uint8[]:dict,
+                                          uint8[]:dst) never fails {
+    pass (raw deflate_encode_all_mode(lim, level, DeflateStrategy.Default, src, dict, dst));
+};
