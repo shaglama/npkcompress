@@ -1,0 +1,620 @@
+mod:wp06_huff_tables;
+
+use "../src/deflate/huff_tables.npk".*;
+use "../src/session/bit_io.npk".*;
+
+fixed uint32:POISON = 0DEADBEEFhexu32;
+
+func:next_rng = uint64(uint64->:state) never fails {
+    uint64:x = <-state;
+    x = x ^ (x << 13u64);
+    x = x ^ (x >> 7u64);
+    x = x ^ (x << 17u64);
+    <-state = x;
+    pass x;
+};
+
+// Fixed NIKOS proof harness exercising Kraft validation, 2-level table builds,
+// lookup resolution, fixed tables, canonical encoding, and Package-Merge.
+pub func:nikos_proof_harness = int32() never fails {
+    int64[8]:freqs = [34i64, 21i64, 13i64, 8i64, 5i64, 3i64, 2i64, 1i64];
+    uint8[19]:cl_lens = [];
+    uint16[19]:cl_codes = [];
+    if ((raw package_merge_lengths(freqs[0i64...8i64], 5i64, cl_lens[0i64...8i64])) != CmpStatus.Ok) {
+        pass 1i32;
+    }
+    if ((raw validate_kraft(cl_lens[0i64...19i64], 7i64, false, false)) != CmpStatus.Ok) {
+        pass 2i32;
+    }
+    if ((raw build_canonical_codes(cl_lens[0i64...19i64], 7i64, cl_codes[0i64...19i64])) != CmpStatus.Ok) {
+        pass 3i32;
+    }
+    uint32[128]:cl_tbl = [];
+    HuffTableMeta:cm = raw build_codelen_table(cl_lens[0i64...19i64], cl_tbl[0i64...128i64]);
+    if ((cm.status != CmpStatus.Ok) || (cm.entries_used != 128i64)) { pass 4i32; }
+    uint32:e0 = raw huff_lookup_15(cl_tbl[0i64...128i64], cm.root_bits, cl_codes[0i64] => uint64);
+    if (((raw huff_val(e0)) != 0u32) || ((raw huff_flags(e0)) != HUFF_FLAG_CODELEN)) { pass 5i32; }
+
+    // Oversubscribed code-length tree rejected without touching slot 0.
+    cl_tbl[0i64] = POISON;
+    cl_lens[0i64] = 1u8;
+    cl_lens[1i64] = 1u8;
+    HuffTableMeta:bad = raw build_codelen_table(cl_lens[0i64...19i64], cl_tbl[0i64...128i64]);
+    if ((bad.status != CmpStatus.ErrOversubscribedTree) || (cl_tbl[0i64] != POISON)) { pass 6i32; }
+
+    // Fixed distance table: legal symbol 0 and illegal symbol 31.
+    uint32[64]:fd_tbl = [];
+    HuffTableMeta:fdm = raw build_fixed_dist_table(fd_tbl[0i64...64i64]);
+    if ((fdm.status != CmpStatus.Ok) || (fdm.entries_used != 64i64)) { pass 7i32; }
+    if ((raw huff_flags(raw huff_lookup_15(fd_tbl[0i64...64i64], 6i64, 31u64))) != HUFF_FLAG_ILLEGAL) {
+        pass 8i32;
+    }
+
+    // Empty and single-symbol distance trees (RFC 1951 §3.2.7).
+    uint8[30]:dlens = [];
+    uint32[592]:dtbl = [];
+    HuffTableMeta:empty_d = raw build_dist_table(dlens[0i64...30i64], dtbl[0i64...592i64]);
+    if ((empty_d.status != CmpStatus.Ok) || (!empty_d.dist_empty) || (empty_d.entries_used != 0i64)) {
+        pass 9i32;
+    }
+    dlens[4i64] = 1u8;
+    HuffTableMeta:one_d = raw build_dist_table(dlens[0i64...30i64], dtbl[0i64...592i64]);
+    if ((one_d.status != CmpStatus.Ok) || (one_d.dist_empty) || (one_d.entries_used != 64i64)) {
+        pass 10i32;
+    }
+    uint32:d_ok = raw huff_lookup_15(dtbl[0i64...592i64], 6i64, 0u64);
+    uint32:d_bad = raw huff_lookup_15(dtbl[0i64...592i64], 6i64, 1u64);
+    if (((raw huff_val(d_ok)) != 5u32) || ((raw huff_extra(d_ok)) != 1u32)) { pass 11i32; }
+    if ((raw huff_flags(d_bad)) != HUFF_FLAG_ILLEGAL) { pass 12i32; }
+    pass 0i32;
+};
+
+func:fill_u32 = NIL(uint32[]:arr, uint32:val) never fails {
+    int64:i = 0i64;
+    while (i < arr.len) decreases (arr.len - i) {
+        arr[i] = val;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:all_equal_u32 = bool(fixed uint32[]:arr, uint32:val) never fails {
+    int64:i = 0i64;
+    while (i < arr.len) decreases (arr.len - i) {
+        if (arr[i] != val) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// Verify that every symbol with lens[sym] > 0 encodes to a canonical LSB code
+// that decodes through `table` back to the exact expected entry.
+func:verify_roundtrip = int32(fixed uint8[]:lens, fixed uint32[]:table,
+                              int64:root_bits, int64:max_bits, int32:mode) never fails {
+    uint16[288]:codes = [];
+    if ((raw build_canonical_codes(lens, max_bits, codes[0i64...lens.len])) != CmpStatus.Ok) {
+        pass 30i32;
+    }
+    int64:sym = 0i64;
+    while (sym < lens.len) decreases (lens.len - sym) {
+        int64:l = lens[sym] => int64;
+        if (l > 0i64) {
+            // Set high padding bits above `l` to 1 to ensure lookahead masking ignores them.
+            uint64:pad_hi = (07FFFhexu64 << (l =>! uint64)) & 07FFFhexu64;
+            uint64:bits = (codes[sym] => uint64) | pad_hi;
+            uint32:entry = raw huff_lookup_15(table, root_bits, bits);
+            if ((raw huff_bits(entry)) != (l =>! uint32)) { pass 31i32; }
+            if (mode == 0i32) {
+                // LitLen
+                if (sym < 256i64) {
+                    if (((raw huff_flags(entry)) != HUFF_FLAG_LITERAL) || ((raw huff_val(entry)) != (sym =>! uint32))) {
+                        pass 32i32;
+                    }
+                } else if (sym == 256i64) {
+                    if ((raw huff_flags(entry)) != HUFF_FLAG_EOB) { pass 33i32; }
+                } else if (sym <= 285i64) {
+                    int64:li = sym - 257i64;
+                    if (((raw huff_flags(entry)) != HUFF_FLAG_LENGTH)
+                        || ((raw huff_val(entry)) != (DEFLATE_LEN_BASE[li] => uint32))
+                        || ((raw huff_extra(entry)) != (DEFLATE_LEN_EXTRA[li] => uint32))) {
+                        pass 34i32;
+                    }
+                } else {
+                    if ((raw huff_flags(entry)) != HUFF_FLAG_ILLEGAL) { pass 35i32; }
+                }
+            } else if (mode == 1i32) {
+                // Dist
+                if (sym <= 29i64) {
+                    if (((raw huff_flags(entry)) != HUFF_FLAG_DIST)
+                        || ((raw huff_val(entry)) != (DEFLATE_DIST_BASE[sym] => uint32))
+                        || ((raw huff_extra(entry)) != (DEFLATE_DIST_EXTRA[sym] => uint32))) {
+                        pass 36i32;
+                    }
+                } else {
+                    if ((raw huff_flags(entry)) != HUFF_FLAG_ILLEGAL) { pass 37i32; }
+                }
+            } else {
+                // CodeLen
+                if (((raw huff_flags(entry)) != HUFF_FLAG_CODELEN) || ((raw huff_val(entry)) != (sym =>! uint32))) {
+                    pass 38i32;
+                }
+            }
+        }
+        sym = sym + 1i64;
+    }
+    pass 0i32;
+};
+
+// Verify zero-write rejection of oversubscribed, incomplete, and missing-EOB
+// trees, plus fixed BTYPE=01 and single-symbol RFC 1951 §3.2.7 trees.
+func:edge_and_rejection_tests = int32() never fails {
+    uint32[852]:ltbl = [];
+    uint32[592]:dtbl = [];
+    uint32[128]:ctbl = [];
+
+    // 1. Oversubscribed lit/len (Kraft = 32768 + 1 = 32769): two 1-bit codes + one 15-bit code.
+    uint8[286]:llens = [];
+    llens[0i64] = 1u8;
+    llens[256i64] = 1u8;
+    llens[1i64] = 15u8;
+    drop fill_u32(ltbl[0i64...852i64], POISON);
+    HuffTableMeta:m = raw build_litlen_table(llens[0i64...286i64], ltbl[0i64...852i64]);
+    if ((m.status != CmpStatus.ErrOversubscribedTree) || (m.entries_used != 0i64)) { pass 40i32; }
+    if (!(raw all_equal_u32(ltbl[0i64...852i64], POISON))) { pass 41i32; }
+
+    // Length > 15 oversubscription.
+    llens[0i64] = 16u8;
+    llens[1i64] = 0u8;
+    m = raw build_litlen_table(llens[0i64...286i64], ltbl[0i64...852i64]);
+    if ((m.status != CmpStatus.ErrOversubscribedTree) || (!(raw all_equal_u32(ltbl[0i64...852i64], POISON)))) {
+        pass 42i32;
+    }
+
+    // Missing EOB (Kraft = 32768 complete, but symbol 256 has length 0).
+    llens[0i64] = 1u8;
+    llens[1i64] = 1u8;
+    llens[256i64] = 0u8;
+    m = raw build_litlen_table(llens[0i64...286i64], ltbl[0i64...852i64]);
+    if ((m.status != CmpStatus.ErrMissingEndOfBlock) || (!(raw all_equal_u32(ltbl[0i64...852i64], POISON)))) {
+        pass 43i32;
+    }
+
+    // Incomplete lit/len (Kraft = 32767: 1, 2, 3, ..., 15 without second 15-bit leaf).
+    int64:b = 1i64;
+    while (b <= 14i64) decreases (15i64 - b) {
+        llens[b] = b =>! uint8;
+        b = b + 1i64;
+    }
+    llens[0i64] = 0u8;
+    llens[256i64] = 15u8;
+    m = raw build_litlen_table(llens[0i64...286i64], ltbl[0i64...852i64]);
+    if ((m.status != CmpStatus.ErrIncompleteTree) || (!(raw all_equal_u32(ltbl[0i64...852i64], POISON)))) {
+        pass 44i32;
+    }
+
+    // Single-symbol length-1 EOB-only lit/len block is valid; bit 1 is illegal.
+    int64:i = 0i64;
+    while (i < 286i64) decreases (286i64 - i) {
+        llens[i] = 0u8;
+        i = i + 1i64;
+    }
+    llens[256i64] = 1u8;
+    m = raw build_litlen_table(llens[0i64...286i64], ltbl[0i64...852i64]);
+    if ((m.status != CmpStatus.Ok) || (m.entries_used != 512i64)) { pass 45i32; }
+    if ((raw huff_flags(raw huff_lookup_15(ltbl[0i64...852i64], 9i64, 0u64))) != HUFF_FLAG_EOB) {
+        pass 46i32;
+    }
+    if ((raw huff_flags(raw huff_lookup_15(ltbl[0i64...852i64], 9i64, 1u64))) != HUFF_FLAG_ILLEGAL) {
+        pass 47i32;
+    }
+
+    // Oversubscribed & incomplete distance and code-length trees leave poison intact.
+    uint8[30]:dlens = [];
+    dlens[0i64] = 1u8;
+    dlens[1i64] = 1u8;
+    dlens[2i64] = 15u8;
+    drop fill_u32(dtbl[0i64...592i64], POISON);
+    HuffTableMeta:dm = raw build_dist_table(dlens[0i64...30i64], dtbl[0i64...592i64]);
+    if ((dm.status != CmpStatus.ErrOversubscribedTree) || (!(raw all_equal_u32(dtbl[0i64...592i64], POISON)))) {
+        pass 48i32;
+    }
+    dlens[0i64] = 2u8;
+    dlens[1i64] = 0u8;
+    dlens[2i64] = 0u8;
+    dm = raw build_dist_table(dlens[0i64...30i64], dtbl[0i64...592i64]);
+    if ((dm.status != CmpStatus.ErrIncompleteTree) || (!(raw all_equal_u32(dtbl[0i64...592i64], POISON)))) {
+        pass 49i32;
+    }
+
+    uint8[19]:clens = [];
+    clens[0i64] = 1u8;
+    drop fill_u32(ctbl[0i64...128i64], POISON);
+    HuffTableMeta:cm = raw build_codelen_table(clens[0i64...19i64], ctbl[0i64...128i64]);
+    if ((cm.status != CmpStatus.ErrIncompleteTree) || (!(raw all_equal_u32(ctbl[0i64...128i64], POISON)))) {
+        pass 50i32;
+    }
+    clens[1i64] = 1u8;
+    clens[2i64] = 7u8;
+    cm = raw build_codelen_table(clens[0i64...19i64], ctbl[0i64...128i64]);
+    if ((cm.status != CmpStatus.ErrOversubscribedTree) || (!(raw all_equal_u32(ctbl[0i64...128i64], POISON)))) {
+        pass 51i32;
+    }
+
+    // Fixed BTYPE=01 lit/len and distance tables round-trip all 288 and 32 symbols.
+    HuffTableMeta:flm = raw build_fixed_litlen_table(ltbl[0i64...852i64]);
+    if ((flm.status != CmpStatus.Ok) || (flm.entries_used != 512i64)) { pass 52i32; }
+    uint8[288]:fixed_ll = [];
+    i = 0i64;
+    while (i <= 143i64) decreases (144i64 - i) { fixed_ll[i] = 8u8; i = i + 1i64; }
+    while (i <= 255i64) decreases (256i64 - i) { fixed_ll[i] = 9u8; i = i + 1i64; }
+    while (i <= 279i64) decreases (280i64 - i) { fixed_ll[i] = 7u8; i = i + 1i64; }
+    while (i < 288i64) decreases (288i64 - i) { fixed_ll[i] = 8u8; i = i + 1i64; }
+    int32:rt = raw verify_roundtrip(fixed_ll[0i64...288i64], ltbl[0i64...512i64], 9i64, 9i64, 0i32);
+    if (rt != 0i32) { pass rt; }
+
+    HuffTableMeta:fdm = raw build_fixed_dist_table(dtbl[0i64...592i64]);
+    if ((fdm.status != CmpStatus.Ok) || (fdm.entries_used != 64i64)) { pass 53i32; }
+    uint8[32]:fixed_d = [
+        5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+        5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+        5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+        5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8
+    ];
+    rt = raw verify_roundtrip(fixed_d[0i64...32i64], dtbl[0i64...64i64], 6i64, 6i64, 1i32);
+    if (rt != 0i32) { pass rt; }
+    pass 0i32;
+};
+
+// Generate one random Kraft-complete depth array of `target` leaves (2..286),
+// mixing uniform, deep-spine, and root-spillover tree shapes.
+func:gen_complete_depths = NIL(uint64->:rng, int64:target, int64:style, uint8[]:depths) never fails {
+    depths[0i64] = 1u8;
+    depths[1i64] = 1u8;
+    int64:cur = 2i64;
+    while (cur < target) decreases (target - cur) {
+        int64:chosen = -1i64;
+        if (style == 1i64) {
+            // Deep-spine bias: split the deepest splittable leaf (< 15).
+            uint8:best_d = 0u8;
+            int64:j = 0i64;
+            while (j < cur) decreases (cur - j) {
+                if ((depths[j] < 15u8) && (depths[j] >= best_d)) {
+                    best_d = depths[j];
+                    chosen = j;
+                }
+                j = j + 1i64;
+            }
+        } else if (style == 2i64) {
+            // Root-spillover bias: split shallowest leaf first, then deepest < 15.
+            uint8:min_d = 16u8;
+            int64:j = 0i64;
+            while (j < cur) decreases (cur - j) {
+                if (depths[j] < min_d) {
+                    min_d = depths[j];
+                    chosen = j;
+                }
+                j = j + 1i64;
+            }
+            if (min_d >= 15u8) { chosen = -1i64; }
+        }
+        if (chosen < 0i64) {
+            int64:start = ((raw next_rng(rng)) % (cur =>! uint64)) =>! int64;
+            int64:step = 0i64;
+            while (step < cur) decreases (cur - step) {
+                int64:cand = (start + step) % cur;
+                if (depths[cand] < 15u8) {
+                    chosen = cand;
+                    break;
+                }
+                step = step + 1i64;
+            }
+        }
+        uint8:nd = depths[chosen] +% 1u8;
+        depths[chosen] = nd;
+        depths[cur] = nd;
+        cur = cur + 1i64;
+    }
+    pass NIL;
+};
+
+// AT-CMP-06: 100,000 random complete code-length sets (50,000 lit/len + 50,000 dist)
+// never exceed ENOUGH (852 and 592).
+func:random_complete_sets_test = int32() never fails {
+    uint64:rng = 0243F6A8885A308D3hexu64;
+    uint32[852]:ltbl = [];
+    uint32[592]:dtbl = [];
+    uint8[286]:depths = [];
+    uint8[286]:llens = [];
+    uint8[30]:dlens = [];
+    uint16[285]:lperm = [];
+    uint16[30]:dperm = [];
+
+    int64:i = 0i64;
+    while (i < 285i64) decreases (285i64 - i) {
+        lperm[i] = (is (i < 256i64) : i : (i + 1i64)) =>! uint16;
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < 30i64) decreases (30i64 - i) {
+        dperm[i] = i =>! uint16;
+        i = i + 1i64;
+    }
+
+    int64:trial = 0i64;
+    while (trial < 50000i64) decreases (50000i64 - trial) {
+        // 1. Lit/len complete set (2..286 active symbols, symbol 256 always active).
+        int64:k_lit = 2i64 + (((raw next_rng(@rng)) % 285u64) =>! int64);
+        drop gen_complete_depths(@rng, k_lit, trial % 3i64, depths[0i64...286i64]);
+        int64:z = 0i64;
+        while (z < 286i64) decreases (286i64 - z) { llens[z] = 0u8; z = z + 1i64; }
+        llens[256i64] = depths[0i64];
+        int64:need_other = k_lit - 1i64;
+        int64:s = 0i64;
+        while (s < need_other) decreases (need_other - s) {
+            int64:rem = 285i64 - s;
+            int64:pick_i = s + (((raw next_rng(@rng)) % (rem =>! uint64)) =>! int64);
+            uint16:sym = lperm[pick_i];
+            lperm[pick_i] = lperm[s];
+            lperm[s] = sym;
+            llens[sym => int64] = depths[s + 1i64];
+            s = s + 1i64;
+        }
+        HuffTableMeta:lm = raw build_litlen_table(llens[0i64...286i64], ltbl[0i64...852i64]);
+        if ((lm.status != CmpStatus.Ok) || (lm.entries_used < 512i64) || (lm.entries_used > 852i64)) {
+            pass 60i32;
+        }
+        if ((trial % 2500i64) == 0i64) {
+            if ((raw verify_roundtrip(llens[0i64...286i64], ltbl[0i64...lm.entries_used], 9i64, 15i64, 0i32)) != 0i32) {
+                pass 61i32;
+            }
+        }
+
+        // 2. Distance complete set (2..30 active symbols).
+        int64:k_dist = 2i64 + (((raw next_rng(@rng)) % 29u64) =>! int64);
+        drop gen_complete_depths(@rng, k_dist, (trial + 1i64) % 3i64, depths[0i64...30i64]);
+        z = 0i64;
+        while (z < 30i64) decreases (30i64 - z) { dlens[z] = 0u8; z = z + 1i64; }
+        s = 0i64;
+        while (s < k_dist) decreases (k_dist - s) {
+            int64:rem = 30i64 - s;
+            int64:pick_i = s + (((raw next_rng(@rng)) % (rem =>! uint64)) =>! int64);
+            uint16:sym = dperm[pick_i];
+            dperm[pick_i] = dperm[s];
+            dperm[s] = sym;
+            dlens[sym => int64] = depths[s];
+            s = s + 1i64;
+        }
+        HuffTableMeta:dm = raw build_dist_table(dlens[0i64...30i64], dtbl[0i64...592i64]);
+        if ((dm.status != CmpStatus.Ok) || (dm.entries_used < 64i64) || (dm.entries_used > 592i64)) {
+            pass 62i32;
+        }
+        if ((trial % 2500i64) == 0i64) {
+            if ((raw verify_roundtrip(dlens[0i64...30i64], dtbl[0i64...dm.entries_used], 6i64, 15i64, 1i32)) != 0i32) {
+                pass 63i32;
+            }
+        }
+        trial = trial + 1i64;
+    }
+    pass 0i32;
+};
+
+func:check_pm_output = int32(fixed int64[]:freqs, fixed uint8[]:lens, int64:max_bits) never fails {
+    if ((raw validate_kraft(lens, max_bits, false, false)) != CmpStatus.Ok) { pass 70i32; }
+    int64:active = 0i64;
+    int64:nonzero_lens = 0i64;
+    int64:i = 0i64;
+    while (i < freqs.len) decreases (freqs.len - i) {
+        int64:l = lens[i] => int64;
+        if ((l < 0i64) || (l > max_bits)) { pass 71i32; }
+        if (freqs[i] > 0i64) {
+            active = active + 1i64;
+            if (l == 0i64) { pass 72i32; }
+        }
+        if (l > 0i64) { nonzero_lens = nonzero_lens + 1i64; }
+        i = i + 1i64;
+    }
+    if (active >= 2i64) {
+        if (nonzero_lens != active) { pass 73i32; }
+    } else {
+        if (nonzero_lens != 2i64) { pass 74i32; }
+    }
+    pass 0i32;
+};
+
+// AT-CMP-06: 100,000 random histograms through package_merge_lengths
+// (50,000 at limit=15 across 2..286 symbols + 50,000 at limit=7 on 19-symbol codelen).
+func:random_histograms_test = int32() never fails {
+    uint64:rng = 013198A2E03707344hexu64;
+    int64[286]:freqs = [];
+    uint8[286]:lens = [];
+    uint32[128]:ctbl = [];
+
+    int64:trial = 0i64;
+    while (trial < 50000i64) decreases (50000i64 - trial) {
+        // 1. 19-symbol code-length histogram with limit = 7 (including steep exponential weights).
+        int64:mode7 = trial % 5i64;
+        int64:i = 0i64;
+        while (i < 19i64) decreases (19i64 - i) {
+            if (mode7 == 0i64) {
+                // Steep Fibonacci-like powers of two forcing length clamping at 7!
+                freqs[i] = 1i64 << i;
+            } else if (mode7 == 1i64) {
+                freqs[i] = is (i == (trial % 19i64)) : 50i64 : 0i64;
+            } else if (mode7 == 2i64) {
+                freqs[i] = 0i64;
+            } else if (mode7 == 3i64) {
+                uint64:r = raw next_rng(@rng);
+                int64:sh7 = ((r >> 2u64) % 20u64) =>! int64;
+                freqs[i] = is ((r & 3u64) == 0u64) : 0i64 : ((1i64 << sh7) + ((r % 97u64) =>! int64));
+            } else {
+                uint64:r = raw next_rng(@rng);
+                freqs[i] = ((r % 1000u64) =>! int64);
+            }
+            i = i + 1i64;
+        }
+        if ((raw package_merge_lengths(freqs[0i64...19i64], 7i64, lens[0i64...19i64])) != CmpStatus.Ok) {
+            pass 75i32;
+        }
+        int32:chk = raw check_pm_output(freqs[0i64...19i64], lens[0i64...19i64], 7i64);
+        if (chk != 0i32) { pass chk; }
+        if ((trial % 2500i64) == 0i64) {
+            HuffTableMeta:cm = raw build_codelen_table(lens[0i64...19i64], ctbl[0i64...128i64]);
+            if ((cm.status != CmpStatus.Ok)
+                || ((raw verify_roundtrip(lens[0i64...19i64], ctbl[0i64...128i64], 7i64, 7i64, 2i32)) != 0i32)) {
+                pass 76i32;
+            }
+        }
+
+        // 2. Limit = 15 histogram: span dense 286-symbol, 30-symbol dist, and sparse sets.
+        int64:n_syms = 30i64;
+        if ((trial % 10i64) == 0i64) {
+            n_syms = 286i64;
+        } else if ((trial % 3i64) == 0i64) {
+            n_syms = 2i64 + (((raw next_rng(@rng)) % 63u64) =>! int64);
+        }
+        bool:steep = ((trial % 4i64) == 0i64);
+        i = 0i64;
+        while (i < n_syms) decreases (n_syms - i) {
+            uint64:r = raw next_rng(@rng);
+            if ((r & 3u64) == 0u64) {
+                freqs[i] = 0i64;
+            } else if (steep) {
+                int64:sh = ((r >> 3u64) % 36u64) =>! int64;
+                freqs[i] = (1i64 << sh) + ((r & 255u64) =>! int64);
+            } else {
+                freqs[i] = 1i64 + ((r % 65535u64) =>! int64);
+            }
+            i = i + 1i64;
+        }
+        if ((raw package_merge_lengths(freqs[0i64...n_syms], 15i64, lens[0i64...n_syms])) != CmpStatus.Ok) {
+            pass 77i32;
+        }
+        chk = raw check_pm_output(freqs[0i64...n_syms], lens[0i64...n_syms], 15i64);
+        if (chk != 0i32) { pass chk; }
+
+        trial = trial + 1i64;
+    }
+    pass 0i32;
+};
+
+// Process external test pack from wp06_huff_tables.py:
+//   [0..286):  ENOUGH=852 dynamic lit/len witness lengths (286 B)
+//   [286..316): ENOUGH=592 dynamic distance witness lengths (30 B)
+//   [316..324): int64 count H of small histograms
+//   Followed by H records, each:
+//     uint8 n_syms (2..19), uint8 max_bits (1..15), 6 B pad, then n_syms * int64 LE freqs.
+// Writes output file:
+//   int64 LE entries_used_litlen, int64 LE entries_used_dist,
+//   followed by H records of n_syms bytes (out_lens).
+func:run_external_pack = int32(cstring:in_path, cstring:out_path) never fails {
+    Result<string>:rd = read_file(in_path);
+    if (rd.is_error) { pass 80i32; }
+    int64:blob_len = rd.value.len;
+    if (blob_len < 324i64) { pass 81i32; }
+    buffer:in_buf = buffer_new(blob_len);
+    int64:bi = 0i64;
+    while (bi < blob_len) decreases (blob_len - bi) {
+        in_buf[bi] = rd.value.ptr[bi];
+        bi = bi + 1i64;
+    }
+
+    uint32[852]:ltbl = [];
+    uint32[592]:dtbl = [];
+    HuffTableMeta:lm = raw build_litlen_table(in_buf[0i64...286i64], ltbl[0i64...852i64]);
+    if (lm.status != CmpStatus.Ok) { pass 82i32; }
+    if ((raw verify_roundtrip(in_buf[0i64...286i64], ltbl[0i64...lm.entries_used], 9i64, 15i64, 0i32)) != 0i32) {
+        pass 83i32;
+    }
+
+    HuffTableMeta:dm = raw build_dist_table(in_buf[286i64...316i64], dtbl[0i64...592i64]);
+    if (dm.status != CmpStatus.Ok) { pass 84i32; }
+    if ((raw verify_roundtrip(in_buf[286i64...316i64], dtbl[0i64...dm.entries_used], 6i64, 15i64, 1i32)) != 0i32) {
+        pass 85i32;
+    }
+
+    BitValue:hv = raw load_le64(in_buf[0i64...in_buf.len], 316i64);
+    if (!hv.ok) { pass 86i32; }
+    int64:num_hists = hv.value =>! int64;
+    if ((num_hists < 0i64) || (num_hists > 10000i64)) { pass 87i32; }
+
+    buffer:out_buf = buffer_new(16i64 + num_hists * 32i64);
+    if (!(raw store_le64(out_buf[0i64...out_buf.len], 0i64, lm.entries_used =>! uint64))) { pass 88i32; }
+    if (!(raw store_le64(out_buf[0i64...out_buf.len], 8i64, dm.entries_used =>! uint64))) { pass 88i32; }
+    int64:out_pos = 16i64;
+
+    int64:pos = 324i64;
+    int64[32]:freqs = [];
+    uint8[32]:lens = [];
+    int64:h = 0i64;
+    while (h < num_hists) decreases (num_hists - h) {
+        if (pos > in_buf.len - 8i64) { pass 89i32; }
+        int64:n_syms = in_buf[pos] => int64;
+        int64:mb = in_buf[pos + 1i64] => int64;
+        pos = pos + 8i64;
+        if ((n_syms < 2i64) || (n_syms > 32i64) || (pos > in_buf.len - n_syms * 8i64)) {
+            pass 90i32;
+        }
+        int64:k = 0i64;
+        while (k < n_syms) decreases (n_syms - k) {
+            BitValue:fv = raw load_le64(in_buf[0i64...in_buf.len], pos);
+            if (!fv.ok) { pass 91i32; }
+            freqs[k] = fv.value =>! int64;
+            pos = pos + 8i64;
+            k = k + 1i64;
+        }
+        if ((raw package_merge_lengths(freqs[0i64...n_syms], mb, lens[0i64...n_syms])) != CmpStatus.Ok) {
+            pass 92i32;
+        }
+        if (out_pos > out_buf.len - n_syms) { pass 93i32; }
+        k = 0i64;
+        while (k < n_syms) decreases (n_syms - k) {
+            out_buf[out_pos] = lens[k];
+            out_pos = out_pos + 1i64;
+            k = k + 1i64;
+        }
+        h = h + 1i64;
+    }
+
+    uint8[]:trimmed = out_buf[0i64...out_pos];
+    Result<NIL>:wr = write_file(out_path, string_from_bytes(trimmed.ptr, trimmed.len));
+    if (wr.is_error) { pass 94i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 90i32; }
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { exit rc; }
+    rc = raw edge_and_rejection_tests();
+    if (rc != 0i32) { exit rc; }
+    rc = raw random_complete_sets_test();
+    if (rc != 0i32) { exit rc; }
+    rc = raw random_histograms_test();
+    if (rc != 0i32) { exit rc; }
+    if (argv.len >= 3i64) {
+        rc = raw run_external_pack(argv[1i64], argv[2i64]);
+        if (rc != 0i32) { exit rc; }
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

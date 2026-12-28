@@ -1,0 +1,732 @@
+mod:huff_tables;
+
+pub use "../contracts/errors.npk".*;
+
+// Frozen DEFLATE table geometry (RFC 1951 & Mark Adler's canonical `enough`).
+pub fixed int64:DEFLATE_LITLEN_ROOT_BITS  = 9i64;
+pub fixed int64:DEFLATE_LITLEN_ROOT_SIZE  = 512i64;
+pub fixed int64:DEFLATE_ENOUGH_LENS       = 852i64;
+
+pub fixed int64:DEFLATE_DIST_ROOT_BITS    = 6i64;
+pub fixed int64:DEFLATE_DIST_ROOT_SIZE    = 64i64;
+pub fixed int64:DEFLATE_ENOUGH_DISTS      = 592i64;
+
+pub fixed int64:DEFLATE_CODELEN_ROOT_BITS = 7i64;
+pub fixed int64:DEFLATE_CODELEN_ENOUGH    = 128i64;
+
+pub fixed int64:DEFLATE_MAX_BITS          = 15i64;
+pub fixed int64:DEFLATE_MAX_CODELEN_BITS  = 7i64;
+pub fixed int64:DEFLATE_MIN_LITLEN_SYMS   = 257i64;
+pub fixed int64:DEFLATE_MAX_LITLEN_SYMS   = 286i64;
+pub fixed int64:DEFLATE_FIXED_LITLEN_SYMS = 288i64;
+pub fixed int64:DEFLATE_MAX_DIST_SYMS     = 30i64;
+pub fixed int64:DEFLATE_FIXED_DIST_SYMS   = 32i64;
+pub fixed int64:DEFLATE_CODELEN_SYMS      = 19i64;
+pub fixed int64:DEFLATE_EOB_SYM           = 256i64;
+
+// Packed 32-bit decode entry layout (Blueprint §4.3):
+//   bits  0..15 (16): symbol, literal byte, base length, base distance, or subtable offset
+//   bits 16..19  (4): extra-bit count (0..13) or subtable index width (1..9)
+//   bits 20..24  (5): Huffman code bit length (1..15) or root bits on a subtable pointer
+//   bits 25..31  (7): classification flags (HUFF_FLAG_LITERAL == 0 for fast zero-branch check)
+pub fixed uint32:HUFF_FLAG_LITERAL  = 0u32;
+pub fixed uint32:HUFF_FLAG_LENGTH   = 1u32;
+pub fixed uint32:HUFF_FLAG_EOB      = 2u32;
+pub fixed uint32:HUFF_FLAG_DIST     = 4u32;
+pub fixed uint32:HUFF_FLAG_SUBTABLE = 8u32;
+pub fixed uint32:HUFF_FLAG_ILLEGAL  = 16u32;
+pub fixed uint32:HUFF_FLAG_CODELEN  = 32u32;
+
+// RFC 1951 §3.2.5 length codes 257..285 (29 symbols).
+pub fixed uint16[29]:DEFLATE_LEN_BASE = [
+    3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16,
+    11u16, 13u16, 15u16, 17u16, 19u16, 23u16, 27u16, 31u16,
+    35u16, 43u16, 51u16, 59u16, 67u16, 83u16, 99u16, 115u16,
+    131u16, 163u16, 195u16, 227u16, 258u16
+];
+
+pub fixed uint8[29]:DEFLATE_LEN_EXTRA = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8,
+    3u8, 3u8, 3u8, 3u8, 4u8, 4u8, 4u8, 4u8,
+    5u8, 5u8, 5u8, 5u8, 0u8
+];
+
+// RFC 1951 §3.2.5 distance codes 0..29 (30 symbols).
+pub fixed uint16[30]:DEFLATE_DIST_BASE = [
+    1u16, 2u16, 3u16, 4u16, 5u16, 7u16, 9u16, 13u16,
+    17u16, 25u16, 33u16, 49u16, 65u16, 97u16, 129u16, 193u16,
+    257u16, 385u16, 513u16, 769u16, 1025u16, 1537u16, 2049u16, 3073u16,
+    4097u16, 6145u16, 8193u16, 12289u16, 16385u16, 24577u16
+];
+
+pub fixed uint8[30]:DEFLATE_DIST_EXTRA = [
+    0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8,
+    3u8, 3u8, 4u8, 4u8, 5u8, 5u8, 6u8, 6u8,
+    7u8, 7u8, 8u8, 8u8, 9u8, 9u8, 10u8, 10u8,
+    11u8, 11u8, 12u8, 12u8, 13u8, 13u8
+];
+
+// RFC 1951 §3.2.7 dynamic header code-length alphabet permutation (19 symbols).
+pub fixed uint8[19]:DEFLATE_CODELEN_ORDER = [
+    16u8, 17u8, 18u8, 0u8, 8u8, 7u8, 9u8, 6u8, 10u8, 5u8,
+    11u8, 4u8, 12u8, 3u8, 13u8, 2u8, 14u8, 1u8, 15u8
+];
+
+#[derive(Copy)]
+enum:AlphabetKind = {
+    CodeLen;
+    LitLen;
+    Dist;
+};
+
+#[derive(Copy)]
+pub struct:HuffTableMeta = {
+    CmpStatus:status;
+    int64:entries_used;
+    int64:root_bits;
+    bool:dist_empty;
+};
+
+pub func:huff_pack = uint32(uint32:val16, uint32:extra, uint32:bits, uint32:flags) pure never fails {
+    pass ((val16 & 0FFFFhexu32)
+        | ((extra & 0Fhexu32) << 16u32)
+        | ((bits & 1Fhexu32) << 20u32)
+        | ((flags & 7Fhexu32) << 25u32));
+};
+
+pub func:huff_val = uint32(uint32:entry) pure never fails {
+    pass (entry & 0FFFFhexu32);
+};
+
+pub func:huff_extra = uint32(uint32:entry) pure never fails {
+    pass ((entry >> 16u32) & 0Fhexu32);
+};
+
+pub func:huff_bits = uint32(uint32:entry) pure never fails {
+    pass ((entry >> 20u32) & 1Fhexu32);
+};
+
+pub func:huff_flags = uint32(uint32:entry) pure never fails {
+    pass (entry >> 25u32);
+};
+
+// Branchless bit reversal of the low `bits` (1..16) bits of `code`.
+pub func:bit_reverse = uint32(uint32:code, int64:bits) pure never fails {
+    if ((bits <= 0i64) || (bits > 16i64)) { pass 0u32; }
+    uint32:x = code & 0FFFFhexu32;
+    x = ((x & 0AAAAhexu32) >> 1u32) | ((x & 05555hexu32) << 1u32);
+    x = ((x & 0CCCChexu32) >> 2u32) | ((x & 03333hexu32) << 2u32);
+    x = ((x & 0F0F0hexu32) >> 4u32) | ((x & 00F0Fhexu32) << 4u32);
+    x = ((x & 0FF00hexu32) >> 8u32) | ((x & 000FFhexu32) << 8u32);
+    pass (x >> ((16i64 - bits) =>! uint32));
+};
+
+func:encode_leaf_entry = uint32(AlphabetKind:kind, int64:sym, int64:code_len) never fails {
+    uint32:bits = code_len =>! uint32;
+    pick (kind) {
+        (AlphabetKind.CodeLen) {
+            if ((sym >= 0i64) && (sym < DEFLATE_CODELEN_SYMS)) {
+                pass (raw huff_pack(sym =>! uint32, 0u32, bits, HUFF_FLAG_CODELEN));
+            }
+            pass (raw huff_pack(0u32, 0u32, bits, HUFF_FLAG_ILLEGAL));
+        },
+        (AlphabetKind.LitLen) {
+            if ((sym >= 0i64) && (sym <= 255i64)) {
+                pass (raw huff_pack(sym =>! uint32, 0u32, bits, HUFF_FLAG_LITERAL));
+            }
+            if (sym == DEFLATE_EOB_SYM) {
+                pass (raw huff_pack(256u32, 0u32, bits, HUFF_FLAG_EOB));
+            }
+            if ((sym >= 257i64) && (sym <= 285i64)) {
+                int64:li = sym - 257i64;
+                pass (raw huff_pack(
+                    DEFLATE_LEN_BASE[li] => uint32,
+                    DEFLATE_LEN_EXTRA[li] => uint32,
+                    bits,
+                    HUFF_FLAG_LENGTH
+                ));
+            }
+            pass (raw huff_pack(sym =>! uint32, 0u32, bits, HUFF_FLAG_ILLEGAL));
+        },
+        (*) {
+            if ((sym >= 0i64) && (sym <= 29i64)) {
+                pass (raw huff_pack(
+                    DEFLATE_DIST_BASE[sym] => uint32,
+                    DEFLATE_DIST_EXTRA[sym] => uint32,
+                    bits,
+                    HUFF_FLAG_DIST
+                ));
+            }
+            pass (raw huff_pack(sym =>! uint32, 0u32, bits, HUFF_FLAG_ILLEGAL));
+        }
+    }
+};
+
+// Standalone Kraft completeness check before any table memory is touched.
+pub func:validate_kraft = CmpStatus(fixed uint8[]:lens, int64:max_bits,
+                                    bool:allow_empty, bool:allow_single) never fails {
+    if ((max_bits < 1i64) || (max_bits > 15i64)) { pass CmpStatus.ErrInvalidHeader; }
+    int64:used = 0i64;
+    int64:len1 = 0i64;
+    int64:kraft = 0i64;
+    int64:full = 1i64 << max_bits;
+    int64:i = 0i64;
+    while (i < lens.len) decreases (lens.len - i) {
+        int64:l = lens[i] => int64;
+        if (l > max_bits) { pass CmpStatus.ErrOversubscribedTree; }
+        if (l > 0i64) {
+            used = used + 1i64;
+            if (l == 1i64) { len1 = len1 + 1i64; }
+            kraft = kraft + (1i64 << (max_bits - l));
+            if (kraft > full) { pass CmpStatus.ErrOversubscribedTree; }
+        }
+        i = i + 1i64;
+    }
+    if (used == 0i64) {
+        pass (is (allow_empty) : CmpStatus.Ok : CmpStatus.ErrIncompleteTree);
+    }
+    if (kraft == full) { pass CmpStatus.Ok; }
+    if (allow_single && (used == 1i64) && (len1 == 1i64)) { pass CmpStatus.Ok; }
+    pass CmpStatus.ErrIncompleteTree;
+};
+
+// Shared 2-level table builder. Validates Kraft completeness, missing-EOB, and
+// capacity before writing a single slot of `table` (CVE-2005-1849 proof).
+func:build_table_core = HuffTableMeta(AlphabetKind:kind, fixed uint8[]:lens, uint32[]:table,
+                                      int64:root_bits, int64:max_bits, int64:min_table_cap,
+                                      bool:require_eob, bool:allow_empty, bool:allow_single) never fails {
+    HuffTableMeta:fail_meta = HuffTableMeta{
+        status: CmpStatus.ErrInvalidHeader,
+        entries_used: 0i64,
+        root_bits: root_bits,
+        dist_empty: false
+    };
+    if ((lens.len <= 0i64) || (lens.len > 288i64)) { pass fail_meta; }
+    if ((root_bits < 1i64) || (root_bits > max_bits) || (max_bits > 15i64)) { pass fail_meta; }
+    if (table.len < min_table_cap) { pass fail_meta; }
+
+    // 1. Count code lengths and validate Kraft inequality before writing any slot.
+    int64[16]:count = [];
+    int64:used = 0i64;
+    int64:kraft = 0i64;
+    int64:full = 1i64 << max_bits;
+    int64:i = 0i64;
+    while (i < lens.len) decreases (lens.len - i) {
+        int64:l = lens[i] => int64;
+        if (l > max_bits) {
+            fail_meta.status = CmpStatus.ErrOversubscribedTree;
+            pass fail_meta;
+        }
+        if (l > 0i64) {
+            count[l] = count[l] + 1i64;
+            used = used + 1i64;
+            kraft = kraft + (1i64 << (max_bits - l));
+            if (kraft > full) {
+                fail_meta.status = CmpStatus.ErrOversubscribedTree;
+                pass fail_meta;
+            }
+        }
+        i = i + 1i64;
+    }
+
+    if (require_eob && ((lens.len <= DEFLATE_EOB_SYM) || (lens[DEFLATE_EOB_SYM] == 0u8))) {
+        fail_meta.status = CmpStatus.ErrMissingEndOfBlock;
+        pass fail_meta;
+    }
+
+    if (used == 0i64) {
+        if (allow_empty) {
+            pass HuffTableMeta{
+                status: CmpStatus.Ok,
+                entries_used: 0i64,
+                root_bits: root_bits,
+                dist_empty: true
+            };
+        }
+        fail_meta.status = CmpStatus.ErrIncompleteTree;
+        pass fail_meta;
+    }
+
+    bool:single_len1 = (allow_single && (used == 1i64) && (count[1i64] == 1i64));
+    if ((kraft != full) && (!single_len1)) {
+        fail_meta.status = CmpStatus.ErrIncompleteTree;
+        pass fail_meta;
+    }
+
+    // 2. Bucket-sort active symbols by (code_length, symbol).
+    int64[16]:offs = [];
+    int64:acc = 0i64;
+    int64:b = 1i64;
+    while (b <= max_bits) decreases (max_bits + 1i64 - b) {
+        offs[b] = acc;
+        acc = acc + count[b];
+        b = b + 1i64;
+    }
+
+    uint16[288]:syms = [];
+    uint16[288]:codes = [];
+
+    i = 0i64;
+    while (i < lens.len) decreases (lens.len - i) {
+        int64:l = lens[i] => int64;
+        if ((l > 0i64) && (l <= max_bits)) {
+            int64:pos = offs[l];
+            if ((pos >= 0i64) && (pos < 288i64)) {
+                syms[pos] = i =>! uint16;
+                offs[l] = pos + 1i64;
+            }
+        }
+        i = i + 1i64;
+    }
+
+    int64:root_size = 1i64 << root_bits;
+    if (root_size > table.len) { pass fail_meta; }
+
+    // RFC 1951 §3.2.7 single-code length-1 exemption: bit 0 decodes to the single
+    // symbol and bit 1 is marked illegal so bit 1 returns ErrInvalidDeflateSymbol.
+    if (single_len1) {
+        int64:only_sym = syms[0i64] => int64;
+        uint32:ok_entry = raw encode_leaf_entry(kind, only_sym, 1i64);
+        uint32:bad_entry = raw huff_pack(0u32, 0u32, 1u32, HUFF_FLAG_ILLEGAL);
+        int64:slot = 0i64;
+        while (slot < root_size) decreases (root_size - slot) {
+            table[slot] = is ((slot & 1i64) == 0i64) : ok_entry : bad_entry;
+            slot = slot + 1i64;
+        }
+        pass HuffTableMeta{
+            status: CmpStatus.Ok,
+            entries_used: root_size,
+            root_bits: root_bits,
+            dist_empty: false
+        };
+    }
+
+    // 3. Assign canonical MSB codes in sorted order.
+    uint32:code = 0u32;
+    int64:prev_l = 0i64;
+    int64:idx = 0i64;
+    while (idx < used) decreases (used - idx) {
+        int64:sym = syms[idx] => int64;
+        if ((sym < 0i64) || (sym >= lens.len)) { pass fail_meta; }
+        int64:l = lens[sym] => int64;
+        if ((l < prev_l) || (l > max_bits)) { pass fail_meta; }
+        code = code << ((l - prev_l) =>! uint32);
+        codes[idx] = code =>! uint16;
+        code = code +% 1u32;
+        prev_l = l;
+        idx = idx + 1i64;
+    }
+
+    // 4. Populate primary root table for all symbols with code_len <= root_bits.
+    idx = 0i64;
+    while (idx < used) decreases (used - idx) {
+        int64:sym = syms[idx] => int64;
+        if ((sym < 0i64) || (sym >= lens.len)) { pass fail_meta; }
+        int64:l = lens[sym] => int64;
+        if (l > root_bits) { break; }
+        uint32:msb = codes[idx] => uint32;
+        int64:rev = (raw bit_reverse(msb, l)) => int64;
+        int64:step = 1i64 << l;
+        uint32:entry = raw encode_leaf_entry(kind, sym, l);
+        int64:slot = rev;
+        while (slot < root_size) decreases (root_size - slot) {
+            if (slot >= 0i64) { table[slot] = entry; }
+            slot = slot + step;
+        }
+        idx = idx + 1i64;
+    }
+
+    // 5. Populate 2nd-level subtables grouped by shared `root_bits` MSB prefix.
+    int64:next_table = root_size;
+    while (idx < used) decreases (used - idx) {
+        int64:sym0 = syms[idx] => int64;
+        if ((sym0 < 0i64) || (sym0 >= lens.len)) { pass fail_meta; }
+        int64:l0 = lens[sym0] => int64;
+        if ((l0 <= root_bits) || (l0 > max_bits)) { pass fail_meta; }
+        uint32:msb0 = codes[idx] => uint32;
+        uint32:prefix = msb0 >> ((l0 - root_bits) =>! uint32);
+
+        int64:end_idx = idx + 1i64;
+        int64:max_l = l0;
+        while (end_idx < used) decreases (used - end_idx) {
+            int64:sym_e = syms[end_idx] => int64;
+            if ((sym_e < 0i64) || (sym_e >= lens.len)) { break; }
+            int64:le = lens[sym_e] => int64;
+            if ((le <= root_bits) || (le > max_bits)) { break; }
+            uint32:msb_e = codes[end_idx] => uint32;
+            if ((msb_e >> ((le - root_bits) =>! uint32)) != prefix) { break; }
+            max_l = le;
+            end_idx = end_idx + 1i64;
+        }
+
+        int64:sub_bits = max_l - root_bits;
+        int64:sub_size = 1i64 << sub_bits;
+        if (next_table > table.len - sub_size) {
+            fail_meta.status = CmpStatus.ErrOversubscribedTree;
+            pass fail_meta;
+        }
+        int64:sub_base = next_table;
+        next_table = next_table + sub_size;
+
+        int64:root_slot = (raw bit_reverse(prefix, root_bits)) => int64;
+        if ((root_slot < 0i64) || (root_slot >= root_size)) { pass fail_meta; }
+        table[root_slot] = raw huff_pack(
+            sub_base =>! uint32,
+            sub_bits =>! uint32,
+            root_bits =>! uint32,
+            HUFF_FLAG_SUBTABLE
+        );
+
+        int64:j = idx;
+        while (j < end_idx) decreases (end_idx - j) {
+            int64:sym_j = syms[j] => int64;
+            if ((sym_j < 0i64) || (sym_j >= lens.len)) { pass fail_meta; }
+            int64:lj = lens[sym_j] => int64;
+            if ((lj <= root_bits) || (lj > max_l)) { pass fail_meta; }
+            uint32:msb_j = codes[j] => uint32;
+            int64:rev_j = (raw bit_reverse(msb_j, lj)) => int64;
+            int64:sub_key = rev_j >> root_bits;
+            int64:k = lj - root_bits;
+            int64:step = 1i64 << k;
+            uint32:leaf_entry = raw encode_leaf_entry(kind, sym_j, lj);
+            int64:fill = sub_key;
+            while (fill < sub_size) decreases (sub_size - fill) {
+                if (fill >= 0i64) { table[sub_base + fill] = leaf_entry; }
+                fill = fill + step;
+            }
+            j = j + 1i64;
+        }
+        idx = end_idx;
+    }
+
+    pass HuffTableMeta{
+        status: CmpStatus.Ok,
+        entries_used: next_table,
+        root_bits: root_bits,
+        dist_empty: false
+    };
+};
+
+// Build 7-bit root code-length table (19 symbols, max 7 bits, 128 entries).
+// Rejects incomplete as well as oversubscribed code-length sets (Blueprint §4.3).
+pub func:build_codelen_table = HuffTableMeta(fixed uint8[]:lens, uint32[]:table) never fails {
+    if ((lens.len <= 0i64) || (lens.len > DEFLATE_CODELEN_SYMS)) {
+        pass HuffTableMeta{
+            status: CmpStatus.ErrInvalidHeader,
+            entries_used: 0i64,
+            root_bits: DEFLATE_CODELEN_ROOT_BITS,
+            dist_empty: false
+        };
+    }
+    pass (raw build_table_core(
+        AlphabetKind.CodeLen, lens, table,
+        DEFLATE_CODELEN_ROOT_BITS, DEFLATE_MAX_CODELEN_BITS, DEFLATE_CODELEN_ENOUGH,
+        false, false, false
+    ));
+};
+
+// Build 9-bit root dynamic lit/len table (HLIT in 257..286, max 15 bits, 852 entries).
+// Requires EOB (symbol 256) to have non-zero length and accepts single-symbol length-1 EOB.
+pub func:build_litlen_table = HuffTableMeta(fixed uint8[]:lens, uint32[]:table) never fails {
+    if ((lens.len < DEFLATE_MIN_LITLEN_SYMS) || (lens.len > DEFLATE_MAX_LITLEN_SYMS)) {
+        pass HuffTableMeta{
+            status: CmpStatus.ErrInvalidHeader,
+            entries_used: 0i64,
+            root_bits: DEFLATE_LITLEN_ROOT_BITS,
+            dist_empty: false
+        };
+    }
+    pass (raw build_table_core(
+        AlphabetKind.LitLen, lens, table,
+        DEFLATE_LITLEN_ROOT_BITS, DEFLATE_MAX_BITS, DEFLATE_ENOUGH_LENS,
+        true, false, true
+    ));
+};
+
+// Build 6-bit root dynamic distance table (HDIST in 1..30, max 15 bits, 592 entries).
+// Accepts all-zero literal-only blocks (dist_empty = true) and single-symbol length-1 trees.
+pub func:build_dist_table = HuffTableMeta(fixed uint8[]:lens, uint32[]:table) never fails {
+    if ((lens.len <= 0i64) || (lens.len > DEFLATE_MAX_DIST_SYMS)) {
+        pass HuffTableMeta{
+            status: CmpStatus.ErrInvalidHeader,
+            entries_used: 0i64,
+            root_bits: DEFLATE_DIST_ROOT_BITS,
+            dist_empty: false
+        };
+    }
+    pass (raw build_table_core(
+        AlphabetKind.Dist, lens, table,
+        DEFLATE_DIST_ROOT_BITS, DEFLATE_MAX_BITS, DEFLATE_ENOUGH_DISTS,
+        false, true, true
+    ));
+};
+
+// Build RFC 1951 §3.2.6 fixed (BTYPE=01) 288-symbol lit/len table (286, 287 marked illegal).
+pub func:build_fixed_litlen_table = HuffTableMeta(uint32[]:table) never fails {
+    uint8[288]:lens = [];
+    int64:i = 0i64;
+    while (i <= 143i64) decreases (144i64 - i) {
+        lens[i] = 8u8;
+        i = i + 1i64;
+    }
+    while (i <= 255i64) decreases (256i64 - i) {
+        lens[i] = 9u8;
+        i = i + 1i64;
+    }
+    while (i <= 279i64) decreases (280i64 - i) {
+        lens[i] = 7u8;
+        i = i + 1i64;
+    }
+    while (i < DEFLATE_FIXED_LITLEN_SYMS) decreases (DEFLATE_FIXED_LITLEN_SYMS - i) {
+        lens[i] = 8u8;
+        i = i + 1i64;
+    }
+    pass (raw build_table_core(
+        AlphabetKind.LitLen, lens[0i64...DEFLATE_FIXED_LITLEN_SYMS], table,
+        DEFLATE_LITLEN_ROOT_BITS, DEFLATE_LITLEN_ROOT_BITS, DEFLATE_LITLEN_ROOT_SIZE,
+        true, false, false
+    ));
+};
+
+// Build RFC 1951 §3.2.6 fixed (BTYPE=01) 32-symbol distance table (30, 31 marked illegal).
+pub func:build_fixed_dist_table = HuffTableMeta(uint32[]:table) never fails {
+    uint8[32]:lens = [
+        5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+        5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+        5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+        5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8
+    ];
+    pass (raw build_table_core(
+        AlphabetKind.Dist, lens[0i64...32i64], table,
+        DEFLATE_DIST_ROOT_BITS, DEFLATE_DIST_ROOT_BITS, DEFLATE_DIST_ROOT_SIZE,
+        false, false, false
+    ));
+};
+
+// Resolve one symbol from up to 15 LSB-first lookahead bits using a 1- or 2-level table.
+pub func:huff_lookup_15 = uint32(fixed uint32[]:table, int64:root_bits, uint64:low15) never fails {
+    if ((root_bits < 1i64) || (root_bits > 15i64)) {
+        pass (raw huff_pack(0u32, 0u32, 0u32, HUFF_FLAG_ILLEGAL));
+    }
+    int64:root_size = 1i64 << root_bits;
+    if (table.len < root_size) {
+        pass (raw huff_pack(0u32, 0u32, 0u32, HUFF_FLAG_ILLEGAL));
+    }
+    int64:root_mask = root_size - 1i64;
+    int64:idx0 = (low15 =>! int64) & root_mask;
+    uint32:entry = table[idx0];
+    if ((raw huff_flags(entry)) != HUFF_FLAG_SUBTABLE) { pass entry; }
+    int64:sub_base = (raw huff_val(entry)) => int64;
+    int64:sub_bits = (raw huff_extra(entry)) => int64;
+    if ((sub_bits < 1i64) || (sub_bits > 15i64 - root_bits)) {
+        pass (raw huff_pack(0u32, 0u32, 0u32, HUFF_FLAG_ILLEGAL));
+    }
+    int64:sub_size = 1i64 << sub_bits;
+    if ((sub_base < 0i64) || (sub_base > table.len - sub_size)) {
+        pass (raw huff_pack(0u32, 0u32, 0u32, HUFF_FLAG_ILLEGAL));
+    }
+    int64:sub_idx = ((low15 >> (root_bits =>! uint64)) =>! int64) & (sub_size - 1i64);
+    pass table[sub_base + sub_idx];
+};
+
+// Compute LSB-reversed canonical Huffman codes from validated code lengths.
+pub func:build_canonical_codes = CmpStatus(fixed uint8[]:lens, int64:max_bits,
+                                           uint16[]:out_codes) never fails {
+    if ((max_bits < 1i64) || (max_bits > 15i64)) { pass CmpStatus.ErrInvalidHeader; }
+    if ((lens.len <= 0i64) || (lens.len > 288i64) || (out_codes.len < lens.len)) {
+        pass CmpStatus.ErrInvalidHeader;
+    }
+    int64[16]:count = [];
+    int64:i = 0i64;
+    while (i < lens.len) decreases (lens.len - i) {
+        out_codes[i] = 0u16;
+        int64:l = lens[i] => int64;
+        if (l > max_bits) { pass CmpStatus.ErrOversubscribedTree; }
+        if (l > 0i64) { count[l] = count[l] + 1i64; }
+        i = i + 1i64;
+    }
+    uint32[16]:next_code = [];
+    uint32:code = 0u32;
+    int64:bits = 1i64;
+    while (bits <= max_bits) decreases (max_bits + 1i64 - bits) {
+        code = (code +% (count[bits - 1i64] =>! uint32)) << 1u32;
+        next_code[bits] = code;
+        bits = bits + 1i64;
+    }
+    i = 0i64;
+    while (i < lens.len) decreases (lens.len - i) {
+        int64:l = lens[i] => int64;
+        if ((l > 0i64) && (l <= max_bits)) {
+            uint32:msb = next_code[l];
+            next_code[l] = msb +% 1u32;
+            out_codes[i] = (raw bit_reverse(msb, l)) =>! uint16;
+        }
+        i = i + 1i64;
+    }
+    pass CmpStatus.Ok;
+};
+
+// Iterative length-limited Katajainen / Larmore-Hirschberg Package-Merge builder.
+// Produces provably optimal prefix code lengths in 1..max_bits satisfying exact
+// Kraft equality. Alphabets with < 2 active symbols are padded to two length-1
+// codes per Blueprint §4.3 (zlib's rule).
+pub func:package_merge_lengths = CmpStatus(fixed int64[]:freqs, int64:max_bits,
+                                           uint8[]:out_lens) never fails {
+    if ((max_bits < 1i64) || (max_bits > 15i64)) { pass CmpStatus.ErrInvalidHeader; }
+    if ((freqs.len < 2i64) || (freqs.len > 288i64) || (out_lens.len < freqs.len)) {
+        pass CmpStatus.ErrInvalidHeader;
+    }
+
+    int64:i = 0i64;
+    int64:m = 0i64;
+    int64:max_f = 0i64;
+    while (i < freqs.len) decreases (freqs.len - i) {
+        int64:f = freqs[i];
+        if (f < 0i64) { pass CmpStatus.ErrInvalidHeader; }
+        out_lens[i] = 0u8;
+        if (f > 0i64) {
+            m = m + 1i64;
+            if (f > max_f) { max_f = f; }
+        }
+        i = i + 1i64;
+    }
+
+    if (m == 0i64) {
+        out_lens[0i64] = 1u8;
+        out_lens[1i64] = 1u8;
+        pass CmpStatus.Ok;
+    }
+    if (m > (1i64 << max_bits)) { pass CmpStatus.ErrOversubscribedTree; }
+
+    // Shift down only if frequencies exceed 2^48 so 15 levels of sums never overflow uint64.
+    uint64:scale_shift = 0u64;
+    uint64:umax = max_f =>! uint64;
+    while ((umax >> scale_shift) > (1u64 << 48u64)) decreases (64i64 - (scale_shift =>! int64)) {
+        scale_shift = scale_shift + 1u64;
+    }
+
+    uint64[288]:leaf_w = [];
+    uint16[288]:leaf_sym = [];
+    int64:fill_i = 0i64;
+    i = 0i64;
+    while (i < freqs.len) decreases (freqs.len - i) {
+        int64:f = freqs[i];
+        if ((f > 0i64) && (fill_i < 288i64)) {
+            uint64:w = (f =>! uint64) >> scale_shift;
+            if (w == 0u64) { w = 1u64; }
+            leaf_w[fill_i] = w;
+            leaf_sym[fill_i] = i =>! uint16;
+            fill_i = fill_i + 1i64;
+        }
+        i = i + 1i64;
+    }
+
+    if (m == 1i64) {
+        int64:only = leaf_sym[0i64] => int64;
+        if ((only < 0i64) || (only >= out_lens.len)) { pass CmpStatus.ErrInvalidHeader; }
+        out_lens[only] = 1u8;
+        int64:pad = is (only == 0i64) : 1i64 : 0i64;
+        out_lens[pad] = 1u8;
+        pass CmpStatus.Ok;
+    }
+
+    // Insertion-sort the m <= 288 active leaves by (weight, symbol).
+    int64:a = 1i64;
+    while (a < m) decreases (m - a) {
+        uint64:kw = leaf_w[a];
+        uint16:ks = leaf_sym[a];
+        int64:pos = a;
+        while (pos > 0i64) decreases pos {
+            uint64:pw = leaf_w[pos - 1i64];
+            uint16:ps = leaf_sym[pos - 1i64];
+            if ((pw < kw) || ((pw == kw) && (ps <= ks))) { break; }
+            leaf_w[pos] = pw;
+            leaf_sym[pos] = ps;
+            pos = pos - 1i64;
+        }
+        leaf_w[pos] = kw;
+        leaf_sym[pos] = ks;
+        a = a + 1i64;
+    }
+
+    // By induction len_d <= 2*m - 1 <= 575 at every level d in 0..max_bits-1.
+    int64:max_items = 2i64 * m;
+    uint64[576]:prev_w = [];
+    uint64[576]:curr_w = [];
+    uint16[576]:pkg_mask = [];
+    i = 0i64;
+    while (i < m) decreases (m - i) {
+        prev_w[i] = leaf_w[i];
+        i = i + 1i64;
+    }
+
+    int64:prev_len = m;
+    int64:d = 1i64;
+    while (d < max_bits) decreases (max_bits - d) {
+        int64:num_pkgs = prev_len / 2i64;
+        uint16:bit_d = (1u32 << (d =>! uint32)) =>! uint16;
+        int64:li = 0i64;
+        int64:pi = 0i64;
+        int64:idx = 0i64;
+        while ((li < m) && (pi < num_pkgs) && (idx < 576i64)) decreases ((m - li) + (num_pkgs - pi)) {
+            uint64:pw = prev_w[2i64 * pi] +% prev_w[2i64 * pi + 1i64];
+            if (leaf_w[li] <= pw) {
+                curr_w[idx] = leaf_w[li];
+                li = li + 1i64;
+            } else {
+                curr_w[idx] = pw;
+                pkg_mask[idx] = pkg_mask[idx] | bit_d;
+                pi = pi + 1i64;
+            }
+            idx = idx + 1i64;
+        }
+        while ((li < m) && (idx < 576i64)) decreases (m - li) {
+            curr_w[idx] = leaf_w[li];
+            li = li + 1i64;
+            idx = idx + 1i64;
+        }
+        while ((pi < num_pkgs) && (idx < 576i64)) decreases (num_pkgs - pi) {
+            uint64:pw = prev_w[2i64 * pi] +% prev_w[2i64 * pi + 1i64];
+            curr_w[idx] = pw;
+            pkg_mask[idx] = pkg_mask[idx] | bit_d;
+            pi = pi + 1i64;
+            idx = idx + 1i64;
+        }
+        int64:k = 0i64;
+        while (k < idx) decreases (idx - k) {
+            prev_w[k] = curr_w[k];
+            k = k + 1i64;
+        }
+        prev_len = idx;
+        d = d + 1i64;
+    }
+
+    // Reconstruct active leaf code lengths from top level (max_bits - 1) down to 0.
+    int64:need = 2i64 * m - 2i64;
+    int64:level = max_bits - 1i64;
+    while (level >= 0i64) decreases (level + 1i64) {
+        int64:pkgs = 0i64;
+        uint32:shift = level =>! uint32;
+        int64:k = 0i64;
+        while ((k < need) && (k < max_items) && (k < 576i64)) decreases (need - k) {
+            if ((((pkg_mask[k] => uint32) >> shift) & 1u32) != 0u32) {
+                pkgs = pkgs + 1i64;
+            }
+            k = k + 1i64;
+        }
+        int64:leaves = need - pkgs;
+        if (leaves > m) { leaves = m; }
+        int64:j = 0i64;
+        while (j < leaves) decreases (leaves - j) {
+            int64:sym = leaf_sym[j] => int64;
+            if ((sym >= 0i64) && (sym < out_lens.len)) {
+                out_lens[sym] = out_lens[sym] +% 1u8;
+            }
+            j = j + 1i64;
+        }
+        need = 2i64 * pkgs;
+        level = level - 1i64;
+    }
+    pass CmpStatus.Ok;
+};
