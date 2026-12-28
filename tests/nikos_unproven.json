@@ -205,5 +205,17 @@
       "npk.zstd_dec.zstd_parse_sequence_count": 2,
       "npk_ralloc": 1
     }
+  },
+  "wp22_lz4_block": {
+    "domains": [
+      "interval"
+    ],
+    "unproven": {
+      "npk.lz4_codec.clear_table": 1,
+      "npk.lz4_codec.table_get": 1,
+      "npk.lz4_codec.table_put": 1,
+      "npk.prelude.list_push<uint16>": 1,
+      "npk_ralloc": 1
+    }
   }
 }

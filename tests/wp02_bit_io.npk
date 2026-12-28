@@ -30,6 +30,14 @@ pub func:nikos_proof_harness = int32() never fails {
     if (!(raw copy_run(a[0i64...10i64], 6i64, 1i64, 4i64))) { pass 6i32; }
     if (a[6i64] != 136u8) { pass 7i32; }
 
+    // 16 bytes at distance 16, then 20 at distance 17, whose two pieces overlap.
+    uint8[56]:m = [];
+    m[0i64] = 9u8;
+    m[1i64] = 8u8;
+    if (!(raw copy_match_16(m[0i64...56i64], 16i64, 16i64, 16i64))) { pass 13i32; }
+    if (!(raw copy_match_16(m[0i64...56i64], 32i64, 17i64, 20i64))) { pass 14i32; }
+    if ((m[16i64] != 9u8) || (m[17i64] != 8u8) || (m[33i64] != 9u8) || (m[50i64] != 9u8)) { pass 15i32; }
+
     BitReader:r = EMPTY_READER;
     int64:p = 0i64;
     v = raw read_bits(@r, a[0i64...10i64], @p, 3i64);
@@ -76,6 +84,49 @@ func:byte_tests = int32(uint8[]:data) never fails {
         if ((out[p] != data[p]) || (out[p + 16i64] != data[p])) { pass 34i32; }
         p = p + 1i64;
     }
+    pass 0i32;
+};
+
+// Every distance 16..40 and length 16..100 against a byte-at-a-time copy.
+func:match_tests = int32(uint8[]:data) never fails {
+    buffer:got = buffer_new(160i64);
+    buffer:want = buffer_new(160i64);
+    int64:dist = 16i64;
+    while (dist <= 40i64) decreases (41i64 - dist) {
+        int64:n = 16i64;
+        while (n <= 100i64) decreases (101i64 - n) {
+            int64:i = 0i64;
+            while (i < 160i64) decreases (160i64 - i) {
+                got[i] = data[i % 32i64] ^ (i =>! uint8);
+                want[i] = got[i];
+                i = i + 1i64;
+            }
+            i = 0i64;
+            while (i < n) decreases (n - i) {
+                want[45i64 + i] = want[45i64 + i - dist];
+                i = i + 1i64;
+            }
+            if (!(raw copy_match_16(got[0i64...160i64], 45i64, dist, n))) { pass 35i32; }
+            i = 0i64;
+            while (i < 160i64) decreases (160i64 - i) {
+                if (got[i] != want[i]) { pass 36i32; }
+                i = i + 1i64;
+            }
+            n = n + 1i64;
+        }
+        dist = dist + 1i64;
+    }
+    // Too near, before the start, too short, and past the end. The last one that fits does.
+    if (raw copy_match_16(got[0i64...160i64], 45i64, 15i64, 16i64)) { pass 37i32; }
+    if (raw copy_match_16(got[0i64...160i64], 45i64, 46i64, 16i64)) { pass 38i32; }
+    if (raw copy_match_16(got[0i64...160i64], 45i64, 16i64, 15i64)) { pass 39i32; }
+    if ((raw copy_match_16(got[0i64...160i64], 45i64, 16i64, 116i64))
+        || (raw copy_match_16(got[0i64...160i64], 45i64, 16i64, BIG))
+        || (raw copy_match_16(got[0i64...160i64], BIG, 16i64, 16i64))
+        || (raw copy_match_16(got[0i64...160i64], -1i64, 16i64, 16i64))) {
+        pass 48i32;
+    }
+    if (!(raw copy_match_16(got[0i64...160i64], 45i64, 45i64, 115i64))) { pass 49i32; }
     pass 0i32;
 };
 
@@ -239,6 +290,8 @@ func:all_cases = int32() never fails {
         i = i + 1i64;
     }
     rc = raw byte_tests(data[0i64...32i64]);
+    if (rc != 0i32) { pass rc; }
+    rc = raw match_tests(data[0i64...32i64]);
     if (rc != 0i32) { pass rc; }
     rc = raw handoff_test(data[0i64...32i64]);
     if (rc != 0i32) { pass rc; }

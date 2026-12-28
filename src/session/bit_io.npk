@@ -10,21 +10,22 @@ fixed BitValue:NO_BITS = BitValue{ ok: false, value: 0u64 };
 
 // The pinned x86-64 target is little endian. Copy through a local so an
 // odd address never acquires the alignment requirement of a uint64 pointer.
-// Check against len - size before forming any end offset. The guarded +%
-// cannot wrap and keeps the exact copy size visible to NIKOS.
+// Check against len - size before forming any end offset. A length is never
+// negative, so neither -% nor the guarded +% can wrap; without their traps
+// both functions are small enough for LLVM to inline.
 pub func:load_le64 = BitValue(fixed uint8[]:src, int64:pos) never fails {
-    if ((pos < 0i64) || (pos > src.len - 8i64)) { pass NO_BITS; }
+    if ((pos < 0i64) || (pos > src.len -% 8i64)) { pass NO_BITS; }
     fixed uint8[]:w = src[pos...(pos +% 8i64)];
     uint64:v = 0u64;
-    discard(mcpy((@v) =>! wild uint8->, w.ptr, w.len));
+    discard(mmov((@v) =>! wild uint8->, w.ptr, w.len));
     pass BitValue{ ok: true, value: v };
 };
 
 pub func:store_le64 = bool(uint8[]:dst, int64:pos, uint64:value) never fails {
-    if ((pos < 0i64) || (pos > dst.len - 8i64)) { pass false; }
+    if ((pos < 0i64) || (pos > dst.len -% 8i64)) { pass false; }
     uint8[]:w = dst[pos...(pos +% 8i64)];
     uint64:v = value;
-    discard(mcpy(w.ptr =>! wild uint8->, (@v) =>! wild uint8->, w.len));
+    discard(mmov(w.ptr =>! wild uint8->, (@v) =>! wild uint8->, w.len));
     pass true;
 };
 
@@ -41,6 +42,30 @@ pub func:copy_run = bool(uint8[]:data, int64:dst_pos, int64:src_pos, int64:n) ne
     fixed uint8[]:sv = data[src_pos...src_end];
     uint8[]:d = data[dst_pos...dst_end];
     discard(mcpy(d.ptr =>! wild uint8->, sv.ptr, sv.len));
+    pass true;
+};
+
+// Moves 16 bytes between two views, or within one when the ranges are at least
+// 16 apart. A range outside its view traps like any other index.
+pub func:copy_16 = NIL(uint8[]:dst, int64:to_pos, fixed uint8[]:src, int64:from_pos) never fails {
+    fixed uint8[]:sv = src[from_pos...(from_pos +% 16i64)];
+    uint8[]:d = dst[to_pos...(to_pos +% 16i64)];
+    discard(mmov(d.ptr =>! wild uint8->, sv.ptr, sv.len));
+    pass NIL;
+};
+
+// A match of 16 bytes or more at a distance of 16 or more. Each 16-byte piece
+// is stored before the next is read, so no piece overlaps its source although
+// the match may. The last piece can lie over the one before: equal bytes.
+pub func:copy_match_16 = bool(uint8[]:data, int64:pos, int64:dist, int64:n) never fails {
+    if ((dist < 16i64) || (dist > pos) || (pos > data.len) || (n < 16i64) || (n > data.len -% pos)) { pass false; }
+    int64:last = pos +% n -% 16i64;
+    int64:at = pos;
+    while (at < last) decreases (last - at) {
+        drop copy_16(data, at, data, at -% dist);
+        at = at +% 16i64;
+    }
+    drop copy_16(data, last, data, last -% dist);
     pass true;
 };
 

@@ -1,0 +1,327 @@
+mod:lz4_codec;
+
+pub use "../contracts/stream_types.npk".*;
+pub use "../session/bit_io.npk".*;
+pub use "../session/ring_window.npk".*;
+
+// LZ4 Block format. A block is a run of sequences: a token, literals, a 2-byte
+// little-endian offset and a match. The last sequence stops after its literals.
+fixed int64:MIN_MATCH       = 4i64;
+fixed int64:LONG_LENGTH     = 15i64;       // a token field of 15 is continued in length bytes
+fixed int64:MAX_OFFSET      = 65535i64;
+fixed int64:LAST_LITERALS   = 5i64;        // encoder rule: the block ends with 5 literals
+fixed int64:MATCH_MARGIN    = 12i64;       // encoder rule: no match starts in the last 12 bytes
+fixed int64:NARROW_INPUT    = 65547i64;    // shorter inputs only store positions below 65536
+fixed int64:NO_CANDIDATE    = -1i64;
+fixed uint32:HASH_MUL_4     = 2654435761u32;
+fixed uint64:HASH_MUL_5     = 889523592379u64;
+pub fixed int64:LZ4_MAX_INPUT   = 2113929216i64;  // 0x7E000000, as in the reference
+pub fixed int64:LZ4_TABLE_SLOTS = 8192i64;
+
+// 16 KiB: 8,192 16-bit positions, or 4,096 32-bit ones stored as two halves.
+// The encoder clears it for each block, so one table serves any number of calls.
+pub struct:Lz4HashTable = { sealed List<uint16>:slots; };
+
+pub func:lz4_hash_table = Lz4HashTable() never fails {
+    List<uint16>:slots = raw list_init::<uint16>(LZ4_TABLE_SLOTS);
+    int64:i = 0i64;
+    while (i < LZ4_TABLE_SLOTS) decreases (LZ4_TABLE_SLOTS - i) {
+        drop list_push(@slots, 0u16);
+        i = i + 1i64;
+    }
+    pass Lz4HashTable{ slots: move(slots) };
+};
+
+// Bytes that always suffice for lz4_block_encode, or 0 for a length it refuses.
+pub func:lz4_block_bound = int64(int64:src_len) pure never fails {
+    if ((src_len < 0i64) || (src_len > LZ4_MAX_INPUT)) { pass 0i64; }
+    pass (src_len + src_len / 255i64 + 16i64);
+};
+
+func:finished = StepOutcome(int64:n_in, int64:n_out) pure never fails {
+    pass StepOutcome{ status: StepStatus.StreamDone, err: CmpStatus.Ok,
+                      bytes_read: n_in, bytes_written: n_out, total_in: n_in, total_out: n_out };
+};
+
+func:failed = StepOutcome(CmpStatus:err, int64:n_in, int64:n_out) pure never fails {
+    pass StepOutcome{ status: StepStatus.ErrFailed, err: err,
+                      bytes_read: n_in, bytes_written: n_out, total_in: n_in, total_out: n_out };
+};
+
+// Each word is stored before the next is read, so any distance of 8 or more
+// works. The last word may lie over the one before it: equal bytes.
+func:copy_match_words = bool(uint8[]:data, int64:pos, int64:dist, int64:n) never fails {
+    int64:stop = pos + n;
+    int64:at = pos;
+    while (stop - at > 8i64) decreases (stop - at) {
+        BitValue:w = raw load_le64(data, at - dist);
+        if ((!w.ok) || (!(raw store_le64(data, at, w.value)))) { pass false; }
+        at = at + 8i64;
+    }
+    BitValue:last = raw load_le64(data, stop - 8i64 - dist);
+    pass (last.ok && (raw store_le64(data, stop - 8i64, last.value)));
+};
+
+#[derive(Copy)]
+struct:LengthField = { CmpStatus:err; int64:value; int64:next; };
+
+// The length bytes after a token field of 15. The sum stops as soon as it
+// passes `room`, so no chain can grow it further (CVE-2021-3520).
+func:read_length = LengthField(fixed uint8[]:src, int64:pos, int64:room) never fails {
+    int64:value = LONG_LENGTH;
+    int64:p = pos;
+    while (p < src.len) decreases (src.len - p) {
+        if (value > room) { pass LengthField{ err: CmpStatus.ErrOutputLimitExceeded, value: 0i64, next: p }; }
+        int64:b = src[p] => int64;
+        value = value + b;
+        p = p + 1i64;
+        if (b != 255i64) {
+            if (value > room) { pass LengthField{ err: CmpStatus.ErrOutputLimitExceeded, value: 0i64, next: p }; }
+            pass LengthField{ err: CmpStatus.Ok, value: value, next: p };
+        }
+    }
+    pass LengthField{ err: CmpStatus.ErrTruncatedInput, value: 0i64, next: p };
+};
+
+// `dst` is the whole output and its length is the output cap. On failure the
+// counts cover the complete sequences before the bad one, and `dst` beyond
+// bytes_written is unspecified. The last-5-literals and 12-byte rules bind
+// encoders and are not checked here.
+pub func:lz4_block_decode = StepOutcome(fixed uint8[]:src, uint8[]:dst) never fails {
+    int64:ip = 0i64;
+    int64:op = 0i64;
+    while (ip < src.len) decreases (src.len - ip) {
+        int64:token = src[ip] => int64;
+        int64:lit = token >> 4i64;
+        int64:mcode = token & 15i64;
+        int64:in_pos = ip + 1i64;
+
+        // A sequence without length bytes takes at most 14 literals and an 18-byte
+        // match. With 64 bytes of room it is copied in pieces of 16; what follows
+        // overwrites the bytes past its end.
+        if ((lit != LONG_LENGTH) && (mcode != LONG_LENGTH)
+            && (src.len - in_pos >= 18i64) && (dst.len - op >= 64i64)) {
+            int64:at = in_pos + lit;
+            int64:dist = (src[at] => int64) | ((src[at + 1i64] => int64) << 8i64);
+            int64:pos = op + lit;
+            if ((dist >= 16i64) && (dist <= pos)) {
+                drop copy_16(dst, op, src, in_pos);
+                drop copy_16(dst, pos, dst, pos - dist);
+                drop copy_16(dst, pos + 16i64, dst, pos + 16i64 - dist);
+                ip = at + 2i64;
+                op = pos + mcode + MIN_MATCH;
+                continue;
+            }
+        }
+
+        if (lit == LONG_LENGTH) {
+            LengthField:l = raw read_length(src, in_pos, dst.len - op);
+            if (l.err != CmpStatus.Ok) { pass (raw failed(l.err, ip, op)); }
+            lit = l.value;
+            in_pos = l.next;
+        }
+        if (lit > dst.len - op) { pass (raw failed(CmpStatus.ErrOutputLimitExceeded, ip, op)); }
+        if (lit > src.len - in_pos) { pass (raw failed(CmpStatus.ErrTruncatedInput, ip, op)); }
+        if (!(raw transfer(dst, op, src, in_pos, lit))) { pass (raw failed(CmpStatus.ErrOutputLimitExceeded, ip, op)); }
+        in_pos = in_pos + lit;
+        int64:out_pos = op + lit;
+        if (in_pos == src.len) { pass (raw finished(in_pos, out_pos)); }
+
+        if (src.len - in_pos < 2i64) { pass (raw failed(CmpStatus.ErrTruncatedInput, ip, op)); }
+        int64:offset = (src[in_pos] => int64) | ((src[in_pos + 1i64] => int64) << 8i64);
+        in_pos = in_pos + 2i64;
+        if ((offset == 0i64) || (offset > out_pos)) { pass (raw failed(CmpStatus.ErrInvalidLz4Offset, ip, op)); }
+        int64:room = dst.len - out_pos - MIN_MATCH;
+        if (mcode == LONG_LENGTH) {
+            LengthField:m = raw read_length(src, in_pos, room);
+            if (m.err != CmpStatus.Ok) { pass (raw failed(m.err, ip, op)); }
+            mcode = m.value;
+            in_pos = m.next;
+        }
+        if (mcode > room) { pass (raw failed(CmpStatus.ErrOutputLimitExceeded, ip, op)); }
+        int64:n = mcode + MIN_MATCH;
+        CmpStatus:err = CmpStatus.Ok;
+        if ((offset >= 16i64) && (n >= 16i64)) {
+            if (!(raw copy_match_16(dst, out_pos, offset, n))) { err = CmpStatus.ErrOutputLimitExceeded; }
+        } else if ((offset >= 8i64) && (n >= 8i64)) {
+            if (!(raw copy_match_words(dst, out_pos, offset, n))) { err = CmpStatus.ErrOutputLimitExceeded; }
+        } else {
+            err = raw contiguous_copy_match(dst, out_pos, src[0i64...0i64], offset, n);
+        }
+        if (err != CmpStatus.Ok) { pass (raw failed(err, ip, op)); }
+        ip = in_pos;
+        op = out_pos + n;
+    }
+    // Empty, or cut right after a match: only literals can end a block.
+    pass (raw failed(CmpStatus.ErrTruncatedInput, ip, op));
+};
+
+// Callers stay at least 8 bytes before the end of `src`.
+func:word_at = uint64(fixed uint8[]:src, int64:pos) never fails {
+    pass (raw load_le64(src, pos)).value;
+};
+
+// Hashes 4 bytes to 13 bits for a narrow table, 5 bytes to 12 bits for a wide one.
+func:slot_of = int64(uint64:word, bool:narrow) pure never fails {
+    if (narrow) { pass ((((word =>! uint32) *% HASH_MUL_4) >> 19u32) => int64); }
+    pass ((((word << 24u64) *% HASH_MUL_5) >> 52u64) =>! int64);
+};
+
+func:same_start = bool(uint64:a, uint64:b) pure never fails {
+    pass ((a =>! uint32) == (b =>! uint32));
+};
+
+func:table_get = int64(fixed uint16[]:table, int64:slot, bool:narrow) never fails {
+    if (narrow) { pass (table[slot] => int64); }
+    pass ((table[slot * 2i64] => int64) | ((table[slot * 2i64 + 1i64] => int64) << 16i64));
+};
+
+func:table_put = NIL(uint16[]:table, int64:slot, bool:narrow, int64:pos) never fails {
+    if (narrow) {
+        table[slot] = pos =>! uint16;
+    } else {
+        table[slot * 2i64] = pos =>! uint16;
+        table[slot * 2i64 + 1i64] = (pos >> 16i64) =>! uint16;
+    }
+    pass NIL;
+};
+
+func:clear_table = NIL(uint16[]:table) never fails {
+    int64:i = 0i64;
+    while (i < table.len) decreases (table.len - i) {
+        table[i] = 0u16;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// The index of the lowest nonzero byte. x ^ (x - 1) covers the bits up to the
+// lowest set one; the product adds up one bit for each byte above the first.
+func:first_byte_set = int64(uint64:x) pure never fails {
+    pass ((((x ^ (x -% 1u64)) & 101010101010100hexu64) *% 101010101010101hexu64) >> 56u64) =>! int64;
+};
+
+// How many bytes at `a` and `b` agree, up to `n`.
+func:common_length = int64(fixed uint8[]:src, int64:a, int64:b, int64:n) never fails {
+    int64:i = 0i64;
+    while (n - i >= 8i64) decreases (n - i) {
+        uint64:diff = (raw load_le64(src, a + i)).value ^ (raw load_le64(src, b + i)).value;
+        if (diff != 0u64) { pass (i + (raw first_byte_set(diff))); }
+        i = i + 8i64;
+    }
+    while ((i < n) && (src[a + i] == src[b + i])) decreases (n - i) { i = i + 1i64; }
+    pass i;
+};
+
+func:extra_bytes = int64(int64:length) pure never fails {
+    if (length < LONG_LENGTH) { pass 0i64; }
+    pass ((length - LONG_LENGTH) / 255i64 + 1i64);
+};
+
+// Writes the bytes that continue a token field. The caller has checked the room.
+func:write_length = int64(uint8[]:dst, int64:pos, int64:length) never fails {
+    if (length < LONG_LENGTH) { pass pos; }
+    int64:left = length - LONG_LENGTH;
+    int64:p = pos;
+    while (left >= 255i64) decreases left {
+        dst[p] = 255u8;
+        p = p + 1i64;
+        left = left - 255i64;
+    }
+    dst[p] = left =>! uint8;
+    pass (p + 1i64);
+};
+
+func:write_literals = int64(uint8[]:dst, int64:pos, fixed uint8[]:src, int64:from_pos, int64:n) never fails {
+    if ((n <= 16i64) && (from_pos <= src.len - 16i64) && (pos <= dst.len - 16i64)) {
+        drop copy_16(dst, pos, src, from_pos);
+    } else {
+        discard(raw transfer(dst, pos, src, from_pos, n));
+    }
+    pass (pos + n);
+};
+
+// The reference's fast search: one candidate per hash, and a step that grows
+// with every 64 misses. The block is the one LZ4_compress_default writes on a
+// 64-bit little-endian machine.
+func:encode_block = StepOutcome(Lz4HashTable->:ht, fixed uint8[]:src, uint8[]:dst) never fails {
+    int64:n = src.len;
+    int64:anchor = 0i64;                      // first literal not yet written
+    int64:op = 0i64;
+    if (n > MATCH_MARGIN) {
+        uint16[]:table = ht.slots[0i64...LZ4_TABLE_SLOTS];
+        bool:narrow = (n < NARROW_INPUT);
+        int64:last_start = n - MATCH_MARGIN;
+        int64:match_end = n - LAST_LITERALS;
+        drop clear_table(table);              // every empty slot names position 0
+        int64:pos = 1i64;
+        int64:cand = NO_CANDIDATE;
+        while (pos <= last_start) decreases (n - pos) {
+            if (cand == NO_CANDIDATE) {
+                int64:step = 1i64;
+                int64:tries = 64i64;
+                while (pos + step <= last_start + 1i64) decreases (n - pos) {
+                    uint64:word = raw word_at(src, pos);
+                    int64:slot = raw slot_of(word, narrow);
+                    int64:c = raw table_get(table, slot, narrow);
+                    drop table_put(table, slot, narrow, pos);
+                    if ((pos - c <= MAX_OFFSET) && (raw same_start(raw word_at(src, c), word))) {
+                        cand = c;
+                        break;
+                    }
+                    pos = pos + step;
+                    step = tries >> 6i64;
+                    tries = tries + 1i64;
+                }
+                if (cand == NO_CANDIDATE) { break; }
+                while ((pos > anchor) && (cand > 0i64) && (src[pos - 1i64] == src[cand - 1i64])) decreases cand {
+                    pos = pos - 1i64;
+                    cand = cand - 1i64;
+                }
+            }
+
+            int64:lit = pos - anchor;
+            int64:mcode = raw common_length(src, cand + MIN_MATCH, pos + MIN_MATCH, match_end - pos - MIN_MATCH);
+            int64:need = 3i64 + lit + (raw extra_bytes(lit)) + (raw extra_bytes(mcode));
+            if (need > dst.len - op) { pass (raw failed(CmpStatus.ErrOutputLimitExceeded, anchor, op)); }
+            int64:hi = is (lit < LONG_LENGTH) : lit : LONG_LENGTH;
+            int64:lo = is (mcode < LONG_LENGTH) : mcode : LONG_LENGTH;
+            dst[op] = ((hi << 4i64) | lo) =>! uint8;
+            op = raw write_length(dst, op + 1i64, lit);
+            op = raw write_literals(dst, op, src, anchor, lit);
+            int64:offset = pos - cand;
+            dst[op] = offset =>! uint8;
+            dst[op + 1i64] = (offset >> 8i64) =>! uint8;
+            op = raw write_length(dst, op + 2i64, mcode);
+
+            pos = pos + MIN_MATCH + mcode;
+            anchor = pos;
+            if (pos > last_start) { break; }
+            drop table_put(table, raw slot_of(raw word_at(src, pos - 2i64), narrow), narrow, pos - 2i64);
+            uint64:next = raw word_at(src, pos);
+            int64:next_slot = raw slot_of(next, narrow);
+            cand = raw table_get(table, next_slot, narrow);
+            drop table_put(table, next_slot, narrow, pos);
+            if ((pos - cand > MAX_OFFSET) || (!(raw same_start(raw word_at(src, cand), next)))) {
+                cand = NO_CANDIDATE;
+                pos = pos + 1i64;
+            }
+        }
+    }
+
+    int64:tail = n - anchor;
+    if (1i64 + tail + (raw extra_bytes(tail)) > dst.len - op) {
+        pass (raw failed(CmpStatus.ErrOutputLimitExceeded, anchor, op));
+    }
+    dst[op] = ((is (tail < LONG_LENGTH) : tail : LONG_LENGTH) << 4i64) =>! uint8;
+    op = raw write_length(dst, op + 1i64, tail);
+    op = raw write_literals(dst, op, src, anchor, tail);
+    pass (raw finished(n, op));
+};
+
+// Succeeds exactly when the encoded block fits in `dst`, always so with
+// lz4_block_bound(src.len) bytes. On failure the counts cover the sequences written.
+pub func:lz4_block_encode = StepOutcome(Lz4HashTable->:ht, fixed uint8[]:src, uint8[]:dst) never fails {
+    if (src.len > LZ4_MAX_INPUT) { pass (raw failed(CmpStatus.ErrInputLimitExceeded, 0i64, 0i64)); }
+    pass (raw encode_block(ht, src, dst));
+};

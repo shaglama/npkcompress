@@ -1,0 +1,272 @@
+mod:wp22_lz4_block;
+
+use "../src/lz4/lz4_codec.npk".*;
+
+// Case record: 3 little-endian uint32 words (0 decode / 1 encode, output cap,
+// input length), then the input. Result record: status, error, round trip,
+// 0, bytes_read, bytes_written, then the output.
+fixed int64:CASE_BYTES   = 12i64;
+fixed int64:RESULT_BYTES = 12i64;
+
+func:read_u32_le = int64(fixed uint8[]:b, int64:off) never fails {
+    pass ((b[off] => int64) | ((b[off + 1i64] => int64) << 8i64)
+        | ((b[off + 2i64] => int64) << 16i64) | ((b[off + 3i64] => int64) << 24i64));
+};
+
+func:write_u32_le = NIL(uint8[]:b, int64:off, int64:v) never fails {
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        b[off + i] = ((v >> (i * 8i64)) & 255i64) =>! uint8;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:classify_err = uint8(CmpStatus:err) pure never fails {
+    if (err == CmpStatus.Ok)                     { pass 0u8; }
+    if (err == CmpStatus.ErrTruncatedInput)      { pass 1u8; }
+    if (err == CmpStatus.ErrOutputLimitExceeded) { pass 2u8; }
+    if (err == CmpStatus.ErrInvalidLz4Offset)    { pass 3u8; }
+    if (err == CmpStatus.ErrInputLimitExceeded)  { pass 4u8; }
+    pass 99u8;
+};
+
+func:same_bytes = bool(fixed uint8[]:a, fixed uint8[]:b) never fails {
+    if (a.len != b.len) { pass false; }
+    int64:i = 0i64;
+    while (i < a.len) decreases (a.len - i) {
+        if (a[i] != b[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:done_with = bool(StepOutcome:r, int64:n_in, int64:n_out) pure never fails {
+    pass ((r.status == StepStatus.StreamDone) && (r.err == CmpStatus.Ok)
+        && (r.bytes_read == n_in) && (r.bytes_written == n_out)
+        && (r.total_in == n_in) && (r.total_out == n_out));
+};
+
+func:failed_with = bool(StepOutcome:r, CmpStatus:err, int64:n_in, int64:n_out) pure never fails {
+    pass ((r.status == StepStatus.ErrFailed) && (r.err == err)
+        && (r.bytes_read == n_in) && (r.bytes_written == n_out)
+        && (r.total_in == n_in) && (r.total_out == n_out));
+};
+
+// NIKOS entry point: both directions, with every kind of sequence and error.
+pub func:nikos_proof_harness = int32() never fails {
+    if (((raw lz4_block_bound(0i64)) != 16i64) || ((raw lz4_block_bound(255i64)) != 272i64)
+        || ((raw lz4_block_bound(LZ4_MAX_INPUT)) != 2122219150i64)
+        || ((raw lz4_block_bound(LZ4_MAX_INPUT + 1i64)) != 0i64) || ((raw lz4_block_bound(-1i64)) != 0i64)) {
+        pass 1i32;
+    }
+
+    // "abcdefgh", a match of 12 at distance 8, then 5 literals. The room makes
+    // the first sequence take the whole-word path.
+    uint8[80]:out = [];
+    uint8[40]:fast = [
+        88hexu8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 8u8, 0u8,
+        0F0hexu8, 12u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8,
+        14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8
+    ];
+    StepOutcome:r = raw lz4_block_decode(fast[0i64...40i64], out[0i64...80i64]);
+    if ((!(raw done_with(r, 40i64, 47i64))) || (out[8i64] != 97u8) || (out[19i64] != 100u8)
+        || (out[20i64] != 1u8) || (out[46i64] != 27u8)) {
+        pass 2i32;
+    }
+
+    // One literal, a match of 15 + 4 + 6 at distance 1, then one literal.
+    uint8[7]:run = [1Fhexu8, 65u8, 1u8, 0u8, 6u8, 10hexu8, 66u8];
+    r = raw lz4_block_decode(run[0i64...7i64], out[0i64...27i64]);
+    if ((!(raw done_with(r, 7i64, 27i64))) || (out[25i64] != 65u8) || (out[26i64] != 66u8)) { pass 3i32; }
+    r = raw lz4_block_decode(run[0i64...7i64], out[0i64...26i64]);
+    if (!(raw failed_with(r, CmpStatus.ErrOutputLimitExceeded, 5i64, 26i64))) { pass 4i32; }
+    r = raw lz4_block_decode(run[0i64...7i64], out[0i64...25i64]);
+    if (!(raw failed_with(r, CmpStatus.ErrOutputLimitExceeded, 0i64, 0i64))) { pass 5i32; }
+    r = raw lz4_block_decode(run[0i64...5i64], out[0i64...80i64]);
+    if (!(raw failed_with(r, CmpStatus.ErrTruncatedInput, 5i64, 26i64))) { pass 6i32; }
+    r = raw lz4_block_decode(run[0i64...3i64], out[0i64...80i64]);
+    if (!(raw failed_with(r, CmpStatus.ErrTruncatedInput, 0i64, 0i64))) { pass 7i32; }
+
+    // Offset 0, then an offset one past the start of the output.
+    run[2i64] = 0u8;
+    r = raw lz4_block_decode(run[0i64...7i64], out[0i64...80i64]);
+    if (!(raw failed_with(r, CmpStatus.ErrInvalidLz4Offset, 0i64, 0i64))) { pass 8i32; }
+    run[2i64] = 2u8;
+    r = raw lz4_block_decode(run[0i64...7i64], out[0i64...80i64]);
+    if (!(raw failed_with(r, CmpStatus.ErrInvalidLz4Offset, 0i64, 0i64))) { pass 9i32; }
+
+    // A chain of 255s stops at the cap, not at the end of the input.
+    uint8[12]:chain = [0F0hexu8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8];
+    r = raw lz4_block_decode(chain[0i64...12i64], out[0i64...80i64]);
+    if (!(raw failed_with(r, CmpStatus.ErrOutputLimitExceeded, 0i64, 0i64))) { pass 10i32; }
+
+    // The empty input is a single zero token, and an empty block is not a block.
+    r = raw lz4_block_decode(chain[0i64...0i64], out[0i64...80i64]);
+    if (!(raw failed_with(r, CmpStatus.ErrTruncatedInput, 0i64, 0i64))) { pass 11i32; }
+    Lz4HashTable:ht = raw lz4_hash_table();
+    r = raw lz4_block_encode(@ht, chain[0i64...0i64], out[0i64...1i64]);
+    if ((!(raw done_with(r, 0i64, 1i64))) || (out[0i64] != 0u8)) { pass 12i32; }
+    r = raw lz4_block_decode(out[0i64...1i64], out[1i64...1i64]);
+    if (!(raw done_with(r, 1i64, 0i64))) { pass 13i32; }
+
+    // 60 bytes with period 5, and the smallest `dst` that holds the block.
+    uint8[60]:src = [];
+    uint8[60]:back = [];
+    int64:i = 0i64;
+    while (i < 60i64) decreases (60i64 - i) {
+        src[i] = (i % 5i64) =>! uint8;
+        i = i + 1i64;
+    }
+    r = raw lz4_block_encode(@ht, src[0i64...60i64], out[0i64...80i64]);
+    int64:packed = r.bytes_written;
+    if ((!(raw done_with(r, 60i64, 15i64))) || (packed != 15i64)) { pass 14i32; }
+    r = raw lz4_block_encode(@ht, src[0i64...60i64], out[0i64...15i64]);
+    if (!(raw done_with(r, 60i64, 15i64))) { pass 15i32; }
+    r = raw lz4_block_decode(out[0i64...15i64], back[0i64...60i64]);
+    if ((!(raw done_with(r, 15i64, 60i64))) || (!(raw same_bytes(src[0i64...60i64], back[0i64...60i64])))) { pass 16i32; }
+    r = raw lz4_block_encode(@ht, src[0i64...60i64], out[0i64...14i64]);
+    if (!(raw failed_with(r, CmpStatus.ErrOutputLimitExceeded, 55i64, 9i64))) { pass 17i32; }
+
+    pass 0i32;
+};
+
+// Empty when the file cannot be read; every caller needs at least a header.
+func:load_file = buffer(cstring:path) never fails {
+    Result<string>:rd = read_file(path);
+    if (rd.is_error) { pass buffer_new(0i64); }
+    int64:n = rd.value.len;
+    buffer:b = buffer_new(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        b[i] = rd.value.ptr[i];
+        i = i + 1i64;
+    }
+    pass b;
+};
+
+func:run_cases = int32(cstring:in_path, cstring:out_path) never fails {
+    buffer:file = raw load_file(in_path);
+    if (file.len < 4i64) { pass 80i32; }
+    fixed uint8[]:blob = file[0i64...file.len];
+    int64:count = raw read_u32_le(blob, 0i64);
+    int64:at = 4i64;
+    int64:total = 0i64;
+    int64:largest = 1i64;
+    int64:c = 0i64;
+    while (c < count) decreases (count - c) {
+        int64:cap = raw read_u32_le(blob, at + 4i64);
+        int64:n = raw read_u32_le(blob, at + 8i64);
+        total = total + RESULT_BYTES + cap;
+        if (n > largest) { largest = n; }
+        at = at + CASE_BYTES + n;
+        c = c + 1i64;
+    }
+    if (at != blob.len) { pass 81i32; }
+
+    buffer:results = buffer_new(total);
+    buffer:back = buffer_new(largest);
+    Lz4HashTable:ht = raw lz4_hash_table();
+    int64:w = 0i64;
+    at = 4i64;
+    c = 0i64;
+    while (c < count) decreases (count - c) {
+        bool:encode = ((raw read_u32_le(blob, at)) == 1i64);
+        int64:cap = raw read_u32_le(blob, at + 4i64);
+        int64:n = raw read_u32_le(blob, at + 8i64);
+        int64:data = at + CASE_BYTES;
+        int64:body = w + RESULT_BYTES;
+        StepOutcome:r = is (encode)
+            : (raw lz4_block_encode(@ht, blob[data...(data + n)], results[body...(body + cap)]))
+            : (raw lz4_block_decode(blob[data...(data + n)], results[body...(body + cap)]));
+        bool:good = ((r.bytes_read == r.total_in) && (r.bytes_written == r.total_out)
+            && (r.bytes_written <= cap) && (r.bytes_read <= n));
+        if (encode && (r.status == StepStatus.StreamDone)) {
+            StepOutcome:d = raw lz4_block_decode(results[body...(body + r.bytes_written)], back[0i64...n]);
+            if ((!(raw done_with(d, r.bytes_written, n)))
+                || (!(raw same_bytes(blob[data...(data + n)], back[0i64...n])))) {
+                good = false;
+            }
+        }
+        results[w] = is (r.status == StepStatus.StreamDone) : 0u8 : (is (r.status == StepStatus.ErrFailed) : 1u8 : 2u8);
+        results[w + 1i64] = raw classify_err(r.err);
+        results[w + 2i64] = is (good) : 1u8 : 0u8;
+        drop write_u32_le(results[0i64...total], w + 4i64, r.bytes_read);
+        drop write_u32_le(results[0i64...total], w + 8i64, r.bytes_written);
+        w = body + r.bytes_written;
+        at = data + n;
+        c = c + 1i64;
+    }
+    uint8[]:view = results[0i64...w];
+    Result<NIL>:wr = write_file(out_path, string_from_bytes(view.ptr, view.len));
+    if (wr.is_error) { pass 82i32; }
+    pass 0i32;
+};
+
+// The file: 0 encode / 1 decode, rounds, page count, page length, the pages.
+// The driver times two round counts and takes the difference.
+func:run_bench = int32(cstring:path) never fails {
+    buffer:file = raw load_file(path);
+    if (file.len < 16i64) { pass 83i32; }
+    fixed uint8[]:blob = file[0i64...file.len];
+    bool:decode = ((raw read_u32_le(blob, 0i64)) == 1i64);
+    int64:rounds = raw read_u32_le(blob, 4i64);
+    int64:pages = raw read_u32_le(blob, 8i64);
+    int64:len = raw read_u32_le(blob, 12i64);
+    int64:bound = raw lz4_block_bound(len);
+    buffer:packed = buffer_new(bound * pages);
+    List<int64>:sizes = raw list_init::<int64>(pages);
+    buffer:out = buffer_new(len);
+    Lz4HashTable:ht = raw lz4_hash_table();
+    int64:p = 0i64;
+    while (p < pages) decreases (pages - p) {
+        int64:at = 16i64 + p * len;
+        StepOutcome:r = raw lz4_block_encode(@ht, blob[at...(at + len)], packed[(p * bound)...((p + 1i64) * bound)]);
+        if (r.status != StepStatus.StreamDone) { pass 84i32; }
+        drop list_push(@sizes, r.bytes_written);
+        p = p + 1i64;
+    }
+    int64:round = 0i64;
+    while (round < rounds) decreases (rounds - round) {
+        p = 0i64;
+        while (p < pages) decreases (pages - p) {
+            int64:at = 16i64 + p * len;
+            StepOutcome:r = is (decode)
+                : (raw lz4_block_decode(packed[(p * bound)...(p * bound + sizes[p])], out[0i64...len]))
+                : (raw lz4_block_encode(@ht, blob[at...(at + len)], packed[(p * bound)...((p + 1i64) * bound)]));
+            if ((r.status != StepStatus.StreamDone) || (r.bytes_written != (is (decode) : len : sizes[p]))) { pass 85i32; }
+            p = p + 1i64;
+        }
+        round = round + 1i64;
+    }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { exit rc; }
+    if (argv.len == 2i64) { exit (raw run_bench(argv[1i64])); }
+    if (argv.len == 3i64) { exit (raw run_cases(argv[1i64], argv[2i64])); }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
