@@ -1,0 +1,1869 @@
+mod:brotli_prefix_ctx;
+
+pub use "../contracts/errors.npk".*;
+pub use "../session/bit_io.npk".*;
+
+// Frozen RFC 7932 & Mark Adler canonical `ENOUGH` table geometry (8-bit root, 15-bit max).
+pub fixed int64:BROTLI_ROOT_BITS           = 8i64;
+pub fixed int64:BROTLI_ROOT_SIZE           = 256i64;
+pub fixed int64:BROTLI_MAX_BITS            = 15i64;
+pub fixed int64:BROTLI_KRAFT_FULL          = 32768i64;
+
+pub fixed int64:BROTLI_CODELEN_SYMS        = 18i64;
+pub fixed int64:BROTLI_CODELEN_MAX_BITS    = 5i64;
+pub fixed int64:BROTLI_CODELEN_TABLE_SIZE  = 32i64;
+pub fixed int64:BROTLI_CODELEN_KRAFT_FULL  = 32i64;
+
+pub fixed int64:BROTLI_BLOCK_COUNT_SYMS    = 26i64;
+pub fixed int64:BROTLI_BLOCK_COUNT_ENOUGH  = 396i64;
+
+pub fixed int64:BROTLI_LIT_SYMS            = 256i64;
+pub fixed int64:BROTLI_LIT_ENOUGH          = 630i64;
+
+pub fixed int64:BROTLI_BLOCK_TYPE_MAX_SYMS = 258i64;
+pub fixed int64:BROTLI_BLOCK_TYPE_ENOUGH   = 632i64;
+
+pub fixed int64:BROTLI_CTX_MAP_MAX_RLE     = 16i64;
+pub fixed int64:BROTLI_CTX_MAP_MAX_SYMS    = 272i64;
+pub fixed int64:BROTLI_CTX_MAP_ENOUGH      = 646i64;
+
+pub fixed int64:BROTLI_DIST_RFC_MAX_SYMS   = 520i64;
+pub fixed int64:BROTLI_DIST_MAX_SYMS       = 544i64;
+pub fixed int64:BROTLI_DIST_ENOUGH         = 920i64;
+
+pub fixed int64:BROTLI_IAC_SYMS            = 704i64;
+pub fixed int64:BROTLI_IAC_ENOUGH          = 1080i64;
+
+// RFC 7932 §7.1 literal context mode identifiers (0..3).
+pub fixed int64:BROTLI_CTX_MODE_LSB6       = 0i64;
+pub fixed int64:BROTLI_CTX_MODE_MSB6       = 1i64;
+pub fixed int64:BROTLI_CTX_MODE_UTF8       = 2i64;
+pub fixed int64:BROTLI_CTX_MODE_SIGNED     = 3i64;
+
+// RFC 7932 §3.5 code-length alphabet permutation (18 symbols).
+pub fixed uint8[18]:BROTLI_CODELEN_ORDER = [
+    1u8, 2u8, 3u8, 4u8, 0u8, 5u8, 17u8, 6u8, 16u8,
+    7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8
+];
+
+// RFC 7932 §5 insert length base and extra bits (24 codes).
+pub fixed uint16[24]:BROTLI_INS_BASE = [
+    0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 8u16, 10u16, 14u16, 18u16, 26u16,
+    34u16, 50u16, 66u16, 98u16, 130u16, 194u16, 322u16, 578u16, 1090u16, 2114u16, 6210u16, 22594u16
+];
+
+pub fixed uint8[24]:BROTLI_INS_EXTRA = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8,
+    4u8, 4u8, 5u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 12u8, 14u8, 24u8
+];
+
+// RFC 7932 §5 copy length base and extra bits (24 codes).
+pub fixed uint16[24]:BROTLI_COPY_BASE = [
+    2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 12u16, 14u16, 18u16,
+    22u16, 30u16, 38u16, 54u16, 70u16, 102u16, 134u16, 198u16, 326u16, 582u16, 1094u16, 2118u16
+];
+
+pub fixed uint8[24]:BROTLI_COPY_EXTRA = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8,
+    3u8, 3u8, 4u8, 4u8, 5u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 24u8
+];
+
+// RFC 7932 §5 packed 704-symbol Insert-and-Copy LUT:
+//   bits  0..15: insert_base (0..22594)
+//   bits 16..31: copy_base (2..2118)
+//   bits 32..39: insert_extra (0..24)
+//   bits 40..47: copy_extra (0..24)
+//   bit      48: dist_code_zero (1 when cmd_code < 128, else 0)
+pub fixed uint64[704]:BROTLI_IAC_LUT = [
+    281474976841728u64, 281474976907264u64, 281474976972800u64, 281474977038336u64,
+    281474977103872u64, 281474977169408u64, 281474977234944u64, 281474977300480u64,
+    281474976841729u64, 281474976907265u64, 281474976972801u64, 281474977038337u64,
+    281474977103873u64, 281474977169409u64, 281474977234945u64, 281474977300481u64,
+    281474976841730u64, 281474976907266u64, 281474976972802u64, 281474977038338u64,
+    281474977103874u64, 281474977169410u64, 281474977234946u64, 281474977300482u64,
+    281474976841731u64, 281474976907267u64, 281474976972803u64, 281474977038339u64,
+    281474977103875u64, 281474977169411u64, 281474977234947u64, 281474977300483u64,
+    281474976841732u64, 281474976907268u64, 281474976972804u64, 281474977038340u64,
+    281474977103876u64, 281474977169412u64, 281474977234948u64, 281474977300484u64,
+    281474976841733u64, 281474976907269u64, 281474976972805u64, 281474977038341u64,
+    281474977103877u64, 281474977169413u64, 281474977234949u64, 281474977300485u64,
+    281479271809030u64, 281479271874566u64, 281479271940102u64, 281479272005638u64,
+    281479272071174u64, 281479272136710u64, 281479272202246u64, 281479272267782u64,
+    281479271809032u64, 281479271874568u64, 281479271940104u64, 281479272005640u64,
+    281479272071176u64, 281479272136712u64, 281479272202248u64, 281479272267784u64,
+    282574488993792u64, 282574489124864u64, 283674000883712u64, 283674001145856u64,
+    284773513035776u64, 284773513560064u64, 285873025712128u64, 285873026760704u64,
+    282574488993793u64, 282574489124865u64, 283674000883713u64, 283674001145857u64,
+    284773513035777u64, 284773513560065u64, 285873025712129u64, 285873026760705u64,
+    282574488993794u64, 282574489124866u64, 283674000883714u64, 283674001145858u64,
+    284773513035778u64, 284773513560066u64, 285873025712130u64, 285873026760706u64,
+    282574488993795u64, 282574489124867u64, 283674000883715u64, 283674001145859u64,
+    284773513035779u64, 284773513560067u64, 285873025712131u64, 285873026760707u64,
+    282574488993796u64, 282574489124868u64, 283674000883716u64, 283674001145860u64,
+    284773513035780u64, 284773513560068u64, 285873025712132u64, 285873026760708u64,
+    282574488993797u64, 282574489124869u64, 283674000883717u64, 283674001145861u64,
+    284773513035781u64, 284773513560069u64, 285873025712133u64, 285873026760709u64,
+    282578783961094u64, 282578784092166u64, 283678295851014u64, 283678296113158u64,
+    284777808003078u64, 284777808527366u64, 285877320679430u64, 285877321728006u64,
+    282578783961096u64, 282578784092168u64, 283678295851016u64, 283678296113160u64,
+    284777808003080u64, 284777808527368u64, 285877320679432u64, 285877321728008u64,
+    131072u64, 196608u64, 262144u64, 327680u64,
+    393216u64, 458752u64, 524288u64, 589824u64,
+    131073u64, 196609u64, 262145u64, 327681u64,
+    393217u64, 458753u64, 524289u64, 589825u64,
+    131074u64, 196610u64, 262146u64, 327682u64,
+    393218u64, 458754u64, 524290u64, 589826u64,
+    131075u64, 196611u64, 262147u64, 327683u64,
+    393219u64, 458755u64, 524291u64, 589827u64,
+    131076u64, 196612u64, 262148u64, 327684u64,
+    393220u64, 458756u64, 524292u64, 589828u64,
+    131077u64, 196613u64, 262149u64, 327685u64,
+    393221u64, 458757u64, 524293u64, 589829u64,
+    4295098374u64, 4295163910u64, 4295229446u64, 4295294982u64,
+    4295360518u64, 4295426054u64, 4295491590u64, 4295557126u64,
+    4295098376u64, 4295163912u64, 4295229448u64, 4295294984u64,
+    4295360520u64, 4295426056u64, 4295491592u64, 4295557128u64,
+    1099512283136u64, 1099512414208u64, 2199024173056u64, 2199024435200u64,
+    3298536325120u64, 3298536849408u64, 4398049001472u64, 4398050050048u64,
+    1099512283137u64, 1099512414209u64, 2199024173057u64, 2199024435201u64,
+    3298536325121u64, 3298536849409u64, 4398049001473u64, 4398050050049u64,
+    1099512283138u64, 1099512414210u64, 2199024173058u64, 2199024435202u64,
+    3298536325122u64, 3298536849410u64, 4398049001474u64, 4398050050050u64,
+    1099512283139u64, 1099512414211u64, 2199024173059u64, 2199024435203u64,
+    3298536325123u64, 3298536849411u64, 4398049001475u64, 4398050050051u64,
+    1099512283140u64, 1099512414212u64, 2199024173060u64, 2199024435204u64,
+    3298536325124u64, 3298536849412u64, 4398049001476u64, 4398050050052u64,
+    1099512283141u64, 1099512414213u64, 2199024173061u64, 2199024435205u64,
+    3298536325125u64, 3298536849413u64, 4398049001477u64, 4398050050053u64,
+    1103807250438u64, 1103807381510u64, 2203319140358u64, 2203319402502u64,
+    3302831292422u64, 3302831816710u64, 4402343968774u64, 4402345017350u64,
+    1103807250440u64, 1103807381512u64, 2203319140360u64, 2203319402504u64,
+    3302831292424u64, 3302831816712u64, 4402343968776u64, 4402345017352u64,
+    8590065674u64, 8590131210u64, 8590196746u64, 8590262282u64,
+    8590327818u64, 8590393354u64, 8590458890u64, 8590524426u64,
+    8590065678u64, 8590131214u64, 8590196750u64, 8590262286u64,
+    8590327822u64, 8590393358u64, 8590458894u64, 8590524430u64,
+    12885032978u64, 12885098514u64, 12885164050u64, 12885229586u64,
+    12885295122u64, 12885360658u64, 12885426194u64, 12885491730u64,
+    12885032986u64, 12885098522u64, 12885164058u64, 12885229594u64,
+    12885295130u64, 12885360666u64, 12885426202u64, 12885491738u64,
+    17180000290u64, 17180065826u64, 17180131362u64, 17180196898u64,
+    17180262434u64, 17180327970u64, 17180393506u64, 17180459042u64,
+    17180000306u64, 17180065842u64, 17180131378u64, 17180196914u64,
+    17180262450u64, 17180327986u64, 17180393522u64, 17180459058u64,
+    21474967618u64, 21475033154u64, 21475098690u64, 21475164226u64,
+    21475229762u64, 21475295298u64, 21475360834u64, 21475426370u64,
+    21474967650u64, 21475033186u64, 21475098722u64, 21475164258u64,
+    21475229794u64, 21475295330u64, 21475360866u64, 21475426402u64,
+    1108102217738u64, 1108102348810u64, 2207614107658u64, 2207614369802u64,
+    3307126259722u64, 3307126784010u64, 4406638936074u64, 4406639984650u64,
+    1108102217742u64, 1108102348814u64, 2207614107662u64, 2207614369806u64,
+    3307126259726u64, 3307126784014u64, 4406638936078u64, 4406639984654u64,
+    1112397185042u64, 1112397316114u64, 2211909074962u64, 2211909337106u64,
+    3311421227026u64, 3311421751314u64, 4410933903378u64, 4410934951954u64,
+    1112397185050u64, 1112397316122u64, 2211909074970u64, 2211909337114u64,
+    3311421227034u64, 3311421751322u64, 4410933903386u64, 4410934951962u64,
+    1116692152354u64, 1116692283426u64, 2216204042274u64, 2216204304418u64,
+    3315716194338u64, 3315716718626u64, 4415228870690u64, 4415229919266u64,
+    1116692152370u64, 1116692283442u64, 2216204042290u64, 2216204304434u64,
+    3315716194354u64, 3315716718642u64, 4415228870706u64, 4415229919282u64,
+    1120987119682u64, 1120987250754u64, 2220499009602u64, 2220499271746u64,
+    3320011161666u64, 3320011685954u64, 4419523838018u64, 4419524886594u64,
+    1120987119714u64, 1120987250786u64, 2220499009634u64, 2220499271778u64,
+    3320011161698u64, 3320011685986u64, 4419523838050u64, 4419524886626u64,
+    5497562726400u64, 5497564823552u64, 6597078548480u64, 7696594370560u64,
+    8796114386944u64, 9895642791936u64, 10995187974144u64, 26388417871872u64,
+    5497562726401u64, 5497564823553u64, 6597078548481u64, 7696594370561u64,
+    8796114386945u64, 9895642791937u64, 10995187974145u64, 26388417871873u64,
+    5497562726402u64, 5497564823554u64, 6597078548482u64, 7696594370562u64,
+    8796114386946u64, 9895642791938u64, 10995187974146u64, 26388417871874u64,
+    5497562726403u64, 5497564823555u64, 6597078548483u64, 7696594370563u64,
+    8796114386947u64, 9895642791939u64, 10995187974147u64, 26388417871875u64,
+    5497562726404u64, 5497564823556u64, 6597078548484u64, 7696594370564u64,
+    8796114386948u64, 9895642791940u64, 10995187974148u64, 26388417871876u64,
+    5497562726405u64, 5497564823557u64, 6597078548485u64, 7696594370565u64,
+    8796114386949u64, 9895642791941u64, 10995187974149u64, 26388417871877u64,
+    5501857693702u64, 5501859790854u64, 6601373515782u64, 7700889337862u64,
+    8800409354246u64, 9899937759238u64, 10999482941446u64, 26392712839174u64,
+    5501857693704u64, 5501859790856u64, 6601373515784u64, 7700889337864u64,
+    8800409354248u64, 9899937759240u64, 10999482941448u64, 26392712839176u64,
+    25769934978u64, 25770000514u64, 25770066050u64, 25770131586u64,
+    25770197122u64, 25770262658u64, 25770328194u64, 25770393730u64,
+    30064902338u64, 30064967874u64, 30065033410u64, 30065098946u64,
+    30065164482u64, 30065230018u64, 30065295554u64, 30065361090u64,
+    34359869762u64, 34359935298u64, 34360000834u64, 34360066370u64,
+    34360131906u64, 34360197442u64, 34360262978u64, 34360328514u64,
+    38654837314u64, 38654902850u64, 38654968386u64, 38655033922u64,
+    38655099458u64, 38655164994u64, 38655230530u64, 38655296066u64,
+    42949805122u64, 42949870658u64, 42949936194u64, 42950001730u64,
+    42950067266u64, 42950132802u64, 42950198338u64, 42950263874u64,
+    51539740738u64, 51539806274u64, 51539871810u64, 51539937346u64,
+    51540002882u64, 51540068418u64, 51540133954u64, 51540199490u64,
+    60129679426u64, 60129744962u64, 60129810498u64, 60129876034u64,
+    60129941570u64, 60130007106u64, 60130072642u64, 60130138178u64,
+    103079368770u64, 103079434306u64, 103079499842u64, 103079565378u64,
+    103079630914u64, 103079696450u64, 103079761986u64, 103079827522u64,
+    5506152661002u64, 5506154758154u64, 6605668483082u64, 7705184305162u64,
+    8804704321546u64, 9904232726538u64, 11003777908746u64, 26397007806474u64,
+    5506152661006u64, 5506154758158u64, 6605668483086u64, 7705184305166u64,
+    8804704321550u64, 9904232726542u64, 11003777908750u64, 26397007806478u64,
+    5510447628306u64, 5510449725458u64, 6609963450386u64, 7709479272466u64,
+    8808999288850u64, 9908527693842u64, 11008072876050u64, 26401302773778u64,
+    5510447628314u64, 5510449725466u64, 6609963450394u64, 7709479272474u64,
+    8808999288858u64, 9908527693850u64, 11008072876058u64, 26401302773786u64,
+    5514742595618u64, 5514744692770u64, 6614258417698u64, 7713774239778u64,
+    8813294256162u64, 9912822661154u64, 11012367843362u64, 26405597741090u64,
+    5514742595634u64, 5514744692786u64, 6614258417714u64, 7713774239794u64,
+    8813294256178u64, 9912822661170u64, 11012367843378u64, 26405597741106u64,
+    5519037562946u64, 5519039660098u64, 6618553385026u64, 7718069207106u64,
+    8817589223490u64, 9917117628482u64, 11016662810690u64, 26409892708418u64,
+    5519037562978u64, 5519039660130u64, 6618553385058u64, 7718069207138u64,
+    8817589223522u64, 9917117628514u64, 11016662810722u64, 26409892708450u64,
+    1125282087042u64, 1125282218114u64, 2224793976962u64, 2224794239106u64,
+    3324306129026u64, 3324306653314u64, 4423818805378u64, 4423819853954u64,
+    1129577054402u64, 1129577185474u64, 2229088944322u64, 2229089206466u64,
+    3328601096386u64, 3328601620674u64, 4428113772738u64, 4428114821314u64,
+    1133872021826u64, 1133872152898u64, 2233383911746u64, 2233384173890u64,
+    3332896063810u64, 3332896588098u64, 4432408740162u64, 4432409788738u64,
+    1138166989378u64, 1138167120450u64, 2237678879298u64, 2237679141442u64,
+    3337191031362u64, 3337191555650u64, 4436703707714u64, 4436704756290u64,
+    1142461957186u64, 1142462088258u64, 2241973847106u64, 2241974109250u64,
+    3341485999170u64, 3341486523458u64, 4440998675522u64, 4440999724098u64,
+    1151051892802u64, 1151052023874u64, 2250563782722u64, 2250564044866u64,
+    3350075934786u64, 3350076459074u64, 4449588611138u64, 4449589659714u64,
+    1159641831490u64, 1159641962562u64, 2259153721410u64, 2259153983554u64,
+    3358665873474u64, 3358666397762u64, 4458178549826u64, 4458179598402u64,
+    1202591520834u64, 1202591651906u64, 2302103410754u64, 2302103672898u64,
+    3401615562818u64, 3401616087106u64, 4501128239170u64, 4501129287746u64,
+    5523332530306u64, 5523334627458u64, 6622848352386u64, 7722364174466u64,
+    8821884190850u64, 9921412595842u64, 11020957778050u64, 26414187675778u64,
+    5527627497666u64, 5527629594818u64, 6627143319746u64, 7726659141826u64,
+    8826179158210u64, 9925707563202u64, 11025252745410u64, 26418482643138u64,
+    5531922465090u64, 5531924562242u64, 6631438287170u64, 7730954109250u64,
+    8830474125634u64, 9930002530626u64, 11029547712834u64, 26422777610562u64,
+    5536217432642u64, 5536219529794u64, 6635733254722u64, 7735249076802u64,
+    8834769093186u64, 9934297498178u64, 11033842680386u64, 26427072578114u64,
+    5540512400450u64, 5540514497602u64, 6640028222530u64, 7739544044610u64,
+    8839064060994u64, 9938592465986u64, 11038137648194u64, 26431367545922u64,
+    5549102336066u64, 5549104433218u64, 6648618158146u64, 7748133980226u64,
+    8847653996610u64, 9947182401602u64, 11046727583810u64, 26439957481538u64,
+    5557692274754u64, 5557694371906u64, 6657208096834u64, 7756723918914u64,
+    8856243935298u64, 9955772340290u64, 11055317522498u64, 26448547420226u64,
+    5600641964098u64, 5600644061250u64, 6700157786178u64, 7799673608258u64,
+    8899193624642u64, 9998722029634u64, 11098267211842u64, 26491497109570u64
+];
+
+// RFC 7932 §6 block-count base and extra bits (26 codes).
+pub fixed uint16[26]:BROTLI_BLOCK_COUNT_BASE = [
+    1u16, 5u16, 9u16, 13u16, 17u16, 25u16, 33u16, 41u16, 49u16, 65u16, 81u16, 97u16, 113u16,
+    145u16, 177u16, 209u16, 241u16, 305u16, 369u16, 497u16, 753u16, 1265u16, 2289u16, 4337u16, 8433u16, 16625u16
+];
+
+pub fixed uint8[26]:BROTLI_BLOCK_COUNT_EXTRA = [
+    2u8, 2u8, 2u8, 2u8, 3u8, 3u8, 3u8, 3u8, 4u8, 4u8, 4u8, 4u8, 5u8,
+    5u8, 5u8, 5u8, 6u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 24u8
+];
+
+// RFC 7932 §7.1 2048-byte unified 4-mode literal context lookup table:
+//   [0..512):     LSB6   ((p1 & 0x3F) | 0)
+//   [512..1024):  MSB6   ((p1 >> 2) | 0)
+//   [1024..1536): UTF8   (Lut0[p1] | Lut1[p2]; Lut0 CRC-32 = 0x8E91EFB7, Lut1 CRC-32 = 0xD01A32F4)
+//   [1536..2048): Signed ((Lut2[p1] << 3) | Lut2[p2]; Lut2 at [1792..2048), CRC-32 = 0x0DD7A0D6)
+pub fixed uint8[2048]:BROTLI_CONTEXT_LUT = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8,
+    32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8, 43u8, 44u8, 45u8, 46u8, 47u8,
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 59u8, 60u8, 61u8, 62u8, 63u8,
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8,
+    32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8, 43u8, 44u8, 45u8, 46u8, 47u8,
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 59u8, 60u8, 61u8, 62u8, 63u8,
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8,
+    32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8, 43u8, 44u8, 45u8, 46u8, 47u8,
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 59u8, 60u8, 61u8, 62u8, 63u8,
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8,
+    32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8, 43u8, 44u8, 45u8, 46u8, 47u8,
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 59u8, 60u8, 61u8, 62u8, 63u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8, 3u8, 3u8, 3u8, 3u8,
+    4u8, 4u8, 4u8, 4u8, 5u8, 5u8, 5u8, 5u8, 6u8, 6u8, 6u8, 6u8, 7u8, 7u8, 7u8, 7u8,
+    8u8, 8u8, 8u8, 8u8, 9u8, 9u8, 9u8, 9u8, 10u8, 10u8, 10u8, 10u8, 11u8, 11u8, 11u8, 11u8,
+    12u8, 12u8, 12u8, 12u8, 13u8, 13u8, 13u8, 13u8, 14u8, 14u8, 14u8, 14u8, 15u8, 15u8, 15u8, 15u8,
+    16u8, 16u8, 16u8, 16u8, 17u8, 17u8, 17u8, 17u8, 18u8, 18u8, 18u8, 18u8, 19u8, 19u8, 19u8, 19u8,
+    20u8, 20u8, 20u8, 20u8, 21u8, 21u8, 21u8, 21u8, 22u8, 22u8, 22u8, 22u8, 23u8, 23u8, 23u8, 23u8,
+    24u8, 24u8, 24u8, 24u8, 25u8, 25u8, 25u8, 25u8, 26u8, 26u8, 26u8, 26u8, 27u8, 27u8, 27u8, 27u8,
+    28u8, 28u8, 28u8, 28u8, 29u8, 29u8, 29u8, 29u8, 30u8, 30u8, 30u8, 30u8, 31u8, 31u8, 31u8, 31u8,
+    32u8, 32u8, 32u8, 32u8, 33u8, 33u8, 33u8, 33u8, 34u8, 34u8, 34u8, 34u8, 35u8, 35u8, 35u8, 35u8,
+    36u8, 36u8, 36u8, 36u8, 37u8, 37u8, 37u8, 37u8, 38u8, 38u8, 38u8, 38u8, 39u8, 39u8, 39u8, 39u8,
+    40u8, 40u8, 40u8, 40u8, 41u8, 41u8, 41u8, 41u8, 42u8, 42u8, 42u8, 42u8, 43u8, 43u8, 43u8, 43u8,
+    44u8, 44u8, 44u8, 44u8, 45u8, 45u8, 45u8, 45u8, 46u8, 46u8, 46u8, 46u8, 47u8, 47u8, 47u8, 47u8,
+    48u8, 48u8, 48u8, 48u8, 49u8, 49u8, 49u8, 49u8, 50u8, 50u8, 50u8, 50u8, 51u8, 51u8, 51u8, 51u8,
+    52u8, 52u8, 52u8, 52u8, 53u8, 53u8, 53u8, 53u8, 54u8, 54u8, 54u8, 54u8, 55u8, 55u8, 55u8, 55u8,
+    56u8, 56u8, 56u8, 56u8, 57u8, 57u8, 57u8, 57u8, 58u8, 58u8, 58u8, 58u8, 59u8, 59u8, 59u8, 59u8,
+    60u8, 60u8, 60u8, 60u8, 61u8, 61u8, 61u8, 61u8, 62u8, 62u8, 62u8, 62u8, 63u8, 63u8, 63u8, 63u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 4u8, 0u8, 0u8, 4u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    8u8, 12u8, 16u8, 12u8, 12u8, 20u8, 12u8, 16u8, 24u8, 28u8, 12u8, 12u8, 32u8, 12u8, 36u8, 12u8,
+    44u8, 44u8, 44u8, 44u8, 44u8, 44u8, 44u8, 44u8, 44u8, 44u8, 32u8, 32u8, 24u8, 40u8, 28u8, 12u8,
+    12u8, 48u8, 52u8, 52u8, 52u8, 48u8, 52u8, 52u8, 52u8, 48u8, 52u8, 52u8, 52u8, 52u8, 52u8, 48u8,
+    52u8, 52u8, 52u8, 52u8, 52u8, 48u8, 52u8, 52u8, 52u8, 52u8, 52u8, 24u8, 12u8, 28u8, 12u8, 12u8,
+    12u8, 56u8, 60u8, 60u8, 60u8, 56u8, 60u8, 60u8, 60u8, 56u8, 60u8, 60u8, 60u8, 60u8, 60u8, 56u8,
+    60u8, 60u8, 60u8, 60u8, 60u8, 56u8, 60u8, 60u8, 60u8, 60u8, 60u8, 24u8, 12u8, 28u8, 12u8, 0u8,
+    0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8,
+    0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8,
+    0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8,
+    0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8,
+    2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8,
+    2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8,
+    2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8,
+    2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8, 2u8, 3u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8,
+    3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 1u8, 1u8, 1u8, 1u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    0u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8,
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8,
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8,
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8,
+    32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8,
+    32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8,
+    32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8,
+    32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8,
+    40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8,
+    40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8,
+    40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8,
+    48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 56u8,
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8,
+    3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8,
+    3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8,
+    3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8,
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+    5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+    5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+    6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 7u8
+];
+
+#[derive(Copy)]
+pub enum:BrotliReadStatus = {
+    Ok;
+    NeedsMoreInput;
+    ErrFailed;
+};
+
+#[derive(Copy)]
+pub struct:BrotliSymRead = {
+    BrotliReadStatus:status;
+    CmpStatus:err;
+    int64:value;
+};
+
+// 64-bit LSB-first streaming bit accumulator. Bits at indices >= avail are always 0,
+// so short codes at EOF (even when avail < 8) index replicated table slots directly.
+#[derive(Copy)]
+pub struct:BrotliBitBuf = {
+    uint64:bits;
+    int64:avail;
+};
+
+pub fixed BrotliBitBuf:EMPTY_BROTLI_BITBUF = BrotliBitBuf{ bits: 0u64, avail: 0i64 };
+
+#[derive(Copy)]
+pub struct:BrotliPrefixMeta = {
+    CmpStatus:status;
+    int64:entries_used;
+    bool:single_symbol;
+    int64:only_sym;
+};
+
+#[derive(Copy)]
+pub struct:BrotliIacEntry = {
+    int64:insert_base;
+    int64:copy_base;
+    int64:insert_extra;
+    int64:copy_extra;
+    bool:dist_code_zero;
+};
+
+func:low_mask64 = uint64(int64:n) pure never fails {
+    if (n <= 0i64) { pass 0u64; }
+    if (n >= 64i64) { pass (0u64 -% 1u64); }
+    pass ((1u64 << (n =>! uint64)) - 1u64);
+};
+
+// Pull available bytes from `src[*pos..]` into `bb`, maintaining high-zero invariant.
+pub func:brotli_bit_pull = NIL(BrotliBitBuf->:bb, fixed uint8[]:src, int64->:pos) never fails {
+    int64:p = <-pos;
+    uint64:bits = bb.bits;
+    int64:avail = bb.avail;
+    if ((avail < 0i64) || (avail > 64i64) || (p < 0i64) || (p > src.len)) { pass NIL; }
+    if ((avail <= 56i64) && (src.len - p >= 8i64)) {
+        BitValue:w = raw load_le64(src, p);
+        if (w.ok) {
+            if (avail == 0i64) {
+                bb.bits = w.value;
+                bb.avail = 64i64;
+                <-pos = p + 8i64;
+                pass NIL;
+            }
+            int64:step_bytes = (64i64 - avail) >> 3i64;
+            int64:added_bits = step_bytes << 3i64;
+            uint64:mask = raw low_mask64(added_bits);
+            bb.bits = bits | ((w.value & mask) << (avail =>! uint64));
+            bb.avail = avail + added_bits;
+            <-pos = p + step_bytes;
+            pass NIL;
+        }
+    }
+    while ((avail <= 56i64) && (p < src.len)) decreases (src.len - p) {
+        bits = bits | ((src[p] => uint64) << (avail =>! uint64));
+        avail = avail + 8i64;
+        p = p + 1i64;
+    }
+    bb.bits = bits;
+    bb.avail = avail;
+    <-pos = p;
+    pass NIL;
+};
+
+// Atomic fixed-width unsigned integer read (0..32 bits). Consumes 0 bits on NeedsMoreInput.
+pub func:brotli_bit_read = BrotliSymRead(BrotliBitBuf->:bb, fixed uint8[]:src,
+                                         int64->:pos, int64:n) never fails {
+    if ((n < 0i64) || (n > 32i64)) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.ErrFailed,
+            err: CmpStatus.ErrInvalidHeader,
+            value: 0i64
+        };
+    }
+    if (n == 0i64) {
+        pass BrotliSymRead{ status: BrotliReadStatus.Ok, err: CmpStatus.Ok, value: 0i64 };
+    }
+    drop brotli_bit_pull(bb, src, pos);
+    if (bb.avail < n) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.NeedsMoreInput,
+            err: CmpStatus.Ok,
+            value: 0i64
+        };
+    }
+    uint64:v = bb.bits & (raw low_mask64(n));
+    bb.bits = bb.bits >> (n =>! uint64);
+    bb.avail = bb.avail - n;
+    pass BrotliSymRead{
+        status: BrotliReadStatus.Ok,
+        err: CmpStatus.Ok,
+        value: v =>! int64
+    };
+};
+
+// RFC 7932 §9.2 byte-alignment check: verifies sub-byte padding bits are all zero.
+pub func:brotli_bit_align_zero = CmpStatus(BrotliBitBuf->:bb) never fails {
+    if (bb.avail < 0i64) { pass CmpStatus.ErrInvalidHeader; }
+    int64:rem = bb.avail & 7i64;
+    if (rem > 0i64) {
+        uint64:pad = bb.bits & (raw low_mask64(rem));
+        if (pad != 0u64) { pass CmpStatus.ErrInvalidHeader; }
+        bb.bits = bb.bits >> (rem =>! uint64);
+        bb.avail = bb.avail - rem;
+    }
+    pass CmpStatus.Ok;
+};
+
+// Hand back whole unread lookahead bytes from `bb` to `pos`.
+pub func:brotli_bit_release_bytes = bool(BrotliBitBuf->:bb, int64->:pos) never fails {
+    if (bb.avail < 0i64) { pass false; }
+    int64:unread = bb.avail >> 3i64;
+    if (<-pos < unread) { pass false; }
+    <-pos = <-pos - unread;
+    int64:rem = bb.avail & 7i64;
+    bb.avail = rem;
+    bb.bits = bb.bits & (raw low_mask64(rem));
+    pass true;
+};
+
+// Smallest `k >= 0` such that `(1 << k) >= alphabet_size` (RFC 7932 §3.4 ALPHABET_BITS).
+pub func:brotli_alphabet_bits = int64(int64:alphabet_size) pure never fails {
+    if (alphabet_size <= 1i64) { pass 0i64; }
+    int64:k = 1i64;
+    while ((k < 16i64) && ((1i64 << k) < alphabet_size)) decreases (16i64 - k) {
+        k = k + 1i64;
+    }
+    pass k;
+};
+
+// Proved canonical 2-level 8-bit-root `ENOUGH` table bound for `alphabet_size` (1..704).
+pub func:brotli_enough_for_alphabet = int64(int64:alphabet_size) pure never fails {
+    if ((alphabet_size < 1i64) || (alphabet_size > BROTLI_IAC_SYMS)) { pass -1i64; }
+    if (alphabet_size <= BROTLI_BLOCK_COUNT_SYMS) { pass BROTLI_BLOCK_COUNT_ENOUGH; }
+    if (alphabet_size <= BROTLI_LIT_SYMS) { pass BROTLI_LIT_ENOUGH; }
+    if (alphabet_size <= BROTLI_BLOCK_TYPE_MAX_SYMS) { pass BROTLI_BLOCK_TYPE_ENOUGH; }
+    if (alphabet_size <= BROTLI_CTX_MAP_MAX_SYMS) { pass BROTLI_CTX_MAP_ENOUGH; }
+    if (alphabet_size <= BROTLI_DIST_MAX_SYMS) { pass BROTLI_DIST_ENOUGH; }
+    pass BROTLI_IAC_ENOUGH;
+};
+
+// RFC 7932 §4 distance symbol alphabet size: `16 + NDIRECT + (48 << NPOSTFIX)`.
+pub func:brotli_distance_alphabet_size = int64(int64:npostfix, int64:ndirect) pure never fails {
+    if ((npostfix < 0i64) || (npostfix > 3i64)) { pass -1i64; }
+    if ((ndirect < 0i64) || (ndirect > 120i64)) { pass -1i64; }
+    pass (16i64 + ndirect + (48i64 << npostfix));
+};
+
+// RFC 7932 §9.2 1..11-bit variable-length count (1..256) used by NBLTYPES and NTREES.
+pub func:brotli_read_varlen_uint8 = BrotliSymRead(BrotliBitBuf->:bb, fixed uint8[]:src,
+                                                  int64->:pos) never fails {
+    drop brotli_bit_pull(bb, src, pos);
+    if (bb.avail < 1i64) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.NeedsMoreInput,
+            err: CmpStatus.Ok,
+            value: 0i64
+        };
+    }
+    if ((bb.bits & 1u64) == 0u64) {
+        bb.bits = bb.bits >> 1u64;
+        bb.avail = bb.avail - 1i64;
+        pass BrotliSymRead{ status: BrotliReadStatus.Ok, err: CmpStatus.Ok, value: 1i64 };
+    }
+    if (bb.avail < 4i64) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.NeedsMoreInput,
+            err: CmpStatus.Ok,
+            value: 0i64
+        };
+    }
+    int64:nbits = ((bb.bits >> 1u64) & 7u64) =>! int64;
+    int64:total = 4i64 + nbits;
+    if (bb.avail < total) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.NeedsMoreInput,
+            err: CmpStatus.Ok,
+            value: 0i64
+        };
+    }
+    int64:extra = ((bb.bits >> 4u64) & (raw low_mask64(nbits))) =>! int64;
+    bb.bits = bb.bits >> (total =>! uint64);
+    bb.avail = bb.avail - total;
+    int64:val = (1i64 << nbits) + 1i64 + extra;
+    pass BrotliSymRead{ status: BrotliReadStatus.Ok, err: CmpStatus.Ok, value: val };
+};
+
+// RFC 7932 §3.5 fixed VLC for code-length code lengths (0..5, consuming 2..4 bits).
+pub func:brotli_read_codelen_vlc = BrotliSymRead(BrotliBitBuf->:bb, fixed uint8[]:src,
+                                                 int64->:pos) never fails {
+    drop brotli_bit_pull(bb, src, pos);
+    if (bb.avail < 2i64) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.NeedsMoreInput,
+            err: CmpStatus.Ok,
+            value: 0i64
+        };
+    }
+    uint64:low2 = bb.bits & 3u64;
+    if (low2 == 0u64) {
+        bb.bits = bb.bits >> 2u64;
+        bb.avail = bb.avail - 2i64;
+        pass BrotliSymRead{ status: BrotliReadStatus.Ok, err: CmpStatus.Ok, value: 0i64 };
+    }
+    if (low2 == 1u64) {
+        bb.bits = bb.bits >> 2u64;
+        bb.avail = bb.avail - 2i64;
+        pass BrotliSymRead{ status: BrotliReadStatus.Ok, err: CmpStatus.Ok, value: 4i64 };
+    }
+    if (low2 == 2u64) {
+        bb.bits = bb.bits >> 2u64;
+        bb.avail = bb.avail - 2i64;
+        pass BrotliSymRead{ status: BrotliReadStatus.Ok, err: CmpStatus.Ok, value: 3i64 };
+    }
+    if (bb.avail < 3i64) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.NeedsMoreInput,
+            err: CmpStatus.Ok,
+            value: 0i64
+        };
+    }
+    if ((bb.bits & 7u64) == 3u64) {
+        bb.bits = bb.bits >> 3u64;
+        bb.avail = bb.avail - 3i64;
+        pass BrotliSymRead{ status: BrotliReadStatus.Ok, err: CmpStatus.Ok, value: 2i64 };
+    }
+    if (bb.avail < 4i64) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.NeedsMoreInput,
+            err: CmpStatus.Ok,
+            value: 0i64
+        };
+    }
+    int64:sym = is ((bb.bits & 8u64) == 0u64) : 1i64 : 5i64;
+    bb.bits = bb.bits >> 4u64;
+    bb.avail = bb.avail - 4i64;
+    pass BrotliSymRead{ status: BrotliReadStatus.Ok, err: CmpStatus.Ok, value: sym };
+};
+
+// RFC 7932 §7.3 RLEMAX header (1 bit `0` -> 0; 5 bits `xxxx1` -> 1..16).
+pub func:brotli_read_rlemax = BrotliSymRead(BrotliBitBuf->:bb, fixed uint8[]:src,
+                                            int64->:pos) never fails {
+    drop brotli_bit_pull(bb, src, pos);
+    if (bb.avail < 1i64) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.NeedsMoreInput,
+            err: CmpStatus.Ok,
+            value: 0i64
+        };
+    }
+    if ((bb.bits & 1u64) == 0u64) {
+        bb.bits = bb.bits >> 1u64;
+        bb.avail = bb.avail - 1i64;
+        pass BrotliSymRead{ status: BrotliReadStatus.Ok, err: CmpStatus.Ok, value: 0i64 };
+    }
+    if (bb.avail < 5i64) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.NeedsMoreInput,
+            err: CmpStatus.Ok,
+            value: 0i64
+        };
+    }
+    int64:rlemax = (((bb.bits >> 1u64) & 15u64) =>! int64) + 1i64;
+    bb.bits = bb.bits >> 5u64;
+    bb.avail = bb.avail - 5i64;
+    pass BrotliSymRead{ status: BrotliReadStatus.Ok, err: CmpStatus.Ok, value: rlemax };
+};
+
+// Packed 32-bit Brotli decode table entry:
+//   bits  0..15: symbol (0..703) on leaf, or subtable offset (256..1078) on subtable pointer
+//   bits 16..23: total code bit length (0..15) on leaf, or 8 on subtable pointer
+//   bits 24..31: 0 on leaf, or subtable index width (1..7) on subtable pointer
+pub func:brotli_pack_entry = uint32(int64:val16, int64:total_bits, int64:sub_bits) pure never fails {
+    pass (((val16 =>! uint32) & 0FFFFhexu32)
+        | (((total_bits =>! uint32) & 0FFhexu32) << 16u32)
+        | (((sub_bits =>! uint32) & 0FFhexu32) << 24u32));
+};
+
+pub func:brotli_entry_val = int64(uint32:entry) pure never fails {
+    pass ((entry & 0FFFFhexu32) => int64);
+};
+
+pub func:brotli_entry_bits = int64(uint32:entry) pure never fails {
+    pass (((entry >> 16u32) & 0FFhexu32) => int64);
+};
+
+pub func:brotli_entry_sub_bits = int64(uint32:entry) pure never fails {
+    pass ((entry >> 24u32) => int64);
+};
+
+pub func:brotli_bit_reverse = uint32(uint32:code, int64:bits) pure never fails {
+    if ((bits <= 0i64) || (bits > 16i64)) { pass 0u32; }
+    uint32:x = code & 0FFFFhexu32;
+    x = ((x & 0AAAAhexu32) >> 1u32) | ((x & 05555hexu32) << 1u32);
+    x = ((x & 0CCCChexu32) >> 2u32) | ((x & 03333hexu32) << 2u32);
+    x = ((x & 0F0F0hexu32) >> 4u32) | ((x & 00F0Fhexu32) << 4u32);
+    x = ((x & 0FF00hexu32) >> 8u32) | ((x & 000FFhexu32) << 8u32);
+    pass (x >> ((16i64 - bits) =>! uint32));
+};
+
+// Standalone RFC 7932 §3.5 Kraft-32 check for the 18-symbol code-length alphabet.
+// Accepts either a single non-zero code length (degenerate 0-bit code) or exact sum == 32.
+pub func:brotli_validate_kraft_32 = CmpStatus(fixed uint8[]:cl_lens) never fails {
+    if (cl_lens.len != BROTLI_CODELEN_SYMS) { pass CmpStatus.ErrInvalidHeader; }
+    int64:used = 0i64;
+    int64:kraft = 0i64;
+    int64:i = 0i64;
+    while (i < BROTLI_CODELEN_SYMS) decreases (BROTLI_CODELEN_SYMS - i) {
+        int64:l = cl_lens[i] => int64;
+        if (l > BROTLI_CODELEN_MAX_BITS) { pass CmpStatus.ErrOversubscribedTree; }
+        if (l > 0i64) {
+            used = used + 1i64;
+            kraft = kraft + (BROTLI_CODELEN_KRAFT_FULL >> l);
+            if (kraft > BROTLI_CODELEN_KRAFT_FULL) { pass CmpStatus.ErrOversubscribedTree; }
+        }
+        i = i + 1i64;
+    }
+    if (used == 0i64) { pass CmpStatus.ErrIncompleteTree; }
+    if (used == 1i64) { pass CmpStatus.Ok; }
+    pass (is (kraft == BROTLI_CODELEN_KRAFT_FULL) : CmpStatus.Ok : CmpStatus.ErrIncompleteTree);
+};
+
+// Standalone RFC 7932 §3.5 Kraft-32768 check for 2+ non-zero symbol lengths (1..15).
+pub func:brotli_validate_kraft_32768 = CmpStatus(fixed uint8[]:lens) never fails {
+    if ((lens.len <= 0i64) || (lens.len > BROTLI_IAC_SYMS)) { pass CmpStatus.ErrInvalidHeader; }
+    int64:used = 0i64;
+    int64:kraft = 0i64;
+    int64:i = 0i64;
+    while (i < lens.len) decreases (lens.len - i) {
+        int64:l = lens[i] => int64;
+        if (l > BROTLI_MAX_BITS) { pass CmpStatus.ErrOversubscribedTree; }
+        if (l > 0i64) {
+            used = used + 1i64;
+            kraft = kraft + (BROTLI_KRAFT_FULL >> l);
+            if (kraft > BROTLI_KRAFT_FULL) { pass CmpStatus.ErrOversubscribedTree; }
+        }
+        i = i + 1i64;
+    }
+    if ((used < 2i64) || (kraft != BROTLI_KRAFT_FULL)) { pass CmpStatus.ErrIncompleteTree; }
+    pass CmpStatus.Ok;
+};
+
+// Build 32-entry 5-bit flat decode table for the 18-symbol code-length code.
+pub func:brotli_build_codelen_table = CmpStatus(fixed uint8[]:cl_lens,
+                                                uint32[]:cl_table) never fails {
+    if ((cl_lens.len != BROTLI_CODELEN_SYMS) || (cl_table.len < BROTLI_CODELEN_TABLE_SIZE)) {
+        pass CmpStatus.ErrInvalidHeader;
+    }
+    int64[6]:count = [];
+    int64:used = 0i64;
+    int64:only_sym = 0i64;
+    int64:kraft = 0i64;
+    int64:i = 0i64;
+    while (i < BROTLI_CODELEN_SYMS) decreases (BROTLI_CODELEN_SYMS - i) {
+        int64:l = cl_lens[i] => int64;
+        if (l > BROTLI_CODELEN_MAX_BITS) { pass CmpStatus.ErrOversubscribedTree; }
+        if (l > 0i64) {
+            count[l] = count[l] + 1i64;
+            used = used + 1i64;
+            only_sym = i;
+            kraft = kraft + (BROTLI_CODELEN_KRAFT_FULL >> l);
+            if (kraft > BROTLI_CODELEN_KRAFT_FULL) { pass CmpStatus.ErrOversubscribedTree; }
+        }
+        i = i + 1i64;
+    }
+    if (used == 0i64) { pass CmpStatus.ErrIncompleteTree; }
+    if (used == 1i64) {
+        uint32:zero_entry = raw brotli_pack_entry(only_sym, 0i64, 0i64);
+        int64:s = 0i64;
+        while (s < BROTLI_CODELEN_TABLE_SIZE) decreases (BROTLI_CODELEN_TABLE_SIZE - s) {
+            cl_table[s] = zero_entry;
+            s = s + 1i64;
+        }
+        pass CmpStatus.Ok;
+    }
+    if (kraft != BROTLI_CODELEN_KRAFT_FULL) { pass CmpStatus.ErrIncompleteTree; }
+
+    int64[6]:next_code = [];
+    int64:code = 0i64;
+    int64:b = 1i64;
+    while (b <= BROTLI_CODELEN_MAX_BITS) decreases (BROTLI_CODELEN_MAX_BITS + 1i64 - b) {
+        code = (code + count[b - 1i64]) << 1i64;
+        next_code[b] = code;
+        b = b + 1i64;
+    }
+
+    i = 0i64;
+    while (i < BROTLI_CODELEN_SYMS) decreases (BROTLI_CODELEN_SYMS - i) {
+        int64:l = cl_lens[i] => int64;
+        if ((l > 0i64) && (l <= BROTLI_CODELEN_MAX_BITS)) {
+            int64:msb = next_code[l];
+            next_code[l] = msb + 1i64;
+            int64:rev = (raw brotli_bit_reverse(msb =>! uint32, l)) => int64;
+            int64:step = 1i64 << l;
+            uint32:entry = raw brotli_pack_entry(i, l, 0i64);
+            int64:slot = rev;
+            while (slot < BROTLI_CODELEN_TABLE_SIZE) decreases (BROTLI_CODELEN_TABLE_SIZE - slot) {
+                if (slot >= 0i64) { cl_table[slot] = entry; }
+                slot = slot + step;
+            }
+        }
+        i = i + 1i64;
+    }
+    pass CmpStatus.Ok;
+};
+
+// Build degenerate 0-bit single-symbol table (RFC 7932 §3.4 NSYM == 1).
+pub func:brotli_build_single_symbol_table = BrotliPrefixMeta(int64:sym, int64:alphabet_size,
+                                                             uint32[]:table) never fails {
+    int64:min_cap = raw brotli_enough_for_alphabet(alphabet_size);
+    if ((min_cap < BROTLI_ROOT_SIZE) || (table.len < min_cap)
+        || (sym < 0i64) || (sym >= alphabet_size)) {
+        pass BrotliPrefixMeta{
+            status: CmpStatus.ErrInvalidHeader,
+            entries_used: 0i64,
+            single_symbol: false,
+            only_sym: 0i64
+        };
+    }
+    uint32:entry = raw brotli_pack_entry(sym, 0i64, 0i64);
+    int64:slot = 0i64;
+    while (slot < BROTLI_ROOT_SIZE) decreases (BROTLI_ROOT_SIZE - slot) {
+        table[slot] = entry;
+        slot = slot + 1i64;
+    }
+    pass BrotliPrefixMeta{
+        status: CmpStatus.Ok,
+        entries_used: BROTLI_ROOT_SIZE,
+        single_symbol: true,
+        only_sym: sym
+    };
+};
+
+// Build 2-level 8-bit-root canonical prefix decode table after exact Kraft-32768 validation.
+pub func:brotli_build_prefix_table = BrotliPrefixMeta(fixed uint8[]:lens, int64:alphabet_size,
+                                                      uint32[]:table) never fails {
+    BrotliPrefixMeta:fail_meta = BrotliPrefixMeta{
+        status: CmpStatus.ErrInvalidHeader,
+        entries_used: 0i64,
+        single_symbol: false,
+        only_sym: 0i64
+    };
+    int64:min_cap = raw brotli_enough_for_alphabet(alphabet_size);
+    if ((min_cap < BROTLI_ROOT_SIZE) || (lens.len < alphabet_size) || (table.len < min_cap)) {
+        pass fail_meta;
+    }
+
+    int64[16]:count = [];
+    int64:used = 0i64;
+    int64:kraft = 0i64;
+    int64:i = 0i64;
+    while (i < alphabet_size) decreases (alphabet_size - i) {
+        int64:l = lens[i] => int64;
+        if (l > BROTLI_MAX_BITS) {
+            fail_meta.status = CmpStatus.ErrOversubscribedTree;
+            pass fail_meta;
+        }
+        if (l > 0i64) {
+            count[l] = count[l] + 1i64;
+            used = used + 1i64;
+            kraft = kraft + (BROTLI_KRAFT_FULL >> l);
+            if (kraft > BROTLI_KRAFT_FULL) {
+                fail_meta.status = CmpStatus.ErrOversubscribedTree;
+                pass fail_meta;
+            }
+        }
+        i = i + 1i64;
+    }
+
+    if ((used < 2i64) || (kraft != BROTLI_KRAFT_FULL)) {
+        fail_meta.status = CmpStatus.ErrIncompleteTree;
+        pass fail_meta;
+    }
+
+    int64[16]:offs = [];
+    int64:acc = 0i64;
+    int64:b = 1i64;
+    while (b <= BROTLI_MAX_BITS) decreases (BROTLI_MAX_BITS + 1i64 - b) {
+        offs[b] = acc;
+        acc = acc + count[b];
+        b = b + 1i64;
+    }
+
+    uint16[704]:syms = [];
+    uint16[704]:codes = [];
+
+    i = 0i64;
+    while (i < alphabet_size) decreases (alphabet_size - i) {
+        int64:l = lens[i] => int64;
+        if ((l > 0i64) && (l <= BROTLI_MAX_BITS)) {
+            int64:pos = offs[l];
+            if ((pos >= 0i64) && (pos < BROTLI_IAC_SYMS)) {
+                syms[pos] = i =>! uint16;
+                offs[l] = pos + 1i64;
+            }
+        }
+        i = i + 1i64;
+    }
+
+    uint32:code = 0u32;
+    int64:prev_l = 0i64;
+    int64:idx = 0i64;
+    while (idx < used) decreases (used - idx) {
+        int64:sym = syms[idx] => int64;
+        if ((sym < 0i64) || (sym >= alphabet_size)) { pass fail_meta; }
+        int64:l = lens[sym] => int64;
+        if ((l < prev_l) || (l > BROTLI_MAX_BITS)) { pass fail_meta; }
+        code = code << ((l - prev_l) =>! uint32);
+        codes[idx] = code =>! uint16;
+        code = code +% 1u32;
+        prev_l = l;
+        idx = idx + 1i64;
+    }
+
+    idx = 0i64;
+    while (idx < used) decreases (used - idx) {
+        int64:sym = syms[idx] => int64;
+        if ((sym < 0i64) || (sym >= alphabet_size)) { pass fail_meta; }
+        int64:l = lens[sym] => int64;
+        if (l > BROTLI_ROOT_BITS) { break; }
+        uint32:msb = codes[idx] => uint32;
+        int64:rev = (raw brotli_bit_reverse(msb, l)) => int64;
+        int64:step = 1i64 << l;
+        uint32:entry = raw brotli_pack_entry(sym, l, 0i64);
+        int64:slot = rev;
+        while (slot < BROTLI_ROOT_SIZE) decreases (BROTLI_ROOT_SIZE - slot) {
+            if (slot >= 0i64) { table[slot] = entry; }
+            slot = slot + step;
+        }
+        idx = idx + 1i64;
+    }
+
+    int64:next_table = BROTLI_ROOT_SIZE;
+    while (idx < used) decreases (used - idx) {
+        int64:sym0 = syms[idx] => int64;
+        if ((sym0 < 0i64) || (sym0 >= alphabet_size)) { pass fail_meta; }
+        int64:l0 = lens[sym0] => int64;
+        if ((l0 <= BROTLI_ROOT_BITS) || (l0 > BROTLI_MAX_BITS)) { pass fail_meta; }
+        uint32:msb0 = codes[idx] => uint32;
+        uint32:prefix = msb0 >> ((l0 - BROTLI_ROOT_BITS) =>! uint32);
+
+        int64:stop_idx = idx + 1i64;
+        int64:max_l = l0;
+        while (stop_idx < used) decreases (used - stop_idx) {
+            int64:sym_e = syms[stop_idx] => int64;
+            if ((sym_e < 0i64) || (sym_e >= alphabet_size)) { break; }
+            int64:le = lens[sym_e] => int64;
+            if ((le <= BROTLI_ROOT_BITS) || (le > BROTLI_MAX_BITS)) { break; }
+            uint32:msb_e = codes[stop_idx] => uint32;
+            if ((msb_e >> ((le - BROTLI_ROOT_BITS) =>! uint32)) != prefix) { break; }
+            max_l = le;
+            stop_idx = stop_idx + 1i64;
+        }
+
+        int64:sub_bits = max_l - BROTLI_ROOT_BITS;
+        int64:sub_size = 1i64 << sub_bits;
+        if (next_table > table.len - sub_size) {
+            fail_meta.status = CmpStatus.ErrOversubscribedTree;
+            pass fail_meta;
+        }
+        int64:sub_base = next_table;
+        next_table = next_table + sub_size;
+
+        int64:root_slot = (raw brotli_bit_reverse(prefix, BROTLI_ROOT_BITS)) => int64;
+        if ((root_slot < 0i64) || (root_slot >= BROTLI_ROOT_SIZE)) { pass fail_meta; }
+        table[root_slot] = raw brotli_pack_entry(sub_base, BROTLI_ROOT_BITS, sub_bits);
+
+        int64:j = idx;
+        while (j < stop_idx) decreases (stop_idx - j) {
+            int64:sym_j = syms[j] => int64;
+            if ((sym_j < 0i64) || (sym_j >= alphabet_size)) { pass fail_meta; }
+            int64:lj = lens[sym_j] => int64;
+            if ((lj <= BROTLI_ROOT_BITS) || (lj > max_l)) { pass fail_meta; }
+            uint32:msb_j = codes[j] => uint32;
+            int64:rev_j = (raw brotli_bit_reverse(msb_j, lj)) => int64;
+            int64:sub_key = rev_j >> BROTLI_ROOT_BITS;
+            int64:k = lj - BROTLI_ROOT_BITS;
+            int64:step = 1i64 << k;
+            uint32:leaf_entry = raw brotli_pack_entry(sym_j, lj, 0i64);
+            int64:fill = sub_key;
+            while (fill < sub_size) decreases (sub_size - fill) {
+                if (fill >= 0i64) { table[sub_base + fill] = leaf_entry; }
+                fill = fill + step;
+            }
+            j = j + 1i64;
+        }
+        idx = stop_idx;
+    }
+
+    pass BrotliPrefixMeta{
+        status: CmpStatus.Ok,
+        entries_used: next_table,
+        single_symbol: false,
+        only_sym: 0i64
+    };
+};
+
+// Decode one 0..5-bit code-length symbol (0..17) from a 32-entry code-length table.
+pub func:brotli_decode_codelen_sym = BrotliSymRead(BrotliBitBuf->:bb, fixed uint8[]:src,
+                                                   int64->:pos, fixed uint32[]:cl_table) never fails {
+    if (cl_table.len < BROTLI_CODELEN_TABLE_SIZE) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.ErrFailed,
+            err: CmpStatus.ErrInvalidHeader,
+            value: 0i64
+        };
+    }
+    drop brotli_bit_pull(bb, src, pos);
+    int64:slot = (bb.bits & 31u64) =>! int64;
+    uint32:entry = cl_table[slot];
+    int64:nb = raw brotli_entry_bits(entry);
+    if ((nb < 0i64) || (nb > BROTLI_CODELEN_MAX_BITS)) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.ErrFailed,
+            err: CmpStatus.ErrInvalidHeader,
+            value: 0i64
+        };
+    }
+    if (bb.avail < nb) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.NeedsMoreInput,
+            err: CmpStatus.Ok,
+            value: 0i64
+        };
+    }
+    if (nb > 0i64) {
+        bb.bits = bb.bits >> (nb =>! uint64);
+        bb.avail = bb.avail - nb;
+    }
+    pass BrotliSymRead{
+        status: BrotliReadStatus.Ok,
+        err: CmpStatus.Ok,
+        value: raw brotli_entry_val(entry)
+    };
+};
+
+// Streaming refill-aware symbol decode from an 8-bit-root 2-level Brotli prefix table.
+// Supports 0-bit single-symbol trees and exact sub-byte codes at stream EOF.
+pub func:brotli_decode_symbol = BrotliSymRead(BrotliBitBuf->:bb, fixed uint8[]:src,
+                                              int64->:pos, fixed uint32[]:table) never fails {
+    if (table.len < BROTLI_ROOT_SIZE) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.ErrFailed,
+            err: CmpStatus.ErrInvalidHeader,
+            value: 0i64
+        };
+    }
+    drop brotli_bit_pull(bb, src, pos);
+    int64:root_idx = (bb.bits & 0FFhexu64) =>! int64;
+    uint32:entry = table[root_idx];
+    int64:sub_bits = raw brotli_entry_sub_bits(entry);
+    if (sub_bits == 0i64) {
+        int64:nb = raw brotli_entry_bits(entry);
+        if ((nb < 0i64) || (nb > BROTLI_ROOT_BITS)) {
+            pass BrotliSymRead{
+                status: BrotliReadStatus.ErrFailed,
+                err: CmpStatus.ErrInvalidHeader,
+                value: 0i64
+            };
+        }
+        if (bb.avail < nb) {
+            pass BrotliSymRead{
+                status: BrotliReadStatus.NeedsMoreInput,
+                err: CmpStatus.Ok,
+                value: 0i64
+            };
+        }
+        if (nb > 0i64) {
+            bb.bits = bb.bits >> (nb =>! uint64);
+            bb.avail = bb.avail - nb;
+        }
+        pass BrotliSymRead{
+            status: BrotliReadStatus.Ok,
+            err: CmpStatus.Ok,
+            value: raw brotli_entry_val(entry)
+        };
+    }
+    if ((sub_bits < 1i64) || (sub_bits > 7i64)) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.ErrFailed,
+            err: CmpStatus.ErrInvalidHeader,
+            value: 0i64
+        };
+    }
+    if (bb.avail <= BROTLI_ROOT_BITS) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.NeedsMoreInput,
+            err: CmpStatus.Ok,
+            value: 0i64
+        };
+    }
+    int64:sub_base = raw brotli_entry_val(entry);
+    int64:sub_mask = (1i64 << sub_bits) - 1i64;
+    int64:sub_idx = ((bb.bits >> 8u64) =>! int64) & sub_mask;
+    if ((sub_base < BROTLI_ROOT_SIZE) || (sub_idx > table.len - 1i64 - sub_base)) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.ErrFailed,
+            err: CmpStatus.ErrInvalidHeader,
+            value: 0i64
+        };
+    }
+    uint32:leaf = table[sub_base + sub_idx];
+    int64:total_nb = raw brotli_entry_bits(leaf);
+    if ((total_nb <= BROTLI_ROOT_BITS) || (total_nb > BROTLI_MAX_BITS)) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.ErrFailed,
+            err: CmpStatus.ErrInvalidHeader,
+            value: 0i64
+        };
+    }
+    if (bb.avail < total_nb) {
+        pass BrotliSymRead{
+            status: BrotliReadStatus.NeedsMoreInput,
+            err: CmpStatus.Ok,
+            value: 0i64
+        };
+    }
+    bb.bits = bb.bits >> (total_nb =>! uint64);
+    bb.avail = bb.avail - total_nb;
+    pass BrotliSymRead{
+        status: BrotliReadStatus.Ok,
+        err: CmpStatus.Ok,
+        value: raw brotli_entry_val(leaf)
+    };
+};
+
+// Fast-path inline symbol decode when caller has already verified `bb.avail >= 15`
+// and `table` was built by `brotli_build_prefix_table` or `brotli_build_single_symbol_table`.
+pub func:brotli_decode_symbol_fast = int64(BrotliBitBuf->:bb, fixed uint32[]:table) never fails {
+    if ((table.len < BROTLI_ROOT_SIZE) || (bb.avail < BROTLI_MAX_BITS)) { pass -1i64; }
+    uint32:entry = table[(bb.bits & 0FFhexu64) =>! int64];
+    int64:sub_bits = raw brotli_entry_sub_bits(entry);
+    if (sub_bits > 0i64) {
+        int64:sub_base = raw brotli_entry_val(entry);
+        int64:sub_idx = ((bb.bits >> 8u64) =>! int64) & ((1i64 << (sub_bits & 7i64)) - 1i64);
+        if ((sub_base < BROTLI_ROOT_SIZE) || (sub_idx > table.len - 1i64 - sub_base)) {
+            pass -1i64;
+        }
+        entry = table[sub_base + sub_idx];
+    }
+    int64:nb = raw brotli_entry_bits(entry);
+    if ((nb > 0i64) && (nb <= BROTLI_MAX_BITS)) {
+        bb.bits = bb.bits >> (nb =>! uint64);
+        bb.avail = bb.avail - nb;
+    }
+    pass (raw brotli_entry_val(entry));
+};
+
+#[derive(Copy)]
+pub enum:BrotliPrefixPhase = {
+    PrefixInit;
+    SimpleCount;
+    SimpleSyms;
+    SimpleTreeSelect;
+    ComplexCodeLens;
+    ComplexMainSyms;
+    ComplexMainExtra;
+    PrefixDone;
+    PrefixFailed;
+};
+
+// Plain #[derive(Copy)] resumable RFC 7932 §3.4/§3.5 prefix-code state machine.
+// Holds no buffer/List and no large arrays so NIKOS SROA stays fast and session borrows stay open.
+#[derive(Copy)]
+pub struct:BrotliPrefixReader = {
+    BrotliPrefixPhase:phase;
+    CmpStatus:err;
+    BrotliPrefixMeta:meta;
+    int64:alphabet_size;
+    int64:alphabet_bits;
+    int64:nsym;
+    int64:sym_idx;
+    uint16[4]:simple_syms;
+    uint8[18]:cl_lens;
+    uint32[32]:cl_table;
+    int64:cl_idx;
+    int64:cl_space;
+    int64:cl_nonzero;
+    int64:prev_code_len;
+    int64:kraft_space;
+    int64:nonzero_syms;
+    int64:repeat_last_sym;
+    int64:repeat_count;
+    int64:pending_rle_sym;
+};
+
+pub func:brotli_prefix_reader_init = BrotliPrefixReader(int64:alphabet_size) pure never fails {
+    uint16[4]:zsyms = [];
+    uint8[18]:zcl = [];
+    uint32[32]:ztab = [];
+    bool:valid = ((alphabet_size >= 1i64) && (alphabet_size <= BROTLI_IAC_SYMS));
+    pass BrotliPrefixReader{
+        phase: is (valid) : BrotliPrefixPhase.PrefixInit : BrotliPrefixPhase.PrefixFailed,
+        err: is (valid) : CmpStatus.Ok : CmpStatus.ErrInvalidHeader,
+        meta: BrotliPrefixMeta{
+            status: is (valid) : CmpStatus.Ok : CmpStatus.ErrInvalidHeader,
+            entries_used: 0i64,
+            single_symbol: false,
+            only_sym: 0i64
+        },
+        alphabet_size: alphabet_size,
+        alphabet_bits: raw brotli_alphabet_bits(alphabet_size),
+        nsym: 0i64,
+        sym_idx: 0i64,
+        simple_syms: zsyms,
+        cl_lens: zcl,
+        cl_table: ztab,
+        cl_idx: 0i64,
+        cl_space: BROTLI_CODELEN_KRAFT_FULL,
+        cl_nonzero: 0i64,
+        prev_code_len: 8i64,
+        kraft_space: BROTLI_KRAFT_FULL,
+        nonzero_syms: 0i64,
+        repeat_last_sym: 0i64,
+        repeat_count: 0i64,
+        pending_rle_sym: 0i64
+    };
+};
+
+func:fail_prefix_reader = BrotliReadStatus(BrotliPrefixReader->:pr, CmpStatus:err) never fails {
+    pr.phase = BrotliPrefixPhase.PrefixFailed;
+    pr.err = err;
+    pr.meta.status = err;
+    pass BrotliReadStatus.ErrFailed;
+};
+
+func:zero_lens_slice = NIL(uint8[]:lens, int64:n) never fails {
+    int64:stop_n = is (n < lens.len) : n : lens.len;
+    int64:i = 0i64;
+    while (i < stop_n) decreases (stop_n - i) {
+        lens[i] = 0u8;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:apply_complex_repeat = CmpStatus(BrotliPrefixReader->:pr, uint8[]:lens_scratch,
+                                      int64:rle_sym, int64:extra_val) never fails {
+    int64:old_rep = is (pr.repeat_last_sym == rle_sym) : pr.repeat_count : 0i64;
+    int64:new_rep = 0i64;
+    if (rle_sym == 16i64) {
+        new_rep = is (old_rep == 0i64)
+            : (3i64 + extra_val)
+            : (((old_rep - 2i64) << 2i64) + (3i64 + extra_val));
+    } else {
+        new_rep = is (old_rep == 0i64)
+            : (3i64 + extra_val)
+            : (((old_rep - 2i64) << 3i64) + (3i64 + extra_val));
+    }
+    int64:delta = new_rep - old_rep;
+    if ((delta <= 0i64) || (delta > pr.alphabet_size - pr.sym_idx)) {
+        pass CmpStatus.ErrCodeLengthOverrun;
+    }
+    if (rle_sym == 16i64) {
+        int64:plen = pr.prev_code_len;
+        if ((plen < 1i64) || (plen > BROTLI_MAX_BITS)) { pass CmpStatus.ErrInvalidHeader; }
+        int64:weight = BROTLI_KRAFT_FULL >> plen;
+        if (delta * weight > pr.kraft_space) { pass CmpStatus.ErrOversubscribedTree; }
+        pr.kraft_space = pr.kraft_space - delta * weight;
+        pr.nonzero_syms = pr.nonzero_syms + delta;
+        uint8:bval = plen =>! uint8;
+        int64:k = 0i64;
+        while (k < delta) decreases (delta - k) {
+            int64:dst_i = pr.sym_idx + k;
+            if ((dst_i >= 0i64) && (dst_i < lens_scratch.len)) {
+                lens_scratch[dst_i] = bval;
+            }
+            k = k + 1i64;
+        }
+    } else {
+        int64:k = 0i64;
+        while (k < delta) decreases (delta - k) {
+            int64:dst_i = pr.sym_idx + k;
+            if ((dst_i >= 0i64) && (dst_i < lens_scratch.len)) {
+                lens_scratch[dst_i] = 0u8;
+            }
+            k = k + 1i64;
+        }
+    }
+    pr.sym_idx = pr.sym_idx + delta;
+    pr.repeat_last_sym = rle_sym;
+    pr.repeat_count = new_rep;
+    pass CmpStatus.Ok;
+};
+
+// Advance prefix-code decoding on `bb`/`src[*pos..]`, populating `table` on completion.
+pub func:brotli_prefix_reader_step = BrotliReadStatus(BrotliPrefixReader->:pr,
+                                                      BrotliBitBuf->:bb,
+                                                      fixed uint8[]:src,
+                                                      int64->:pos,
+                                                      uint8[]:lens_scratch,
+                                                      uint32[]:table) never fails {
+    if (pr.phase == BrotliPrefixPhase.PrefixFailed) { pass BrotliReadStatus.ErrFailed; }
+    if (pr.phase == BrotliPrefixPhase.PrefixDone) { pass BrotliReadStatus.Ok; }
+
+    int64:min_cap = raw brotli_enough_for_alphabet(pr.alphabet_size);
+    if ((min_cap < BROTLI_ROOT_SIZE) || (table.len < min_cap)
+        || (lens_scratch.len < pr.alphabet_size)) {
+        pass (raw fail_prefix_reader(pr, CmpStatus.ErrInvalidHeader));
+    }
+
+    if (pr.phase == BrotliPrefixPhase.PrefixInit) {
+        BrotliSymRead:hdr = raw brotli_bit_read(bb, src, pos, 2i64);
+        if (hdr.status != BrotliReadStatus.Ok) { pass hdr.status; }
+        if (hdr.value == 1i64) {
+            pr.phase = BrotliPrefixPhase.SimpleCount;
+        } else {
+            int64:z = 0i64;
+            while (z < BROTLI_CODELEN_SYMS) decreases (BROTLI_CODELEN_SYMS - z) {
+                pr.cl_lens[z] = 0u8;
+                z = z + 1i64;
+            }
+            pr.cl_idx = hdr.value;
+            pr.cl_space = BROTLI_CODELEN_KRAFT_FULL;
+            pr.cl_nonzero = 0i64;
+            pr.phase = BrotliPrefixPhase.ComplexCodeLens;
+        }
+    }
+
+    if (pr.phase == BrotliPrefixPhase.SimpleCount) {
+        BrotliSymRead:cnt = raw brotli_bit_read(bb, src, pos, 2i64);
+        if (cnt.status != BrotliReadStatus.Ok) { pass cnt.status; }
+        pr.nsym = cnt.value + 1i64;
+        pr.sym_idx = 0i64;
+        pr.phase = BrotliPrefixPhase.SimpleSyms;
+    }
+
+    if (pr.phase == BrotliPrefixPhase.SimpleSyms) {
+        while (pr.sym_idx < pr.nsym) decreases (pr.nsym - pr.sym_idx) {
+            BrotliSymRead:sr = raw brotli_bit_read(bb, src, pos, pr.alphabet_bits);
+            if (sr.status != BrotliReadStatus.Ok) { pass sr.status; }
+            int64:s = sr.value;
+            if ((s < 0i64) || (s >= pr.alphabet_size)) {
+                pass (raw fail_prefix_reader(pr, CmpStatus.ErrInvalidHeader));
+            }
+            int64:d = 0i64;
+            while (d < pr.sym_idx) decreases (pr.sym_idx - d) {
+                if ((d >= 0i64) && (d < 4i64) && ((pr.simple_syms[d] => int64) == s)) {
+                    pass (raw fail_prefix_reader(pr, CmpStatus.ErrInvalidHeader));
+                }
+                d = d + 1i64;
+            }
+            if ((pr.sym_idx >= 0i64) && (pr.sym_idx < 4i64)) {
+                pr.simple_syms[pr.sym_idx] = s =>! uint16;
+            }
+            pr.sym_idx = pr.sym_idx + 1i64;
+        }
+
+        if (pr.nsym == 4i64) {
+            pr.phase = BrotliPrefixPhase.SimpleTreeSelect;
+        } else {
+            if (pr.nsym == 1i64) {
+                int64:s0 = pr.simple_syms[0i64] => int64;
+                BrotliPrefixMeta:m1 = raw brotli_build_single_symbol_table(s0, pr.alphabet_size, table);
+                if (m1.status != CmpStatus.Ok) {
+                    pass (raw fail_prefix_reader(pr, m1.status));
+                }
+                pr.meta = m1;
+                pr.phase = BrotliPrefixPhase.PrefixDone;
+                pass BrotliReadStatus.Ok;
+            }
+            drop zero_lens_slice(lens_scratch, pr.alphabet_size);
+            int64:s0 = pr.simple_syms[0i64] => int64;
+            int64:s1 = pr.simple_syms[1i64] => int64;
+            if ((s0 >= pr.alphabet_size) || (s1 >= pr.alphabet_size)) {
+                pass (raw fail_prefix_reader(pr, CmpStatus.ErrInvalidHeader));
+            }
+            if (pr.nsym == 2i64) {
+                lens_scratch[s0] = 1u8;
+                lens_scratch[s1] = 1u8;
+            } else {
+                int64:s2 = pr.simple_syms[2i64] => int64;
+                if (s2 >= pr.alphabet_size) {
+                    pass (raw fail_prefix_reader(pr, CmpStatus.ErrInvalidHeader));
+                }
+                lens_scratch[s0] = 1u8;
+                lens_scratch[s1] = 2u8;
+                lens_scratch[s2] = 2u8;
+            }
+            BrotliPrefixMeta:m23 = raw brotli_build_prefix_table(
+                lens_scratch[0i64...pr.alphabet_size], pr.alphabet_size, table
+            );
+            if (m23.status != CmpStatus.Ok) {
+                pass (raw fail_prefix_reader(pr, m23.status));
+            }
+            pr.meta = m23;
+            pr.phase = BrotliPrefixPhase.PrefixDone;
+            pass BrotliReadStatus.Ok;
+        }
+    }
+
+    if (pr.phase == BrotliPrefixPhase.SimpleTreeSelect) {
+        BrotliSymRead:tsel = raw brotli_bit_read(bb, src, pos, 1i64);
+        if (tsel.status != BrotliReadStatus.Ok) { pass tsel.status; }
+        drop zero_lens_slice(lens_scratch, pr.alphabet_size);
+        int64:s0 = pr.simple_syms[0i64] => int64;
+        int64:s1 = pr.simple_syms[1i64] => int64;
+        int64:s2 = pr.simple_syms[2i64] => int64;
+        int64:s3 = pr.simple_syms[3i64] => int64;
+        if ((s0 >= pr.alphabet_size) || (s1 >= pr.alphabet_size)
+            || (s2 >= pr.alphabet_size) || (s3 >= pr.alphabet_size)) {
+            pass (raw fail_prefix_reader(pr, CmpStatus.ErrInvalidHeader));
+        }
+        if (tsel.value == 0i64) {
+            lens_scratch[s0] = 2u8;
+            lens_scratch[s1] = 2u8;
+            lens_scratch[s2] = 2u8;
+            lens_scratch[s3] = 2u8;
+        } else {
+            lens_scratch[s0] = 1u8;
+            lens_scratch[s1] = 2u8;
+            lens_scratch[s2] = 3u8;
+            lens_scratch[s3] = 3u8;
+        }
+        BrotliPrefixMeta:m4 = raw brotli_build_prefix_table(
+            lens_scratch[0i64...pr.alphabet_size], pr.alphabet_size, table
+        );
+        if (m4.status != CmpStatus.Ok) {
+            pass (raw fail_prefix_reader(pr, m4.status));
+        }
+        pr.meta = m4;
+        pr.phase = BrotliPrefixPhase.PrefixDone;
+        pass BrotliReadStatus.Ok;
+    }
+
+    if (pr.phase == BrotliPrefixPhase.ComplexCodeLens) {
+        while ((pr.cl_idx < BROTLI_CODELEN_SYMS) && (pr.cl_space > 0i64))
+            decreases (BROTLI_CODELEN_SYMS - pr.cl_idx) {
+            BrotliSymRead:vr = raw brotli_read_codelen_vlc(bb, src, pos);
+            if (vr.status != BrotliReadStatus.Ok) { pass vr.status; }
+            int64:v = vr.value;
+            if ((pr.cl_idx < 0i64) || (pr.cl_idx >= BROTLI_CODELEN_SYMS)) {
+                pass (raw fail_prefix_reader(pr, CmpStatus.ErrInvalidHeader));
+            }
+            int64:cl_sym = BROTLI_CODELEN_ORDER[pr.cl_idx] => int64;
+            if ((cl_sym < 0i64) || (cl_sym >= BROTLI_CODELEN_SYMS)) {
+                pass (raw fail_prefix_reader(pr, CmpStatus.ErrInvalidHeader));
+            }
+            pr.cl_lens[cl_sym] = v =>! uint8;
+            if (v > 0i64) {
+                int64:w = BROTLI_CODELEN_KRAFT_FULL >> v;
+                if (w > pr.cl_space) {
+                    pass (raw fail_prefix_reader(pr, CmpStatus.ErrOversubscribedTree));
+                }
+                pr.cl_space = pr.cl_space - w;
+                pr.cl_nonzero = pr.cl_nonzero + 1i64;
+            }
+            pr.cl_idx = pr.cl_idx + 1i64;
+        }
+
+        CmpStatus:cl_st = raw brotli_build_codelen_table(
+            pr.cl_lens[0i64...BROTLI_CODELEN_SYMS],
+            pr.cl_table[0i64...BROTLI_CODELEN_TABLE_SIZE]
+        );
+        if (cl_st != CmpStatus.Ok) {
+            pass (raw fail_prefix_reader(pr, cl_st));
+        }
+
+        drop zero_lens_slice(lens_scratch, pr.alphabet_size);
+        pr.sym_idx = 0i64;
+        pr.prev_code_len = 8i64;
+        pr.kraft_space = BROTLI_KRAFT_FULL;
+        pr.nonzero_syms = 0i64;
+        pr.repeat_last_sym = 0i64;
+        pr.repeat_count = 0i64;
+        pr.pending_rle_sym = 0i64;
+        pr.phase = BrotliPrefixPhase.ComplexMainSyms;
+    }
+
+    if (pr.phase == BrotliPrefixPhase.ComplexMainExtra) {
+        int64:ebits = is (pr.pending_rle_sym == 16i64) : 2i64 : 3i64;
+        BrotliSymRead:er = raw brotli_bit_read(bb, src, pos, ebits);
+        if (er.status != BrotliReadStatus.Ok) { pass er.status; }
+        CmpStatus:rst = raw apply_complex_repeat(pr, lens_scratch, pr.pending_rle_sym, er.value);
+        if (rst != CmpStatus.Ok) {
+            pass (raw fail_prefix_reader(pr, rst));
+        }
+        pr.pending_rle_sym = 0i64;
+        pr.phase = BrotliPrefixPhase.ComplexMainSyms;
+    }
+
+    if (pr.phase == BrotliPrefixPhase.ComplexMainSyms) {
+        while ((pr.sym_idx < pr.alphabet_size) && (pr.kraft_space > 0i64))
+            decreases (pr.alphabet_size - pr.sym_idx) {
+            BrotliSymRead:cr = raw brotli_decode_codelen_sym(
+                bb, src, pos, pr.cl_table[0i64...BROTLI_CODELEN_TABLE_SIZE]
+            );
+            if (cr.status != BrotliReadStatus.Ok) { pass cr.status; }
+            int64:csym = cr.value;
+            if ((csym >= 0i64) && (csym <= 15i64)) {
+                pr.repeat_last_sym = 0i64;
+                pr.repeat_count = 0i64;
+                if ((pr.sym_idx >= 0i64) && (pr.sym_idx < lens_scratch.len)) {
+                    lens_scratch[pr.sym_idx] = csym =>! uint8;
+                }
+                pr.sym_idx = pr.sym_idx + 1i64;
+                if (csym > 0i64) {
+                    int64:w = BROTLI_KRAFT_FULL >> csym;
+                    if (w > pr.kraft_space) {
+                        pass (raw fail_prefix_reader(pr, CmpStatus.ErrOversubscribedTree));
+                    }
+                    pr.kraft_space = pr.kraft_space - w;
+                    pr.prev_code_len = csym;
+                    pr.nonzero_syms = pr.nonzero_syms + 1i64;
+                }
+            } else {
+                if ((csym != 16i64) && (csym != 17i64)) {
+                    pass (raw fail_prefix_reader(pr, CmpStatus.ErrInvalidHeader));
+                }
+                pr.pending_rle_sym = csym;
+                pr.phase = BrotliPrefixPhase.ComplexMainExtra;
+                int64:ebits = is (csym == 16i64) : 2i64 : 3i64;
+                BrotliSymRead:er = raw brotli_bit_read(bb, src, pos, ebits);
+                if (er.status != BrotliReadStatus.Ok) { pass er.status; }
+                CmpStatus:rst = raw apply_complex_repeat(pr, lens_scratch, csym, er.value);
+                if (rst != CmpStatus.Ok) {
+                    pass (raw fail_prefix_reader(pr, rst));
+                }
+                pr.pending_rle_sym = 0i64;
+                pr.phase = BrotliPrefixPhase.ComplexMainSyms;
+            }
+        }
+
+        if ((pr.kraft_space != 0i64) || (pr.nonzero_syms < 2i64)) {
+            pass (raw fail_prefix_reader(pr, CmpStatus.ErrIncompleteTree));
+        }
+
+        BrotliPrefixMeta:mc = raw brotli_build_prefix_table(
+            lens_scratch[0i64...pr.alphabet_size], pr.alphabet_size, table
+        );
+        if (mc.status != CmpStatus.Ok) {
+            pass (raw fail_prefix_reader(pr, mc.status));
+        }
+        pr.meta = mc;
+        pr.phase = BrotliPrefixPhase.PrefixDone;
+        pass BrotliReadStatus.Ok;
+    }
+
+    pass BrotliReadStatus.ErrFailed;
+};
+
+// Complete one-shot prefix-code decode on a bounded `src` slice.
+pub func:brotli_read_prefix_code = CmpStatus(BrotliBitBuf->:bb, fixed uint8[]:src,
+                                             int64->:pos, int64:alphabet_size,
+                                             uint8[]:lens_scratch, uint32[]:table,
+                                             BrotliPrefixMeta->:meta_out) never fails {
+    BrotliPrefixReader:pr = raw brotli_prefix_reader_init(alphabet_size);
+    BrotliReadStatus:st = raw brotli_prefix_reader_step(@pr, bb, src, pos, lens_scratch, table);
+    if (st == BrotliReadStatus.Ok) {
+        <-meta_out = pr.meta;
+        pass CmpStatus.Ok;
+    }
+    if (st == BrotliReadStatus.NeedsMoreInput) {
+        <-meta_out = pr.meta;
+        pass CmpStatus.ErrTruncatedInput;
+    }
+    <-meta_out = pr.meta;
+    pass pr.err;
+};
+
+// RFC 7932 §7.3 in-place Inverse Move-To-Front transform.
+pub func:brotli_inverse_mtf = NIL(uint8[]:v) never fails {
+    uint8[256]:mtf = [];
+    int64:k = 0i64;
+    while (k < 256i64) decreases (256i64 - k) {
+        mtf[k] = k =>! uint8;
+        k = k + 1i64;
+    }
+    int64:i = 0i64;
+    while (i < v.len) decreases (v.len - i) {
+        int64:index = v[i] => int64;
+        uint8:val = mtf[index & 255i64];
+        v[i] = val;
+        int64:j = index & 255i64;
+        while (j > 0i64) decreases j {
+            mtf[j] = mtf[j - 1i64];
+            j = j - 1i64;
+        }
+        mtf[0i64] = val;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+#[derive(Copy)]
+pub enum:BrotliCtxMapPhase = {
+    CtxMapRleHeader;
+    CtxMapTree;
+    CtxMapValues;
+    CtxMapRleExtra;
+    CtxMapImtf;
+    CtxMapDone;
+    CtxMapFailed;
+};
+
+#[derive(Copy)]
+pub struct:BrotliContextMapReader = {
+    BrotliCtxMapPhase:phase;
+    CmpStatus:err;
+    int64:ntrees;
+    int64:map_size;
+    int64:rlemax;
+    int64:out_idx;
+    int64:pending_rle_sym;
+    BrotliPrefixReader:tree_reader;
+};
+
+// Initialize RFC 7932 §7.3 context-map decoder (`ntrees in 1..256`, `map_size >= 1`).
+pub func:brotli_ctx_map_reader_init = BrotliContextMapReader(int64:ntrees,
+                                                             int64:map_size) pure never fails {
+    bool:valid = ((ntrees >= 1i64) && (ntrees <= 256i64) && (map_size >= 1i64));
+    pass BrotliContextMapReader{
+        phase: is (valid) : BrotliCtxMapPhase.CtxMapRleHeader : BrotliCtxMapPhase.CtxMapFailed,
+        err: is (valid) : CmpStatus.Ok : CmpStatus.ErrInvalidBrotliContextMap,
+        ntrees: ntrees,
+        map_size: map_size,
+        rlemax: 0i64,
+        out_idx: 0i64,
+        pending_rle_sym: 0i64,
+        tree_reader: raw brotli_prefix_reader_init(1i64)
+    };
+};
+
+// RFC 7932 §9.2 meta-block helper: when `ntrees == 1`, zero-fills `cmap_out[0..map_size)`
+// and marks `CtxMapDone` without reading §7.3 bits; when `ntrees >= 2`, starts §7.3 decoding.
+pub func:brotli_meta_ctx_map_init = BrotliContextMapReader(int64:ntrees, int64:map_size,
+                                                           uint8[]:cmap_out) never fails {
+    if ((ntrees < 1i64) || (ntrees > 256i64) || (map_size < 1i64) || (cmap_out.len < map_size)) {
+        pass (raw brotli_ctx_map_reader_init(0i64, 0i64));
+    }
+    if (ntrees == 1i64) {
+        drop zero_lens_slice(cmap_out, map_size);
+        BrotliContextMapReader:done_cr = raw brotli_ctx_map_reader_init(1i64, map_size);
+        done_cr.phase = BrotliCtxMapPhase.CtxMapDone;
+        done_cr.out_idx = map_size;
+        pass done_cr;
+    }
+    pass (raw brotli_ctx_map_reader_init(ntrees, map_size));
+};
+
+func:fail_ctx_map = BrotliReadStatus(BrotliContextMapReader->:cr, CmpStatus:err) never fails {
+    cr.phase = BrotliCtxMapPhase.CtxMapFailed;
+    cr.err = err;
+    pass BrotliReadStatus.ErrFailed;
+};
+
+pub func:brotli_ctx_map_reader_step = BrotliReadStatus(BrotliContextMapReader->:cr,
+                                                       BrotliBitBuf->:bb,
+                                                       fixed uint8[]:src,
+                                                       int64->:pos,
+                                                       uint32[]:tree_table,
+                                                       uint8[]:lens_scratch,
+                                                       uint8[]:cmap_out) never fails {
+    if (cr.phase == BrotliCtxMapPhase.CtxMapFailed) { pass BrotliReadStatus.ErrFailed; }
+    if (cr.phase == BrotliCtxMapPhase.CtxMapDone) { pass BrotliReadStatus.Ok; }
+
+    if ((cmap_out.len < cr.map_size) || (tree_table.len < BROTLI_CTX_MAP_ENOUGH)
+        || (lens_scratch.len < BROTLI_CTX_MAP_MAX_SYMS)) {
+        pass (raw fail_ctx_map(cr, CmpStatus.ErrInvalidBrotliContextMap));
+    }
+
+    if (cr.phase == BrotliCtxMapPhase.CtxMapRleHeader) {
+        BrotliSymRead:rr = raw brotli_read_rlemax(bb, src, pos);
+        if (rr.status != BrotliReadStatus.Ok) { pass rr.status; }
+        cr.rlemax = rr.value;
+        int64:alpha = cr.ntrees + cr.rlemax;
+        if ((alpha < 1i64) || (alpha > BROTLI_CTX_MAP_MAX_SYMS)) {
+            pass (raw fail_ctx_map(cr, CmpStatus.ErrInvalidBrotliContextMap));
+        }
+        cr.tree_reader = raw brotli_prefix_reader_init(alpha);
+        cr.out_idx = 0i64;
+        cr.pending_rle_sym = 0i64;
+        cr.phase = BrotliCtxMapPhase.CtxMapTree;
+    }
+
+    if (cr.phase == BrotliCtxMapPhase.CtxMapTree) {
+        BrotliReadStatus:tst = raw brotli_prefix_reader_step(
+            @cr.tree_reader, bb, src, pos, lens_scratch, tree_table
+        );
+        if (tst == BrotliReadStatus.NeedsMoreInput) { pass tst; }
+        if (tst != BrotliReadStatus.Ok) {
+            pass (raw fail_ctx_map(cr, CmpStatus.ErrInvalidBrotliContextMap));
+        }
+        cr.phase = BrotliCtxMapPhase.CtxMapValues;
+    }
+
+    if (cr.phase == BrotliCtxMapPhase.CtxMapRleExtra) {
+        int64:sym = cr.pending_rle_sym;
+        if ((sym < 1i64) || (sym > BROTLI_CTX_MAP_MAX_RLE)) {
+            pass (raw fail_ctx_map(cr, CmpStatus.ErrInvalidBrotliContextMap));
+        }
+        BrotliSymRead:er = raw brotli_bit_read(bb, src, pos, sym);
+        if (er.status != BrotliReadStatus.Ok) { pass er.status; }
+        int64:reps = (1i64 << sym) + er.value;
+        if ((reps <= 0i64) || (reps > cr.map_size - cr.out_idx)) {
+            pass (raw fail_ctx_map(cr, CmpStatus.ErrInvalidBrotliContextMap));
+        }
+        int64:k = 0i64;
+        while (k < reps) decreases (reps - k) {
+            int64:di = cr.out_idx + k;
+            if ((di >= 0i64) && (di < cmap_out.len)) { cmap_out[di] = 0u8; }
+            k = k + 1i64;
+        }
+        cr.out_idx = cr.out_idx + reps;
+        cr.pending_rle_sym = 0i64;
+        cr.phase = BrotliCtxMapPhase.CtxMapValues;
+    }
+
+    if (cr.phase == BrotliCtxMapPhase.CtxMapValues) {
+        while (cr.out_idx < cr.map_size) decreases (cr.map_size - cr.out_idx) {
+            BrotliSymRead:sr = raw brotli_decode_symbol(bb, src, pos, tree_table);
+            if (sr.status == BrotliReadStatus.NeedsMoreInput) { pass sr.status; }
+            if (sr.status != BrotliReadStatus.Ok) {
+                pass (raw fail_ctx_map(cr, CmpStatus.ErrInvalidBrotliContextMap));
+            }
+            int64:sym = sr.value;
+            if (sym == 0i64) {
+                if ((cr.out_idx >= 0i64) && (cr.out_idx < cmap_out.len)) {
+                    cmap_out[cr.out_idx] = 0u8;
+                }
+                cr.out_idx = cr.out_idx + 1i64;
+            } else {
+                if (sym <= cr.rlemax) {
+                    cr.pending_rle_sym = sym;
+                    cr.phase = BrotliCtxMapPhase.CtxMapRleExtra;
+                    BrotliSymRead:er = raw brotli_bit_read(bb, src, pos, sym);
+                    if (er.status != BrotliReadStatus.Ok) { pass er.status; }
+                    int64:reps = (1i64 << sym) + er.value;
+                    if ((reps <= 0i64) || (reps > cr.map_size - cr.out_idx)) {
+                        pass (raw fail_ctx_map(cr, CmpStatus.ErrInvalidBrotliContextMap));
+                    }
+                    int64:k = 0i64;
+                    while (k < reps) decreases (reps - k) {
+                        int64:di = cr.out_idx + k;
+                        if ((di >= 0i64) && (di < cmap_out.len)) { cmap_out[di] = 0u8; }
+                        k = k + 1i64;
+                    }
+                    cr.out_idx = cr.out_idx + reps;
+                    cr.pending_rle_sym = 0i64;
+                    cr.phase = BrotliCtxMapPhase.CtxMapValues;
+                } else {
+                    int64:val = sym - cr.rlemax;
+                    if ((val < 0i64) || (val >= cr.ntrees)) {
+                        pass (raw fail_ctx_map(cr, CmpStatus.ErrInvalidBrotliContextMap));
+                    }
+                    if ((cr.out_idx >= 0i64) && (cr.out_idx < cmap_out.len)) {
+                        cmap_out[cr.out_idx] = val =>! uint8;
+                    }
+                    cr.out_idx = cr.out_idx + 1i64;
+                }
+            }
+        }
+        cr.phase = BrotliCtxMapPhase.CtxMapImtf;
+    }
+
+    if (cr.phase == BrotliCtxMapPhase.CtxMapImtf) {
+        BrotliSymRead:imtf = raw brotli_bit_read(bb, src, pos, 1i64);
+        if (imtf.status != BrotliReadStatus.Ok) { pass imtf.status; }
+        if (imtf.value == 1i64) {
+            drop brotli_inverse_mtf(cmap_out[0i64...cr.map_size]);
+        }
+        cr.phase = BrotliCtxMapPhase.CtxMapDone;
+        pass BrotliReadStatus.Ok;
+    }
+
+    pass BrotliReadStatus.ErrFailed;
+};
+
+// Complete one-shot RFC 7932 §7.3 context-map decode on a bounded `src` slice.
+pub func:brotli_read_context_map = CmpStatus(BrotliBitBuf->:bb, fixed uint8[]:src,
+                                             int64->:pos, int64:ntrees, int64:map_size,
+                                             uint32[]:tree_table, uint8[]:lens_scratch,
+                                             uint8[]:cmap_out) never fails {
+    BrotliContextMapReader:cr = raw brotli_ctx_map_reader_init(ntrees, map_size);
+    BrotliReadStatus:st = raw brotli_ctx_map_reader_step(
+        @cr, bb, src, pos, tree_table, lens_scratch, cmap_out
+    );
+    if (st == BrotliReadStatus.Ok) { pass CmpStatus.Ok; }
+    if (st == BrotliReadStatus.NeedsMoreInput) { pass CmpStatus.ErrTruncatedInput; }
+    pass cr.err;
+};
+
+// O(1) branchless RFC 7932 §7.1 literal context ID lookup (0..63) for modes 0..3.
+pub func:brotli_literal_context_id = int64(int64:mode, uint8:p1, uint8:p2) never fails {
+    int64:m = mode & 3i64;
+    int64:base = m << 9i64;
+    uint8:a = BROTLI_CONTEXT_LUT[base + (p1 => int64)];
+    uint8:b = BROTLI_CONTEXT_LUT[base + 256i64 + (p2 => int64)];
+    pass ((a | b) => int64);
+};
+
+// RFC 7932 §7.2 distance context ID (0..3) from copy length (>= 2).
+pub func:brotli_distance_context_id = int64(int64:copy_len) pure never fails {
+    if (copy_len <= 2i64) { pass 0i64; }
+    if (copy_len == 3i64) { pass 1i64; }
+    if (copy_len == 4i64) { pass 2i64; }
+    pass 3i64;
+};
+
+// O(1) RFC 7932 §5 704-symbol Insert-and-Copy command lookup.
+pub func:brotli_lookup_iac = BrotliIacEntry(int64:cmd_code) never fails {
+    if ((cmd_code < 0i64) || (cmd_code >= BROTLI_IAC_SYMS)) {
+        pass BrotliIacEntry{
+            insert_base: 0i64,
+            copy_base: 0i64,
+            insert_extra: 0i64,
+            copy_extra: 0i64,
+            dist_code_zero: false
+        };
+    }
+    uint64:w = BROTLI_IAC_LUT[cmd_code];
+    pass BrotliIacEntry{
+        insert_base: (w & 0FFFFhexu64) =>! int64,
+        copy_base: ((w >> 16u64) & 0FFFFhexu64) =>! int64,
+        insert_extra: ((w >> 32u64) & 0FFhexu64) =>! int64,
+        copy_extra: ((w >> 40u64) & 0FFhexu64) =>! int64,
+        dist_code_zero: ((w >> 48u64) & 1u64) != 0u64
+    };
+};
+
+// RFC 7932 §6 block-count base (1..16625) and extra-bit count (2..24) for codes 0..25.
+pub func:brotli_block_count_base = int64(int64:code) never fails {
+    if ((code < 0i64) || (code >= BROTLI_BLOCK_COUNT_SYMS)) { pass -1i64; }
+    pass (BROTLI_BLOCK_COUNT_BASE[code] => int64);
+};
+
+pub func:brotli_block_count_extra = int64(int64:code) never fails {
+    if ((code < 0i64) || (code >= BROTLI_BLOCK_COUNT_SYMS)) { pass -1i64; }
+    pass (BROTLI_BLOCK_COUNT_EXTRA[code] => int64);
+};
+
+// RFC 7932 §6 block-type transition (`0 -> prev`, `1 -> (cur + 1) % num_types`, `2.. -> code - 2`).
+pub func:brotli_next_block_type = int64(int64:type_code, int64:cur_type,
+                                        int64:prev_type, int64:num_types) pure never fails {
+    if ((num_types < 2i64) || (num_types > 256i64)) { pass -1i64; }
+    if ((cur_type < 0i64) || (cur_type >= num_types)
+        || (prev_type < 0i64) || (prev_type >= num_types)) {
+        pass -1i64;
+    }
+    if (type_code == 0i64) { pass prev_type; }
+    if (type_code == 1i64) {
+        int64:nxt = cur_type + 1i64;
+        pass (is (nxt == num_types) : 0i64 : nxt);
+    }
+    if ((type_code >= 2i64) && (type_code < num_types + 2i64)) {
+        pass (type_code - 2i64);
+    }
+    pass -1i64;
+};

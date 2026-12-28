@@ -1,0 +1,717 @@
+mod:wp14_brotli_prefix_ctx;
+
+use "../src/brotli/brotli_prefix_ctx.npk".*;
+use "../src/checksum/adler_crc32.npk".*;
+
+func:alloc_u32_table = List<uint32>(int64:cap) never fails {
+    List<uint32>:lst = raw list_init::<uint32>(cap);
+    int64:i = 0i64;
+    while (i < cap) decreases (cap - i) {
+        drop list_push(@lst, 0u32);
+        i = i + 1i64;
+    }
+    pass lst;
+};
+
+func:read_u32_le = int64(fixed uint8[]:b, int64:off) never fails {
+    if ((off < 0i64) || (off > b.len - 4i64)) { pass -1i64; }
+    int64:b0 = b[off] => int64;
+    int64:b1 = b[off + 1i64] => int64;
+    int64:b2 = b[off + 2i64] => int64;
+    int64:b3 = b[off + 3i64] => int64;
+    pass (b0 | (b1 << 8i64) | (b2 << 16i64) | (b3 << 24i64));
+};
+
+func:write_u32_le = bool(uint8[]:b, int64:off, uint32:v) never fails {
+    if ((off < 0i64) || (off > b.len - 4i64)) { pass false; }
+    b[off] = (v & 0FFhexu32) =>! uint8;
+    b[off + 1i64] = ((v >> 8u32) & 0FFhexu32) =>! uint8;
+    b[off + 2i64] = ((v >> 16u32) & 0FFhexu32) =>! uint8;
+    b[off + 3i64] = ((v >> 24u32) & 0FFhexu32) =>! uint8;
+    pass true;
+};
+
+func:classify_err = uint8(CmpStatus:err) pure never fails {
+    if (err == CmpStatus.Ok)                        { pass 0u8; }
+    if (err == CmpStatus.ErrOversubscribedTree)     { pass 1u8; }
+    if (err == CmpStatus.ErrIncompleteTree)         { pass 2u8; }
+    if (err == CmpStatus.ErrCodeLengthOverrun)      { pass 3u8; }
+    if (err == CmpStatus.ErrInvalidHeader)          { pass 4u8; }
+    if (err == CmpStatus.ErrInvalidBrotliContextMap){ pass 5u8; }
+    if (err == CmpStatus.ErrTruncatedInput)         { pass 6u8; }
+    pass 7u8;
+};
+
+// NIKOS static-analysis proof entry point exercising every WP-14 primitive,
+// Kraft validator, Simple & Complex RLE16/17 prefix reader, RLE0+IMTF context
+// map reader, literal/distance context LUTs, and 704-entry IAC LUT.
+pub func:nikos_proof_harness = int32() never fails {
+    // Part A: Small stack arrays (<= 32 elements) for fast, full-precision NIKOS verification
+    // of Kraft-32, Kraft-32768, 5-bit code-length builder/decoder, VLC parsers, IMTF, and all LUTs.
+    uint8[18]:cl_good = [
+        0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 2u8
+    ];
+    if ((raw brotli_validate_kraft_32(cl_good[0i64...18i64])) != CmpStatus.Ok) { pass 1i32; }
+    uint32[32]:cl_tab = [];
+    if ((raw brotli_build_codelen_table(cl_good[0i64...18i64], cl_tab[0i64...32i64])) != CmpStatus.Ok) {
+        pass 2i32;
+    }
+    uint8[2]:cl_bits = [05hexu8, 0u8];
+    BrotliBitBuf:bb = EMPTY_BROTLI_BITBUF;
+    int64:pos = 0i64;
+    BrotliSymRead:cls0 = raw brotli_decode_codelen_sym(@bb, cl_bits[0i64...2i64], @pos, cl_tab[0i64...32i64]);
+    if ((cls0.status != BrotliReadStatus.Ok) || (cls0.value != 16i64)) { pass 3i32; }
+
+    cl_good[2i64] = 2u8;
+    if ((raw brotli_validate_kraft_32(cl_good[0i64...18i64])) != CmpStatus.ErrOversubscribedTree) {
+        pass 4i32;
+    }
+
+    uint8[8]:small_lens = [1u8, 2u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    if ((raw brotli_validate_kraft_32768(small_lens[0i64...8i64])) != CmpStatus.Ok) { pass 5i32; }
+
+    uint8[4]:mtf_vec = [1u8, 1u8, 0u8, 2u8];
+    drop brotli_inverse_mtf(mtf_vec[0i64...4i64]);
+    if ((mtf_vec[0i64] != 1u8) || (mtf_vec[1i64] != 0u8)
+        || (mtf_vec[2i64] != 0u8) || (mtf_vec[3i64] != 2u8)) {
+        pass 6i32;
+    }
+
+    uint32[396]:stk_tab = [];
+    BrotliPrefixMeta:stk_sm = raw brotli_build_single_symbol_table(
+        7i64, 26i64, stk_tab[0i64...BROTLI_BLOCK_COUNT_ENOUGH]
+    );
+    if ((stk_sm.status != CmpStatus.Ok) || (!stk_sm.single_symbol) || (stk_sm.only_sym != 7i64)) {
+        pass 7i32;
+    }
+    BrotliSymRead:stk_d = raw brotli_decode_symbol(
+        @bb, cl_bits[0i64...2i64], @pos, stk_tab[0i64...BROTLI_BLOCK_COUNT_ENOUGH]
+    );
+    int64:stk_fast = raw brotli_decode_symbol_fast(@bb, stk_tab[0i64...BROTLI_BLOCK_COUNT_ENOUGH]);
+    if ((stk_d.status != BrotliReadStatus.Ok) || (stk_d.value != 7i64) || (stk_fast < -1i64)) {
+        pass 8i32;
+    }
+
+    // Context LUTs, Distance Context, IAC LUT, Block-Count LUT, Block-Type Switch, VLCs, Varlen & Align.
+    int64:c0 = raw brotli_literal_context_id(BROTLI_CTX_MODE_LSB6, 0FFhexu8, 0u8);
+    int64:c1 = raw brotli_literal_context_id(BROTLI_CTX_MODE_MSB6, 0FFhexu8, 0u8);
+    int64:c2 = raw brotli_literal_context_id(BROTLI_CTX_MODE_UTF8, 65u8, 32u8);
+    int64:c3 = raw brotli_literal_context_id(BROTLI_CTX_MODE_SIGNED, 128u8, 255u8);
+    if ((c0 != 63i64) || (c1 != 63i64) || (c2 < 0i64) || (c2 > 63i64) || (c3 < 0i64) || (c3 > 63i64)) {
+        pass 13i32;
+    }
+    if (((raw brotli_distance_context_id(2i64)) != 0i64)
+        || ((raw brotli_distance_context_id(5i64)) != 3i64)) {
+        pass 14i32;
+    }
+    BrotliIacEntry:iac0 = raw brotli_lookup_iac(0i64);
+    BrotliIacEntry:iac703 = raw brotli_lookup_iac(703i64);
+    if ((!iac0.dist_code_zero) || (iac0.copy_base != 2i64)
+        || iac703.dist_code_zero || (iac703.insert_extra != 24i64) || (iac703.copy_extra != 24i64)) {
+        pass 15i32;
+    }
+    if (((raw brotli_block_count_base(25i64)) != 16625i64)
+        || ((raw brotli_block_count_extra(25i64)) != 24i64)) {
+        pass 16i32;
+    }
+    if (((raw brotli_next_block_type(1i64, 2i64, 0i64, 3i64)) != 0i64)
+        || ((raw brotli_distance_alphabet_size(3i64, 120i64)) != 520i64)
+        || ((raw brotli_alphabet_bits(704i64)) != 10i64)
+        || ((raw brotli_enough_for_alphabet(704i64)) != 1080i64)) {
+        pass 17i32;
+    }
+
+    // RFC 7932 §9.2 example: 0110111 (LSB-first: 0x37, 7 bits) -> value 12, padded with 0 in bit 7.
+    uint8[3]:var_bytes = [37hexu8, 49hexu8, 07hexu8];
+    bb = EMPTY_BROTLI_BITBUF;
+    pos = 0i64;
+    BrotliSymRead:vr = raw brotli_read_varlen_uint8(@bb, var_bytes[0i64...3i64], @pos);
+    if ((vr.status != BrotliReadStatus.Ok) || (vr.value != 12i64)) { pass 18i32; }
+    if ((raw brotli_bit_align_zero(@bb)) != CmpStatus.Ok) { pass 19i32; }
+    // byte 1 = 0x49 = 0b01001001 -> RLEMAX = (0b0100) + 1 = 5 (5 bits), then bits 5..7 = 0b010 ('10' -> VLC 3)!
+    BrotliSymRead:rr = raw brotli_read_rlemax(@bb, var_bytes[0i64...3i64], @pos);
+    BrotliSymRead:cv = raw brotli_read_codelen_vlc(@bb, var_bytes[0i64...3i64], @pos);
+    if ((rr.status != BrotliReadStatus.Ok) || (rr.value != 5i64)
+        || (cv.status != BrotliReadStatus.Ok) || (cv.value != 3i64)) {
+        pass 20i32;
+    }
+    if ((!(raw brotli_bit_release_bytes(@bb, @pos))) || (pos != 2i64)) { pass 21i32; }
+
+    // Part B: Heap-backed scratch arenas (avoiding SROA scalarization blowup on 1080-word tables)
+    // exercising 2-level table builders, Simple & Complex RLE16/17 prefix codes, and RLE0+IMTF context maps.
+    List<uint32>:tab = raw alloc_u32_table(BROTLI_IAC_ENOUGH);
+    List<uint32>:cm_tab = raw alloc_u32_table(BROTLI_CTX_MAP_ENOUGH);
+    buffer:lens = buffer_new(BROTLI_IAC_SYMS);
+    buffer:cmap = buffer_new(64i64);
+
+    lens[0i64] = 1u8;
+    lens[1i64] = 2u8;
+    lens[2i64] = 2u8;
+    BrotliPrefixMeta:pm = raw brotli_build_prefix_table(
+        lens[0i64...256i64], 256i64, tab[0i64...BROTLI_LIT_ENOUGH]
+    );
+    if ((pm.status != CmpStatus.Ok) || (pm.entries_used != 256i64)) { pass 22i32; }
+
+    BrotliPrefixMeta:sm = raw brotli_build_single_symbol_table(
+        42i64, 256i64, tab[0i64...BROTLI_LIT_ENOUGH]
+    );
+    if ((sm.status != CmpStatus.Ok) || (!sm.single_symbol) || (sm.only_sym != 42i64)) {
+        pass 23i32;
+    }
+
+    uint8[3]:simple_stream = [0A5hexu8, 40hexu8, 11hexu8];
+    bb = EMPTY_BROTLI_BITBUF;
+    pos = 0i64;
+    BrotliPrefixMeta:m_simple = sm;
+    CmpStatus:st = raw brotli_read_prefix_code(
+        @bb, simple_stream[0i64...3i64], @pos, 256i64,
+        lens[0i64...256i64], tab[0i64...BROTLI_LIT_ENOUGH], @m_simple
+    );
+    if (st != CmpStatus.Ok) { pass 24i32; }
+    BrotliSymRead:d0 = raw brotli_decode_symbol(
+        @bb, simple_stream[0i64...3i64], @pos, tab[0i64...BROTLI_LIT_ENOUGH]
+    );
+    if ((d0.status != BrotliReadStatus.Ok) || (d0.value != 20i64)) { pass 25i32; }
+
+    uint8[8]:complex_flat = [0u8, 0u8, 08hexu8, 0u8, 80hexu8, 1Ahexu8, 0FFhexu8, 0u8];
+    bb = EMPTY_BROTLI_BITBUF;
+    pos = 0i64;
+    st = raw brotli_read_prefix_code(
+        @bb, complex_flat[0i64...8i64], @pos, 256i64,
+        lens[0i64...256i64], tab[0i64...BROTLI_LIT_ENOUGH], @m_simple
+    );
+    if ((st != CmpStatus.Ok) || (m_simple.entries_used != 256i64)) { pass 26i32; }
+    int64:fast_sym = raw brotli_decode_symbol_fast(@bb, tab[0i64...BROTLI_LIT_ENOUGH]);
+    if (fast_sym < 0i64) { pass 27i32; }
+
+    uint8[3]:cm_stream = [0A1hexu8, 0D2hexu8, 01hexu8];
+    bb = EMPTY_BROTLI_BITBUF;
+    pos = 0i64;
+    st = raw brotli_read_context_map(
+        @bb, cm_stream[0i64...3i64], @pos, 2i64, 4i64,
+        cm_tab[0i64...BROTLI_CTX_MAP_ENOUGH], lens[0i64...272i64], cmap[0i64...4i64]
+    );
+    if ((st != CmpStatus.Ok) || (cmap[0i64] != 0u8) || (cmap[3i64] != 1u8)) { pass 28i32; }
+
+    BrotliContextMapReader:meta_cr = raw brotli_meta_ctx_map_init(1i64, 4i64, cmap[0i64...4i64]);
+    if ((meta_cr.phase != BrotliCtxMapPhase.CtxMapDone) || (cmap[3i64] != 0u8)) { pass 29i32; }
+
+    pass 0i32;
+};
+
+func:self_unit_tests = int32() never fails {
+    int32:hrc = raw nikos_proof_harness();
+    if (hrc != 0i32) { pass hrc; }
+
+    // Verify RFC 7932 §7.1 normative IEEE CRC-32 checksums of Lut0, Lut1, Lut2 inside BROTLI_CONTEXT_LUT!
+    uint32:crc0 = raw crc32_update(0u32, BROTLI_CONTEXT_LUT[1024i64...1280i64]);
+    uint32:crc1 = raw crc32_update(0u32, BROTLI_CONTEXT_LUT[1280i64...1536i64]);
+    uint32:crc2 = raw crc32_update(0u32, BROTLI_CONTEXT_LUT[1792i64...2048i64]);
+    if (crc0 != 8E91EFB7hexu32) { pass 30i32; }
+    if (crc1 != 0D01A32F4hexu32) { pass 31i32; }
+    if (crc2 != 0DD7A0D6hexu32) { pass 32i32; }
+
+    // Verify non-zero padding bit rejection in brotli_bit_align_zero.
+    uint8[1]:bad_pad = [80hexu8];
+    BrotliBitBuf:bb = EMPTY_BROTLI_BITBUF;
+    int64:pos = 0i64;
+    BrotliSymRead:r1 = raw brotli_bit_read(@bb, bad_pad[0i64...1i64], @pos, 4i64);
+    if ((r1.status != BrotliReadStatus.Ok) || (r1.value != 0i64)) { pass 33i32; }
+    if ((raw brotli_bit_align_zero(@bb)) != CmpStatus.ErrInvalidHeader) { pass 34i32; }
+
+    // Verify sticky failure on BrotliPrefixReader and BrotliContextMapReader.
+    List<uint32>:tab = raw alloc_u32_table(BROTLI_IAC_ENOUGH);
+    buffer:lens = buffer_new(BROTLI_IAC_SYMS);
+    buffer:cmap = buffer_new(16i64);
+    // Duplicate symbol in Simple NSYM=2 (sym0 = 5, sym1 = 5): 01 | 01 | 00000101 | 00000101
+    // = 5 | (5 << 4) | (5 << 12) = 5 + 80 + 20480 = 20565 = 0x005055 (20 bits -> 3 bytes)
+    uint8[3]:dup_simple = [55hexu8, 50hexu8, 0u8];
+    BrotliPrefixReader:pr = raw brotli_prefix_reader_init(256i64);
+    bb = EMPTY_BROTLI_BITBUF;
+    pos = 0i64;
+    BrotliReadStatus:pst = raw brotli_prefix_reader_step(
+        @pr, @bb, dup_simple[0i64...3i64], @pos,
+        lens[0i64...256i64], tab[0i64...BROTLI_LIT_ENOUGH]
+    );
+    if ((pst != BrotliReadStatus.ErrFailed) || (pr.err != CmpStatus.ErrInvalidHeader)) {
+        pass 35i32;
+    }
+    BrotliReadStatus:pst2 = raw brotli_prefix_reader_step(
+        @pr, @bb, dup_simple[0i64...3i64], @pos,
+        lens[0i64...256i64], tab[0i64...BROTLI_LIT_ENOUGH]
+    );
+    if ((pst2 != BrotliReadStatus.ErrFailed) || (pr.err != CmpStatus.ErrInvalidHeader)) {
+        pass 36i32;
+    }
+
+    BrotliContextMapReader:cr_bad = raw brotli_ctx_map_reader_init(0i64, 16i64);
+    BrotliReadStatus:cst = raw brotli_ctx_map_reader_step(
+        @cr_bad, @bb, dup_simple[0i64...3i64], @pos,
+        tab[0i64...BROTLI_CTX_MAP_ENOUGH], lens[0i64...272i64], cmap[0i64...16i64]
+    );
+    if ((cst != BrotliReadStatus.ErrFailed) || (cr_bad.err != CmpStatus.ErrInvalidBrotliContextMap)) {
+        pass 37i32;
+    }
+
+    pass 0i32;
+};
+
+#[derive(Copy)]
+struct:PrefixRunRes = {
+    CmpStatus:err;
+    int64:entries_used;
+    int64:bytes_consumed;
+    int64:rem_bits;
+    int64:decoded_count;
+};
+
+func:run_prefix_case_chunked = PrefixRunRes(fixed uint8[]:src, int64:alpha, int64:num_syms,
+                                            int64:chunk_size, uint8[]:lens_scratch,
+                                            uint32[]:table, uint16[]:out_syms) never fails {
+    int64:min_cap = raw brotli_enough_for_alphabet(alpha);
+    BrotliPrefixReader:pr = raw brotli_prefix_reader_init(alpha);
+    BrotliBitBuf:bb = EMPTY_BROTLI_BITBUF;
+    int64:global_pos = 0i64;
+
+    while (true) decreases (src.len + 1i64 - global_pos) {
+        int64:rem = src.len - global_pos;
+        int64:take = is (rem > chunk_size) : chunk_size : rem;
+        fixed uint8[]:chunk = src[global_pos...(global_pos + take)];
+        int64:cpos = 0i64;
+        BrotliReadStatus:st = raw brotli_prefix_reader_step(
+            @pr, @bb, chunk, @cpos, lens_scratch, table[0i64...min_cap]
+        );
+        global_pos = global_pos + cpos;
+        if (st == BrotliReadStatus.Ok) { break; }
+        if (st == BrotliReadStatus.ErrFailed) {
+            pass PrefixRunRes{
+                err: pr.err,
+                entries_used: 0i64,
+                bytes_consumed: global_pos,
+                rem_bits: bb.avail,
+                decoded_count: 0i64
+            };
+        }
+        if ((take == 0i64) || (cpos == 0i64)) {
+            pass PrefixRunRes{
+                err: CmpStatus.ErrTruncatedInput,
+                entries_used: 0i64,
+                bytes_consumed: global_pos,
+                rem_bits: bb.avail,
+                decoded_count: 0i64
+            };
+        }
+    }
+
+    int64:di = 0i64;
+    while (di < num_syms) decreases (num_syms - di) {
+        bool:got_sym = false;
+        while (!got_sym) decreases (src.len + 2i64 - global_pos) {
+            int64:rem = src.len - global_pos;
+            int64:take = is (rem > chunk_size) : chunk_size : rem;
+            fixed uint8[]:chunk = src[global_pos...(global_pos + take)];
+            int64:cpos = 0i64;
+            BrotliSymRead:sr = raw brotli_decode_symbol(
+                @bb, chunk, @cpos, table[0i64...min_cap]
+            );
+            global_pos = global_pos + cpos;
+            if (sr.status == BrotliReadStatus.Ok) {
+                if ((di >= 0i64) && (di < out_syms.len)) {
+                    out_syms[di] = sr.value =>! uint16;
+                }
+                got_sym = true;
+            } else {
+                if (sr.status == BrotliReadStatus.ErrFailed) {
+                    pass PrefixRunRes{
+                        err: sr.err,
+                        entries_used: pr.meta.entries_used,
+                        bytes_consumed: global_pos,
+                        rem_bits: bb.avail,
+                        decoded_count: di
+                    };
+                }
+                if ((take == 0i64) || (cpos == 0i64)) {
+                    pass PrefixRunRes{
+                        err: CmpStatus.ErrTruncatedInput,
+                        entries_used: pr.meta.entries_used,
+                        bytes_consumed: global_pos,
+                        rem_bits: bb.avail,
+                        decoded_count: di
+                    };
+                }
+            }
+        }
+        di = di + 1i64;
+    }
+
+    discard(raw brotli_bit_release_bytes(@bb, @global_pos));
+    pass PrefixRunRes{
+        err: CmpStatus.Ok,
+        entries_used: pr.meta.entries_used,
+        bytes_consumed: global_pos,
+        rem_bits: bb.avail,
+        decoded_count: num_syms
+    };
+};
+
+#[derive(Copy)]
+struct:CtxMapRunRes = {
+    CmpStatus:err;
+    int64:bytes_consumed;
+    int64:rem_bits;
+};
+
+func:run_ctxmap_case_chunked = CtxMapRunRes(fixed uint8[]:src, int64:ntrees, int64:map_size,
+                                            int64:chunk_size, uint32[]:tree_table,
+                                            uint8[]:lens_scratch, uint8[]:cmap_out) never fails {
+    BrotliContextMapReader:cr = raw brotli_ctx_map_reader_init(ntrees, map_size);
+    BrotliBitBuf:bb = EMPTY_BROTLI_BITBUF;
+    int64:global_pos = 0i64;
+
+    while (true) decreases (src.len + 1i64 - global_pos) {
+        int64:rem = src.len - global_pos;
+        int64:take = is (rem > chunk_size) : chunk_size : rem;
+        fixed uint8[]:chunk = src[global_pos...(global_pos + take)];
+        int64:cpos = 0i64;
+        BrotliReadStatus:st = raw brotli_ctx_map_reader_step(
+            @cr, @bb, chunk, @cpos,
+            tree_table[0i64...BROTLI_CTX_MAP_ENOUGH],
+            lens_scratch[0i64...BROTLI_CTX_MAP_MAX_SYMS],
+            cmap_out[0i64...map_size]
+        );
+        global_pos = global_pos + cpos;
+        if (st == BrotliReadStatus.Ok) { break; }
+        if (st == BrotliReadStatus.ErrFailed) {
+            pass CtxMapRunRes{
+                err: cr.err,
+                bytes_consumed: global_pos,
+                rem_bits: bb.avail
+            };
+        }
+        if ((take == 0i64) || (cpos == 0i64)) {
+            pass CtxMapRunRes{
+                err: CmpStatus.ErrTruncatedInput,
+                bytes_consumed: global_pos,
+                rem_bits: bb.avail
+            };
+        }
+    }
+
+    discard(raw brotli_bit_release_bytes(@bb, @global_pos));
+    pass CtxMapRunRes{
+        err: CmpStatus.Ok,
+        bytes_consumed: global_pos,
+        rem_bits: bb.avail
+    };
+};
+
+func:dump_all_tables = int32(cstring:tables_path) never fails {
+    // 262,144 B literal context IDs + 704*20 = 14,080 B IAC + 26*8 = 208 B block count + 8 B dist ctx = 276,440 B
+    int64:total = 262144i64 + 14080i64 + 208i64 + 8i64;
+    buffer:out = buffer_new(total);
+    int64:off = 0i64;
+
+    int64:mode = 0i64;
+    while (mode < 4i64) decreases (4i64 - mode) {
+        int64:p1 = 0i64;
+        while (p1 < 256i64) decreases (256i64 - p1) {
+            int64:p2 = 0i64;
+            while (p2 < 256i64) decreases (256i64 - p2) {
+                out[off] = (raw brotli_literal_context_id(mode, p1 =>! uint8, p2 =>! uint8)) =>! uint8;
+                off = off + 1i64;
+                p2 = p2 + 1i64;
+            }
+            p1 = p1 + 1i64;
+        }
+        mode = mode + 1i64;
+    }
+
+    int64:cmd = 0i64;
+    while (cmd < BROTLI_IAC_SYMS) decreases (BROTLI_IAC_SYMS - cmd) {
+        BrotliIacEntry:e = raw brotli_lookup_iac(cmd);
+        uint32:dz = is (e.dist_code_zero) : 1u32 : 0u32;
+        if (!(raw write_u32_le(out[0i64...total], off, e.insert_base =>! uint32))) { pass 70i32; }
+        if (!(raw write_u32_le(out[0i64...total], off + 4i64, e.copy_base =>! uint32))) { pass 70i32; }
+        if (!(raw write_u32_le(out[0i64...total], off + 8i64, e.insert_extra =>! uint32))) { pass 70i32; }
+        if (!(raw write_u32_le(out[0i64...total], off + 12i64, e.copy_extra =>! uint32))) { pass 70i32; }
+        if (!(raw write_u32_le(out[0i64...total], off + 16i64, dz))) { pass 70i32; }
+        off = off + 20i64;
+        cmd = cmd + 1i64;
+    }
+
+    int64:bc = 0i64;
+    while (bc < BROTLI_BLOCK_COUNT_SYMS) decreases (BROTLI_BLOCK_COUNT_SYMS - bc) {
+        int64:bb_val = raw brotli_block_count_base(bc);
+        int64:be_val = raw brotli_block_count_extra(bc);
+        if (!(raw write_u32_le(out[0i64...total], off, bb_val =>! uint32))) { pass 71i32; }
+        if (!(raw write_u32_le(out[0i64...total], off + 4i64, be_val =>! uint32))) { pass 71i32; }
+        off = off + 8i64;
+        bc = bc + 1i64;
+    }
+
+    int64:cl = 0i64;
+    while (cl < 8i64) decreases (8i64 - cl) {
+        out[off] = (raw brotli_distance_context_id(cl)) =>! uint8;
+        off = off + 1i64;
+        cl = cl + 1i64;
+    }
+
+    uint8[]:view = out[0i64...off];
+    Result<NIL>:wr = write_file(tables_path, string_from_bytes(view.ptr, view.len));
+    if (wr.is_error) { pass 72i32; }
+    pass 0i32;
+};
+
+func:run_batch_cases = int32(cstring:in_path, cstring:out_path) never fails {
+    Result<string>:rd = read_file(in_path);
+    if (rd.is_error) { pass 80i32; }
+    int64:flen = rd.value.len;
+    buffer:in_buf = buffer_new(flen);
+    int64:bi = 0i64;
+    while (bi < flen) decreases (flen - bi) {
+        in_buf[bi] = rd.value.ptr[bi];
+        bi = bi + 1i64;
+    }
+    fixed uint8[]:blob = in_buf[0i64...flen];
+    if (blob.len < 4i64) { pass 81i32; }
+
+    int64:num_cases = raw read_u32_le(blob, 0i64);
+    int64:cursor = 4i64;
+    int64:out_cap = 1024i64;
+    int64:ci = 0i64;
+    while (ci < num_cases) decreases (num_cases - ci) {
+        if (cursor > blob.len - 16i64) { pass 82i32; }
+        int64:kind = raw read_u32_le(blob, cursor);
+        int64:p1 = raw read_u32_le(blob, cursor + 4i64);
+        int64:p2 = raw read_u32_le(blob, cursor + 8i64);
+        int64:slen = raw read_u32_le(blob, cursor + 12i64);
+        if ((slen < 0i64) || (cursor + 16i64 > blob.len - slen)) { pass 83i32; }
+        int64:extra_out = is (kind == 0i64) : (p2 * 2i64) : (is (kind == 1i64) : p2 : 0i64);
+        out_cap = out_cap + 24i64 + extra_out;
+        cursor = cursor + 16i64 + slen;
+        ci = ci + 1i64;
+    }
+
+    buffer:out_buf = buffer_new(out_cap);
+    int64:out_off = 0i64;
+
+    List<uint32>:tab_whole = raw alloc_u32_table(BROTLI_IAC_ENOUGH);
+    List<uint32>:tab_1b = raw alloc_u32_table(BROTLI_IAC_ENOUGH);
+    List<uint32>:tab_3b = raw alloc_u32_table(BROTLI_IAC_ENOUGH);
+    buffer:lens_scratch = buffer_new(BROTLI_IAC_SYMS);
+
+    cursor = 4i64;
+    ci = 0i64;
+    while (ci < num_cases) decreases (num_cases - ci) {
+        int64:kind = raw read_u32_le(blob, cursor);
+        int64:p1 = raw read_u32_le(blob, cursor + 4i64);
+        int64:p2 = raw read_u32_le(blob, cursor + 8i64);
+        int64:slen = raw read_u32_le(blob, cursor + 12i64);
+        cursor = cursor + 16i64;
+        fixed uint8[]:src = blob[cursor...(cursor + slen)];
+        cursor = cursor + slen;
+
+        if (kind == 0i64) {
+            // Prefix code + `p2` decoded symbols over alphabet `p1`.
+            int64:alpha = p1;
+            int64:nsyms = p2;
+            int64:sym_alloc = is (nsyms > 0i64) : nsyms : 1i64;
+            List<uint16>:syms_w = raw list_init::<uint16>(sym_alloc);
+            List<uint16>:syms_1 = raw list_init::<uint16>(sym_alloc);
+            List<uint16>:syms_3 = raw list_init::<uint16>(sym_alloc);
+            int64:si = 0i64;
+            while (si < sym_alloc) decreases (sym_alloc - si) {
+                drop list_push(@syms_w, 0u16);
+                drop list_push(@syms_1, 0u16);
+                drop list_push(@syms_3, 0u16);
+                si = si + 1i64;
+            }
+
+            PrefixRunRes:rw = raw run_prefix_case_chunked(
+                src, alpha, nsyms, 1048576i64,
+                lens_scratch[0i64...BROTLI_IAC_SYMS],
+                tab_whole[0i64...BROTLI_IAC_ENOUGH],
+                syms_w[0i64...sym_alloc]
+            );
+            PrefixRunRes:r1 = raw run_prefix_case_chunked(
+                src, alpha, nsyms, 1i64,
+                lens_scratch[0i64...BROTLI_IAC_SYMS],
+                tab_1b[0i64...BROTLI_IAC_ENOUGH],
+                syms_1[0i64...sym_alloc]
+            );
+            PrefixRunRes:r3 = raw run_prefix_case_chunked(
+                src, alpha, nsyms, 3i64,
+                lens_scratch[0i64...BROTLI_IAC_SYMS],
+                tab_3b[0i64...BROTLI_IAC_ENOUGH],
+                syms_3[0i64...sym_alloc]
+            );
+
+            uint8:parity = 1u8;
+            if ((rw.err != r1.err) || (rw.err != r3.err)) { parity = 0u8; }
+            if (rw.err == CmpStatus.Ok) {
+                if ((rw.entries_used != r1.entries_used) || (rw.entries_used != r3.entries_used)
+                    || (rw.bytes_consumed != r1.bytes_consumed) || (rw.bytes_consumed != r3.bytes_consumed)
+                    || (rw.rem_bits != r1.rem_bits) || (rw.rem_bits != r3.rem_bits)) {
+                    parity = 0u8;
+                }
+                int64:k = 0i64;
+                while (k < nsyms) decreases (nsyms - k) {
+                    if ((syms_w[k] != syms_1[k]) || (syms_w[k] != syms_3[k])) { parity = 0u8; }
+                    k = k + 1i64;
+                }
+            }
+
+            int64:emit_syms = is (rw.err == CmpStatus.Ok) : nsyms : 0i64;
+            out_buf[out_off] = raw classify_err(rw.err);
+            out_buf[out_off + 1i64] = parity;
+            out_buf[out_off + 2i64] = rw.rem_bits =>! uint8;
+            out_buf[out_off + 3i64] = 0u8;
+            if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 4i64, rw.entries_used =>! uint32))) {
+                pass 84i32;
+            }
+            if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 8i64, rw.bytes_consumed =>! uint32))) {
+                pass 84i32;
+            }
+            if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 12i64, emit_syms =>! uint32))) {
+                pass 84i32;
+            }
+            out_off = out_off + 16i64;
+            int64:k = 0i64;
+            while (k < emit_syms) decreases (emit_syms - k) {
+                uint16:sv = syms_w[k];
+                out_buf[out_off] = (sv & 0FFhexu16) =>! uint8;
+                out_buf[out_off + 1i64] = ((sv >> 8u16) & 0FFhexu16) =>! uint8;
+                out_off = out_off + 2i64;
+                k = k + 1i64;
+            }
+        } else {
+            if (kind == 1i64) {
+                // Context map over `ntrees = p1`, `map_size = p2`.
+                int64:nt = p1;
+                int64:msize = p2;
+                int64:cm_alloc = is (msize > 0i64) : msize : 1i64;
+                buffer:cm_w = buffer_new(cm_alloc);
+                buffer:cm_1 = buffer_new(cm_alloc);
+                buffer:cm_3 = buffer_new(cm_alloc);
+
+                CtxMapRunRes:cw = raw run_ctxmap_case_chunked(
+                    src, nt, msize, 1048576i64,
+                    tab_whole[0i64...BROTLI_IAC_ENOUGH],
+                    lens_scratch[0i64...BROTLI_IAC_SYMS],
+                    cm_w[0i64...cm_alloc]
+                );
+                CtxMapRunRes:c1 = raw run_ctxmap_case_chunked(
+                    src, nt, msize, 1i64,
+                    tab_1b[0i64...BROTLI_IAC_ENOUGH],
+                    lens_scratch[0i64...BROTLI_IAC_SYMS],
+                    cm_1[0i64...cm_alloc]
+                );
+                CtxMapRunRes:c3 = raw run_ctxmap_case_chunked(
+                    src, nt, msize, 3i64,
+                    tab_3b[0i64...BROTLI_IAC_ENOUGH],
+                    lens_scratch[0i64...BROTLI_IAC_SYMS],
+                    cm_3[0i64...cm_alloc]
+                );
+
+                uint8:parity = 1u8;
+                if ((cw.err != c1.err) || (cw.err != c3.err)) { parity = 0u8; }
+                if (cw.err == CmpStatus.Ok) {
+                    if ((cw.bytes_consumed != c1.bytes_consumed)
+                        || (cw.bytes_consumed != c3.bytes_consumed)
+                        || (cw.rem_bits != c1.rem_bits)
+                        || (cw.rem_bits != c3.rem_bits)) {
+                        parity = 0u8;
+                    }
+                    int64:k = 0i64;
+                    while (k < msize) decreases (msize - k) {
+                        if ((cm_w[k] != cm_1[k]) || (cm_w[k] != cm_3[k])) { parity = 0u8; }
+                        k = k + 1i64;
+                    }
+                }
+
+                int64:emit_bytes = is (cw.err == CmpStatus.Ok) : msize : 0i64;
+                out_buf[out_off] = raw classify_err(cw.err);
+                out_buf[out_off + 1i64] = parity;
+                out_buf[out_off + 2i64] = cw.rem_bits =>! uint8;
+                out_buf[out_off + 3i64] = 0u8;
+                if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 4i64, 0u32))) { pass 85i32; }
+                if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 8i64, cw.bytes_consumed =>! uint32))) {
+                    pass 85i32;
+                }
+                if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 12i64, emit_bytes =>! uint32))) {
+                    pass 85i32;
+                }
+                out_off = out_off + 16i64;
+                int64:k = 0i64;
+                while (k < emit_bytes) decreases (emit_bytes - k) {
+                    out_buf[out_off + k] = cm_w[k];
+                    k = k + 1i64;
+                }
+                out_off = out_off + emit_bytes;
+            } else {
+                // kind == 2: Direct Kraft-32768 & 2-level ENOUGH table build from raw `src` lengths over `p1`.
+                int64:alpha = p1;
+                CmpStatus:vst = raw brotli_validate_kraft_32768(src);
+                int64:min_cap = raw brotli_enough_for_alphabet(alpha);
+                int64:tcap = is (min_cap > 0i64) : min_cap : BROTLI_ROOT_SIZE;
+                BrotliPrefixMeta:bm = raw brotli_build_prefix_table(
+                    src, alpha, tab_whole[0i64...tcap]
+                );
+                uint8:parity = is (vst == bm.status) : 1u8 : 0u8;
+                out_buf[out_off] = raw classify_err(bm.status);
+                out_buf[out_off + 1i64] = parity;
+                out_buf[out_off + 2i64] = 0u8;
+                out_buf[out_off + 3i64] = 0u8;
+                if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 4i64, bm.entries_used =>! uint32))) {
+                    pass 86i32;
+                }
+                if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 8i64, 0u32))) { pass 86i32; }
+                if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 12i64, 0u32))) { pass 86i32; }
+                out_off = out_off + 16i64;
+            }
+        }
+        ci = ci + 1i64;
+    }
+
+    uint8[]:final_view = out_buf[0i64...out_off];
+    Result<NIL>:wr = write_file(out_path, string_from_bytes(final_view.ptr, final_view.len));
+    if (wr.is_error) { pass 87i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 90i32; }
+    int32:rc = raw self_unit_tests();
+    if (rc != 0i32) { exit rc; }
+    if (argv.len >= 4i64) {
+        rc = raw dump_all_tables(argv[3i64]);
+        if (rc != 0i32) { exit rc; }
+    }
+    if (argv.len >= 3i64) {
+        rc = raw run_batch_cases(argv[1i64], argv[2i64]);
+        if (rc != 0i32) { exit rc; }
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
