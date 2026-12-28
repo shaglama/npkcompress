@@ -1,0 +1,44 @@
+mod:errors;
+
+// The first error stays on the stream until reset. Ok accompanies all three
+// non-error StepStatus values, including requests for more input or space.
+#[derive(Copy)]
+pub enum:CmpStatus = {
+    Ok;
+    ErrInvalidStream;
+    ErrInvalidFlush;
+    ErrUnsupportedCodec;
+    ErrTruncatedInput;
+    ErrInputLimitExceeded;
+    ErrOutputLimitExceeded;
+    ErrWindowLimitExceeded;
+    ErrHeaderLimitExceeded;
+    ErrMemberLimitExceeded;
+    ErrTickBudgetExceeded;
+    ErrCompressionBombDetected;
+    ErrDictionaryRequired;
+    ErrChecksumMismatch;
+    ErrContentSizeMismatch;
+
+    ErrInvalidHeader;
+    ErrInvalidBlockType;
+    ErrInvalidStoredLength;
+    ErrOversubscribedTree;
+    ErrIncompleteTree;
+    ErrRepeatWithNoPrevCodeLen;
+    ErrCodeLengthOverrun;
+    ErrMissingEndOfBlock;
+    ErrInvalidDeflateSymbol;
+    ErrDistanceInLiteralOnlyBlock;
+    ErrDistanceBeforeWindowStart;
+
+    ErrLzwCodeOutOfRange;
+    ErrUnsupportedBrotliWindow;
+    ErrInvalidBrotliContextMap;
+    ErrInvalidBrotliTransform;
+    ErrCorruptedBackwardBitstream;
+    ErrInvalidFseTable;
+    ErrZeroZstdRepeatOffset;
+    ErrBlockSizeExceeded;
+    ErrInvalidLz4Offset;
+};

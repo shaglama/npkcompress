@@ -1,0 +1,10 @@
+mod:handles;
+
+// IDs are local to one session. Zero is always invalid.
+#[derive(Copy)] pub struct:StreamId = { int64:i; };
+#[derive(Copy)] pub struct:DictId   = { int64:i; };
+#[derive(Copy)] pub struct:RingId   = { int64:i; };
+
+pub fixed StreamId:NO_STREAM = StreamId{ i: 0i64 };
+pub fixed DictId:NO_DICT     = DictId{ i: 0i64 };
+pub fixed RingId:NO_RING     = RingId{ i: 0i64 };

@@ -1,0 +1,240 @@
+mod:cmp_session;
+
+pub use "../contracts/handles.npk".*;
+pub use "../contracts/stream_types.npk".*;
+
+// Bound metadata independently of the byte quota, including empty streams.
+// A stream's low slot index is reused, but its positive ID never repeats.
+pub fixed int64:CMP_MAX_STREAMS = 64i64;
+pub fixed int64:CMP_MAX_DICTS = 64i64;
+fixed int64:MAX_COUNT = 9223372036854775807i64;
+fixed int64:MAX_RATIO = 1048576i64;
+fixed int64:MAX_BUFFER_BYTES = 140737488355328i64;  // Nitpick heap limit (2^47)
+
+// Keep the codec's plain state separate from the buffers it borrows.
+#[derive(Copy)]
+pub struct:CmpStream = {
+    StreamId:id;
+    bool:active;
+    CodecKind:kind;
+    int32:level;            // -1 for a decoder
+    DictId:dict;
+    CmpStatus:err;
+    int64:total_in;
+    int64:total_out;
+    int64:window_used;      // high-water mark since reset
+};
+
+pub struct:CmpDictionary = {
+    CodecKind:kind;
+    buffer:data;
+};
+
+pub struct:CompressSession = {
+    sealed CompressLimits:lim;
+    sealed int64:reserved_bytes;
+    sealed List<CmpDictionary>:dicts;
+    // Codecs borrow a state and its window in one call. Only the session
+    // may resize these parallel lists or replace a buffer.
+    List<CmpStream>:streams;
+    List<buffer>:windows;
+};
+
+pub func:cmp_session_new = CompressSession(CompressLimits:lim) never fails {
+    CompressLimits:bounds = lim;
+    if (bounds.max_expansion_ratio > MAX_RATIO) { bounds.max_expansion_ratio = MAX_RATIO; }
+    pass CompressSession{
+        lim: bounds, reserved_bytes: 0i64,
+        dicts: raw list_init::<CmpDictionary>(1i64),
+        streams: raw list_init::<CmpStream>(1i64),
+        windows: raw list_init::<buffer>(1i64)
+    };
+};
+
+func:valid_limits = bool(CompressLimits:lim) pure never fails {
+    pass ((lim.max_output_bytes >= 0i64) && (lim.max_window_bytes >= 0i64) &&
+          (lim.max_expansion_ratio >= 0i64) && (lim.max_members > 0i64) &&
+          (lim.max_header_bytes >= 0i64) && (lim.max_ticks >= 0i64));
+};
+
+// Dictionaries are immutable and live as long as the session.
+pub func:cmp_dict_load = DictId(CompressSession->:s, CodecKind:kind, fixed uint8[]:bytes) never fails {
+    if (!(raw valid_limits(s.lim)) || (s.dicts.count >= CMP_MAX_DICTS)) { pass NO_DICT; }
+    if ((kind != CodecKind.Zlib) && (kind != CodecKind.Zstd) && (kind != CodecKind.DeflateRaw)) {
+        pass NO_DICT;
+    }
+    if ((bytes.len == 0i64) || (bytes.len > s.lim.max_window_bytes - s.reserved_bytes)) {
+        pass NO_DICT;
+    }
+    buffer:data = buffer_new(bytes.len);
+    int64:i = 0i64;
+    while (i < bytes.len) decreases (bytes.len - i) {
+        data[i] = bytes[i];
+        i = i + 1i64;
+    }
+    CmpDictionary:d = CmpDictionary{ kind: kind, data: move(data) };
+    drop list_push(@s.dicts, move(d));
+    s.reserved_bytes = s.reserved_bytes + bytes.len;
+    pass DictId{ i: s.dicts.count };
+};
+
+pub func:cmp_stream_index = int64(CompressSession->:s, StreamId:id) never fails {
+    if (id.i <= 0i64) { pass -1i64; }
+    int64:i = (id.i - 1i64) % CMP_MAX_STREAMS;
+    if (i >= s.streams.count) { pass -1i64; }
+    if ((!s.streams[i].active) || (s.streams[i].id.i != id.i)) { pass -1i64; }
+    pass i;
+};
+
+func:fresh_stream = CmpStream(StreamId:id, CodecKind:kind, int32:level, DictId:dict) pure never fails {
+    pass CmpStream{ id: id, active: true, kind: kind, level: level, dict: dict,
+                    err: CmpStatus.Ok, total_in: 0i64, total_out: 0i64, window_used: 0i64 };
+};
+
+func:open_stream = StreamId(CompressSession->:s, CodecKind:kind, int32:level, DictId:dict) never fails {
+    if (!(raw valid_limits(s.lim))) { pass NO_STREAM; }
+    if ((dict.i < 0i64) || (dict.i > s.dicts.count)) { pass NO_STREAM; }
+    if ((dict.i > 0i64) && (s.dicts[dict.i - 1i64].kind != kind)) { pass NO_STREAM; }
+
+    int64:i = 0i64;
+    while (i < s.streams.count) decreases (s.streams.count - i) {
+        int64:prev = s.streams[i].id.i;
+        if ((!s.streams[i].active) && (prev <= MAX_COUNT - CMP_MAX_STREAMS)) {
+            StreamId:next_id = StreamId{ i: prev + CMP_MAX_STREAMS };
+            s.streams[i] = raw fresh_stream(next_id, kind, level, dict);
+            pass next_id;
+        }
+        i = i + 1i64;
+    }
+    if (i >= CMP_MAX_STREAMS) { pass NO_STREAM; }
+    StreamId:id = StreamId{ i: i + 1i64 };
+    drop list_push(@s.streams, raw fresh_stream(id, kind, level, dict));
+    drop list_push(@s.windows, buffer_new(0i64));
+    pass id;
+};
+
+pub func:cmp_open_decoder = StreamId(CompressSession->:s, CodecKind:kind, DictId:dict) never fails {
+    // LZ4 blocks use the contiguous API. TIFF LZW is deferred.
+    if ((kind == CodecKind.Lz4Block) || (kind == CodecKind.LzwTiff)) { pass NO_STREAM; }
+    pass (raw open_stream(s, kind, -1i32, dict));
+};
+
+pub func:cmp_open_encoder = StreamId(CompressSession->:s, CodecKind:kind, int32:level, DictId:dict) never fails {
+    if ((level < 0i32) || (level > 9i32)) { pass NO_STREAM; }
+    if ((kind == CodecKind.DeflateRaw) || (kind == CodecKind.Zlib) || (kind == CodecKind.Gzip) ||
+        ((kind == CodecKind.Zstd) && (level >= 1i32)) ||
+        ((kind == CodecKind.Lz4Frame) && (level == 0i32))) {
+        pass (raw open_stream(s, kind, level, dict));
+    }
+    pass NO_STREAM;
+};
+
+// Called after validating a frame header, before any writes. A reset stream
+// can reuse its allocation. Never grow a live history by discarding it.
+pub func:cmp_reserve_window = RingId(CompressSession->:s, StreamId:id, int64:size) never fails {
+    int64:i = raw cmp_stream_index(s, id);
+    if ((i < 0i64) || (size <= 0i64) || (size > MAX_BUFFER_BYTES)) { pass NO_RING; }
+    int64:allocated = s.windows[i].len;
+    if (size > allocated) {
+        if (s.streams[i].window_used != 0i64) { pass NO_RING; }
+        int64:other = s.reserved_bytes - allocated;
+        if (size > s.lim.max_window_bytes - other) { pass NO_RING; }
+        // Drop the old allocation first, so growth also respects peak quota.
+        if (allocated > 0i64) { s.windows[i] = buffer_new(0i64); }
+        s.windows[i] = buffer_new(size);
+        s.reserved_bytes = other + size;
+    }
+    pass RingId{ i: id.i };
+};
+
+pub func:cmp_reset = NIL(CompressSession->:s, StreamId:id) never fails {
+    int64:i = raw cmp_stream_index(s, id);
+    if (i < 0i64) { pass NIL; }
+    CmpStream:st = s.streams[i];
+    if (st.window_used > 0i64) {
+        uint8[]:used = s.windows[i][0i64...st.window_used];
+        discard(memset(used.ptr, 0i64, used.len));
+    }
+    s.streams[i] = raw fresh_stream(id, st.kind, st.level, st.dict);
+    pass NIL;
+};
+
+pub func:cmp_close = NIL(CompressSession->:s, StreamId:id) never fails {
+    int64:i = raw cmp_stream_index(s, id);
+    if (i < 0i64) { pass NIL; }
+    s.reserved_bytes = s.reserved_bytes - s.windows[i].len;
+    s.windows[i] = buffer_new(0i64);
+    s.streams[i].active = false;
+    pass NIL;
+};
+
+pub func:cmp_tick_budget = TickBudget(CompressLimits:lim) pure never fails {
+    pass TickBudget{ enabled: lim.max_ticks != 0i64, remaining: lim.max_ticks };
+};
+
+// Called before consuming input, emitting a literal/match, or building table
+// entries. Commit all counters together. A refused operation spends nothing.
+func:check_work = CmpStatus(CmpStream:st, CompressLimits:lim, TickBudget:ticks,
+                            int64:consumed, int64:produced, int64:entries) pure never fails {
+    if (st.err != CmpStatus.Ok) { pass st.err; }
+    if ((consumed < 0i64) || (consumed > MAX_COUNT - st.total_in)) {
+        pass CmpStatus.ErrInputLimitExceeded;
+    }
+    if ((produced < 0i64) || (produced > lim.max_output_bytes - st.total_out)) {
+        pass CmpStatus.ErrOutputLimitExceeded;
+    }
+    int64:next_out = st.total_out + produced;
+    int64:ratio = lim.max_expansion_ratio;
+    if ((ratio > 0i64) && (next_out >= 65536i64)) {
+        // out > (in + 1) * ratio, without overflowing either addition or product.
+        if ((next_out - 1i64) / ratio > st.total_in + consumed) {
+            pass CmpStatus.ErrCompressionBombDetected;
+        }
+    }
+    if (entries < 0i64) { pass CmpStatus.ErrTickBudgetExceeded; }
+    if (ticks.enabled) {
+        if (consumed > ticks.remaining) { pass CmpStatus.ErrTickBudgetExceeded; }
+        int64:left = ticks.remaining - consumed;
+        if ((produced > left) || (entries > left - produced)) { pass CmpStatus.ErrTickBudgetExceeded; }
+    }
+    pass CmpStatus.Ok;
+};
+
+pub func:cmp_advance = CmpStatus(CmpStream->:st, CompressLimits:lim, TickBudget->:ticks,
+                                 int64:consumed, int64:produced, int64:entries) never fails {
+    st.err = raw check_work(<-st, lim, <-ticks, consumed, produced, entries);
+    if (st.err != CmpStatus.Ok) { pass st.err; }
+    st.total_in = st.total_in + consumed;
+    st.total_out = st.total_out + produced;
+    if (ticks.enabled) { ticks.remaining = ticks.remaining - consumed - produced - entries; }
+    pass CmpStatus.Ok;
+};
+
+// The session handles invalid IDs, sticky failures and empty feeds. Codec
+// dispatch belongs to WP-24. Until then, refuse work that needs a codec
+// without consuming input, writing bytes or claiming a completed stream.
+pub func:cmp_step = StepOutcome(CompressSession->:s, StreamId:id, fixed uint8[]:src,
+                                uint8[]:dst, FlushMode:flush) never fails {
+    int64:i = raw cmp_stream_index(s, id);
+    if (i < 0i64) {
+        pass StepOutcome{ status: StepStatus.ErrFailed, err: CmpStatus.ErrInvalidStream,
+                          bytes_read: 0i64, bytes_written: 0i64, total_in: 0i64, total_out: 0i64 };
+    }
+    CmpStream:st = s.streams[i];
+    StepStatus:status = StepStatus.NeedsMoreInput;
+    if (st.err == CmpStatus.Ok) {
+        if ((st.level < 0i32) && (flush == FlushMode.SyncFlush)) {
+            st.err = CmpStatus.ErrInvalidFlush;
+        } else if ((st.level < 0i32) && (src.len == 0i64) && (flush == FlushMode.Finish)) {
+            st.err = CmpStatus.ErrTruncatedInput;
+        } else if (dst.len == 0i64) {
+            status = StepStatus.HasMoreOutput;
+        } else if ((src.len > 0i64) || (flush != FlushMode.NoFlush)) {
+            st.err = CmpStatus.ErrUnsupportedCodec;
+        }
+        s.streams[i].err = st.err;
+    }
+    if (st.err != CmpStatus.Ok) { status = StepStatus.ErrFailed; }
+    pass StepOutcome{ status: status, err: st.err, bytes_read: 0i64, bytes_written: 0i64,
+                      total_in: st.total_in, total_out: st.total_out };
+};

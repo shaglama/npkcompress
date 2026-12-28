@@ -1,38 +1,11 @@
 // Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkcompress (shaglama/npkcompress).
 mod:npkcompress_seed;
 
+pub use "../session/cmp_session.npk".*;
+
 pub fixed int64:DEFLATE_ENOUGH_LENS  = 852i64;
 pub fixed int64:DEFLATE_ENOUGH_DISTS = 592i64;
 pub fixed int64:BROTLI_STATIC_DICT_BYTES = 122784i64;
-
-#[derive(Copy)] pub struct:StreamId = { int64:i; };
-#[derive(Copy)] pub struct:DictId   = { int64:i; };
-
-pub fixed StreamId:NO_STREAM = StreamId{ i: 0i64 };
-pub fixed DictId:NO_DICT     = DictId{ i: 0i64 };
-
-#[derive(Copy)]
-pub enum:CodecKind = {
-    DeflateRaw;
-    Zlib;
-    Gzip;
-    LzwGif;
-    LzwTiff;
-    Brotli;
-    Zstd;
-    Lz4Block;
-    Lz4Frame;
-};
-
-#[derive(Copy)]
-pub struct:CompressLimits = {
-    int64:max_output_bytes;
-    int64:max_window_bytes;
-    int64:max_expansion_ratio;
-    int64:max_members;
-    int64:max_header_bytes;
-    int64:max_ticks;
-};
 
 // RFC 1950 §2.2 zlib 2-byte header validator: CM == 8, CINFO <= 7 (<= 32 KiB window), (CMF*256 + FLG) % 31 == 0.
 pub func:zlib_header_valid = bool(uint8:cmf, uint8:flg) pure never fails {
@@ -151,6 +124,17 @@ pub func:nikos_proof_harness = int32() never fails {
 
 func:main = int32(cstring[]:argv) {
     if (argv.len < 0i64) { exit 2i32; }
+    // Runtime smoke test of the real arena. Keep the Phase-0 proof entry
+    // independent of the allocator and its original counts reproducible.
+    CompressLimits:lim = CompressLimits{ max_output_bytes: 1024i64, max_window_bytes: 32768i64,
+        max_expansion_ratio: 0i64, max_members: 1i64, max_header_bytes: 32i64, max_ticks: 0i64 };
+    CompressSession:s = raw cmp_session_new(lim);
+    StreamId:id = raw cmp_open_decoder(@s, CodecKind.Zlib, NO_DICT);
+    if (id.i == NO_STREAM.i) { exit 9i32; }
+    RingId:ring = raw cmp_reserve_window(@s, id, 32768i64);
+    if (ring.i == NO_RING.i) { exit 10i32; }
+    drop cmp_close(@s, id);
+    if (s.reserved_bytes != 0i64) { exit 11i32; }
     exit (raw nikos_proof_harness());
 };
 

@@ -1,0 +1,61 @@
+mod:stream_types;
+
+pub use "./errors.npk".*;
+
+#[derive(Copy)]
+pub enum:CodecKind = {
+    DeflateRaw;
+    Zlib;
+    Gzip;
+    LzwGif;
+    LzwTiff;
+    Brotli;
+    Zstd;
+    Lz4Block;
+    Lz4Frame;
+};
+
+#[derive(Copy)]
+pub struct:CompressLimits = {
+    int64:max_output_bytes;
+    int64:max_window_bytes;
+    int64:max_expansion_ratio;
+    int64:max_members;
+    int64:max_header_bytes;
+    int64:max_ticks;
+};
+
+#[derive(Copy)]
+pub enum:FlushMode = { NoFlush; SyncFlush; Finish; };
+
+#[derive(Copy)]
+pub enum:StepStatus = { NeedsMoreInput; HasMoreOutput; StreamDone; ErrFailed; };
+
+#[derive(Copy)]
+pub struct:StepOutcome = {
+    StepStatus:status;
+    CmpStatus:err;
+    int64:bytes_read;
+    int64:bytes_written;
+    int64:total_in;
+    int64:total_out;
+};
+
+// The budget starts afresh for each step. Zero max_ticks disables charging.
+#[derive(Copy)]
+pub struct:TickBudget = {
+    bool:enabled;
+    int64:remaining;
+};
+
+// Only lengths survive the call that supplied the optional header fields.
+#[derive(Copy)]
+pub struct:GzipHeaderMeta = {
+    uint8:flags;
+    uint32:mtime;
+    uint8:xfl;
+    uint8:os;
+    int64:extra_len;
+    int64:name_len;
+    int64:comment_len;
+};
