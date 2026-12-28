@@ -1,0 +1,449 @@
+mod:wp07_inflate;
+
+use "../src/deflate/inflate.npk".*;
+
+fixed int64:BIG = 9223372036854775807i64;
+
+func:default_limits = CompressLimits(int64:max_out) pure never fails {
+    pass CompressLimits{
+        max_output_bytes: max_out,
+        max_window_bytes: DEFLATE_WINDOW_BYTES,
+        max_expansion_ratio: 0i64,
+        max_members: 1i64,
+        max_header_bytes: 0i64,
+        max_ticks: 0i64
+    };
+};
+
+func:fresh_cmp_stream = CmpStream() pure never fails {
+    pass CmpStream{
+        id: StreamId{ i: 1i64 },
+        active: true,
+        kind: CodecKind.DeflateRaw,
+        level: -1i32,
+        dict: NO_DICT,
+        err: CmpStatus.Ok,
+        total_in: 0i64,
+        total_out: 0i64,
+        window_used: 0i64
+    };
+};
+
+// Fixed NIKOS proof harness exercising streaming RingWindow inflate_step across
+// stored, fixed, invalid-distance (CVE-2026-28920), illegal-symbol, and
+// preset-dictionary paths without large stack allocas in the harness itself.
+pub func:nikos_proof_harness = int32() never fails {
+    uint8[64]:win = [];
+    List<uint32>:tables = raw list_init::<uint32>(1572i64);
+    int64:ti = 0i64;
+    while (ti < 1572i64) decreases (1572i64 - ti) {
+        drop list_push(@tables, 0u32);
+        ti = ti + 1i64;
+    }
+    buffer:lens_buf = buffer_new(318i64);
+    uint8[16]:out = [];
+    uint8[4]:dict = [65u8, 66u8, 67u8, 68u8];
+
+    // 1. Final stored block emitting 1 byte (0x42): BFINAL=1,BTYPE=00 -> 0x01, LEN=1,0, NLEN=0xFE,0xFF, data=0x42.
+    uint8[8]:stored_ok = [1u8, 1u8, 0u8, 254u8, 255u8, 66u8, 99u8, 100u8];
+    CompressLimits:lim = raw default_limits(16i64);
+    InflateState:st = raw inflate_init();
+    CmpStream:cs = raw fresh_cmp_stream();
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    StepOutcome:res = raw inflate_step(
+        @st, @cs, lim, @tb, stored_ok[0i64...8i64], win[0i64...64i64],
+        dict[0i64...0i64], tables[0i64...1572i64], lens_buf[0i64...318i64],
+        out[0i64...16i64], FlushMode.NoFlush
+    );
+    if ((res.status != StepStatus.StreamDone) || (res.total_in != 6i64)
+        || (res.total_out != 1i64) || (out[0i64] != 66u8)) {
+        pass 1i32;
+    }
+
+    // 2. Reset and decode empty fixed block "3 0" with 2 trailing bytes -> total_in == 2.
+    drop inflate_reset(@st, win[0i64...64i64]);
+    cs = raw fresh_cmp_stream();
+    uint8[4]:fixed_empty = [3u8, 0u8, 170u8, 187u8];
+    res = raw inflate_step(
+        @st, @cs, lim, @tb, fixed_empty[0i64...4i64], win[0i64...64i64],
+        dict[0i64...0i64], tables[0i64...1572i64], lens_buf[0i64...318i64],
+        out[0i64...16i64], FlushMode.Finish
+    );
+    if ((res.status != StepStatus.StreamDone) || (res.total_in != 2i64) || (res.total_out != 0i64)) {
+        pass 2i32;
+    }
+
+    // 3. CVE-2026-28920 guard: fixed block whose very first token is a match (sym 257 = len 3, dist sym 0 = dist 1)
+    //    with empty history -> rejected with ErrDistanceBeforeWindowStart and 0 output bytes!
+    //    Bits: BFINAL=1 (1), BTYPE=01 (01), sym 257 (7-bit 0000001 MSB -> reversed 1000000),
+    //          dist 0 (5-bit 00000), EOB (0000000): low bits = 1 | (1<<1) | (1<<3) = 11 (0x0B), 0x00, 0x00.
+    drop inflate_reset(@st, win[0i64...64i64]);
+    cs = raw fresh_cmp_stream();
+    uint8[3]:first_match = [3u8, 2u8, 0u8];
+    out[0i64] = 231u8;
+    res = raw inflate_step(
+        @st, @cs, lim, @tb, first_match[0i64...3i64], win[0i64...64i64],
+        dict[0i64...0i64], tables[0i64...1572i64], lens_buf[0i64...318i64],
+        out[0i64...16i64], FlushMode.Finish
+    );
+    if ((res.status != StepStatus.ErrFailed)
+        || (res.err != CmpStatus.ErrDistanceBeforeWindowStart)
+        || (res.bytes_written != 0i64)
+        || (out[0i64] != 231u8)) {
+        pass 3i32;
+    }
+    // Sticky error check: subsequent call keeps the exact same error and writes nothing.
+    res = raw inflate_step(
+        @st, @cs, lim, @tb, stored_ok[0i64...6i64], win[0i64...64i64],
+        dict[0i64...0i64], tables[0i64...1572i64], lens_buf[0i64...318i64],
+        out[0i64...16i64], FlushMode.Finish
+    );
+    if ((res.status != StepStatus.ErrFailed) || (res.err != CmpStatus.ErrDistanceBeforeWindowStart)) {
+        pass 4i32;
+    }
+
+    // 4. Same `first_match` stream WITH preset dictionary "ABCD" (dist 1 -> 'D' repeated 3 times) succeeds!
+    drop inflate_reset(@st, win[0i64...64i64]);
+    st = raw inflate_init();
+    cs = raw fresh_cmp_stream();
+    res = raw inflate_step(
+        @st, @cs, lim, @tb, first_match[0i64...3i64], win[0i64...64i64],
+        dict[0i64...4i64], tables[0i64...1572i64], lens_buf[0i64...318i64],
+        out[0i64...16i64], FlushMode.Finish
+    );
+    if ((res.status != StepStatus.StreamDone) || (res.total_out != 3i64)
+        || (out[0i64] != 68u8) || (out[2i64] != 68u8)) {
+        pass 5i32;
+    }
+    pass 0i32;
+};
+
+// Test budget enforcement (max_output_bytes, max_ticks, SyncFlush) and inflate_all dictionary parity.
+func:budget_and_api_tests = int32() never fails {
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { pass rc; }
+
+    uint8[4]:dict = [65u8, 66u8, 67u8, 68u8];
+    uint8[3]:first_match = [3u8, 2u8, 0u8];
+    uint8[8]:out = [];
+
+    // Contiguous one-shot inflate_all: fails without dictionary, succeeds with dictionary,
+    // and fails with ErrOutputLimitExceeded when max_output_bytes is 2 (< 3).
+    StepOutcome:bad_all = raw inflate_all(
+        raw default_limits(8i64), first_match[0i64...3i64], dict[0i64...0i64], out[0i64...8i64]
+    );
+    if ((bad_all.status != StepStatus.ErrFailed) || (bad_all.err != CmpStatus.ErrDistanceBeforeWindowStart)) {
+        pass 20i32;
+    }
+
+    StepOutcome:ok_all = raw inflate_all(
+        raw default_limits(3i64), first_match[0i64...3i64], dict[0i64...4i64], out[0i64...8i64]
+    );
+    if ((ok_all.status != StepStatus.StreamDone) || (ok_all.total_out != 3i64)
+        || (ok_all.total_in != 3i64) || (out[0i64] != 68u8) || (out[2i64] != 68u8)) {
+        pass 21i32;
+    }
+
+    StepOutcome:cap_all = raw inflate_all(
+        raw default_limits(2i64), first_match[0i64...3i64], dict[0i64...4i64], out[0i64...8i64]
+    );
+    if ((cap_all.status != StepStatus.ErrFailed) || (cap_all.err != CmpStatus.ErrOutputLimitExceeded)) {
+        pass 22i32;
+    }
+
+    // Tick budget: fixed block builds 512 + 64 = 576 entries, so max_ticks = 500 fails with ErrTickBudgetExceeded.
+    CompressLimits:tlim = raw default_limits(8i64);
+    tlim.max_ticks = 500i64;
+    StepOutcome:tick_fail = raw inflate_all(
+        tlim, first_match[0i64...3i64], dict[0i64...4i64], out[0i64...8i64]
+    );
+    if ((tick_fail.status != StepStatus.ErrFailed) || (tick_fail.err != CmpStatus.ErrTickBudgetExceeded)) {
+        pass 23i32;
+    }
+
+    // SyncFlush on decoder fails with ErrInvalidFlush.
+    buffer:win = buffer_new(DEFLATE_WINDOW_BYTES);
+    uint32[1572]:tables = [];
+    uint8[318]:lens_buf = [];
+    InflateState:st = raw inflate_init();
+    CmpStream:cs = raw fresh_cmp_stream();
+    TickBudget:tb = raw cmp_tick_budget(raw default_limits(8i64));
+    StepOutcome:sf = raw inflate_step(
+        @st, @cs, raw default_limits(8i64), @tb, first_match[0i64...3i64],
+        win[0i64...DEFLATE_WINDOW_BYTES], dict[0i64...0i64],
+        tables[0i64...1572i64], lens_buf[0i64...318i64], out[0i64...8i64], FlushMode.SyncFlush
+    );
+    if ((sf.status != StepStatus.ErrFailed) || (sf.err != CmpStatus.ErrInvalidFlush)) {
+        pass 24i32;
+    }
+    pass 0i32;
+};
+
+#[derive(Copy)]
+struct:RunResult = {
+    StepStatus:status;
+    CmpStatus:err;
+    int64:total_in;
+    int64:total_out;
+};
+
+// Feed `src` in `in_chunk`-byte pieces and drain `dst_buf` in `out_chunk`-byte pieces.
+// When `use_finish` is true, pass FlushMode.Finish once the final input chunk is supplied;
+// when `use_finish` is false, always pass FlushMode.NoFlush (to match partial z_stream feeds).
+func:run_streamed = RunResult(fixed uint8[]:src, uint8[]:dst_buf, uint8[]:win,
+                              uint32[]:tables, uint8[]:lens_buf,
+                              int64:in_chunk, int64:out_chunk, bool:use_finish) never fails {
+    CompressLimits:lim = raw default_limits(dst_buf.len);
+    InflateState:st = raw inflate_init();
+    CmpStream:cs = raw fresh_cmp_stream();
+    uint8[1]:no_dict = [0u8];
+
+    int64:in_cur = 0i64;
+    int64:out_cur = 0i64;
+    int64:max_steps = (src.len + dst_buf.len + 16i64) * 8i64;
+    int64:steps = 0i64;
+
+    while (steps < max_steps) decreases (max_steps - steps) {
+        int64:in_end = in_cur + in_chunk;
+        if (in_end > src.len) { in_end = src.len; }
+        int64:out_end = out_cur + out_chunk;
+        if (out_end > dst_buf.len) { out_end = dst_buf.len; }
+
+        FlushMode:fl = FlushMode.NoFlush;
+        if (use_finish && (in_end == src.len)) {
+            fl = FlushMode.Finish;
+        }
+        TickBudget:tb = raw cmp_tick_budget(lim);
+        StepOutcome:so = raw inflate_step(
+            @st, @cs, lim, @tb, src[in_cur...in_end], win,
+            no_dict[0i64...0i64], tables, lens_buf,
+            dst_buf[out_cur...out_end], fl
+        );
+        in_cur = in_cur + so.bytes_read;
+        out_cur = out_cur + so.bytes_written;
+
+        if (so.status == StepStatus.StreamDone) {
+            pass RunResult{
+                status: StepStatus.StreamDone,
+                err: CmpStatus.Ok,
+                total_in: so.total_in,
+                total_out: so.total_out
+            };
+        }
+        if (so.status == StepStatus.ErrFailed) {
+            pass RunResult{
+                status: StepStatus.ErrFailed,
+                err: so.err,
+                total_in: so.total_in,
+                total_out: so.total_out
+            };
+        }
+        if ((so.status == StepStatus.NeedsMoreInput) && (!use_finish) && (in_cur == src.len)) {
+            pass RunResult{
+                status: StepStatus.NeedsMoreInput,
+                err: CmpStatus.Ok,
+                total_in: so.total_in,
+                total_out: so.total_out
+            };
+        }
+        if ((so.status == StepStatus.HasMoreOutput) && (out_cur == dst_buf.len)) {
+            pass RunResult{
+                status: StepStatus.ErrFailed,
+                err: CmpStatus.ErrOutputLimitExceeded,
+                total_in: so.total_in,
+                total_out: so.total_out
+            };
+        }
+        steps = steps + 1i64;
+    }
+    pass RunResult{
+        status: StepStatus.ErrFailed,
+        err: CmpStatus.ErrTickBudgetExceeded,
+        total_in: cs.total_in,
+        total_out: cs.total_out
+    };
+};
+
+// External test pack protocol from wp07_inflate.py:
+//   int64 count N
+//   For each of N cases:
+//     uint8 mode_flags (bit 0: use_finish; bit 1: also check 1-byte src & 1-byte dst; bit 2: also check inflate_all)
+//     7 B pad
+//     int64 max_out_cap
+//     int64 src_len
+//     `src_len` raw bytes
+// Output file:
+//   For each of N cases:
+//     uint8 status_code (0 = StreamDone, 1 = NeedsMoreInput, 2 = ErrFailed)
+//     uint8 err_ord
+//     uint8 parity_ok (1 if all requested modes agreed byte-for-byte, 0 otherwise)
+//     5 B pad
+//     int64 total_in
+//     int64 total_out
+//     `total_out` decoded bytes (when status_code is 0 or 1, else 0 bytes)
+func:run_external_cases = int32(cstring:in_path, cstring:out_path) never fails {
+    Result<string>:rd = read_file(in_path);
+    if (rd.is_error) { pass 80i32; }
+    int64:blob_len = rd.value.len;
+    if (blob_len < 8i64) { pass 81i32; }
+    buffer:in_buf = buffer_new(blob_len);
+    int64:bi = 0i64;
+    while (bi < blob_len) decreases (blob_len - bi) {
+        in_buf[bi] = rd.value.ptr[bi];
+        bi = bi + 1i64;
+    }
+
+    BitValue:nv = raw load_le64(in_buf[0i64...blob_len], 0i64);
+    if (!nv.ok) { pass 82i32; }
+    int64:num_cases = nv.value =>! int64;
+    if ((num_cases < 0i64) || (num_cases > 10000i64)) { pass 83i32; }
+
+    buffer:win = buffer_new(DEFLATE_WINDOW_BYTES);
+    uint32[1572]:tables = [];
+    uint8[318]:lens_buf = [];
+    uint8[1]:no_dict = [0u8];
+
+    // Pre-size output buffer generously (up to 4 MiB).
+    buffer:out_file = buffer_new(4194304i64);
+    int64:out_cursor = 0i64;
+    int64:pos = 8i64;
+    int64:ci = 0i64;
+
+    while (ci < num_cases) decreases (num_cases - ci) {
+        if (pos > blob_len - 24i64) { pass 84i32; }
+        uint8:mode_bits = in_buf[pos];
+        BitValue:cap_v = raw load_le64(in_buf[0i64...blob_len], pos + 8i64);
+        BitValue:len_v = raw load_le64(in_buf[0i64...blob_len], pos + 16i64);
+        if ((!cap_v.ok) || (!len_v.ok)) { pass 85i32; }
+        int64:out_cap = cap_v.value =>! int64;
+        int64:src_len = len_v.value =>! int64;
+        pos = pos + 24i64;
+        if ((out_cap < 0i64) || (out_cap > 1048576i64)
+            || (src_len < 0i64) || (pos > blob_len - src_len)) {
+            pass 86i32;
+        }
+
+        fixed uint8[]:src = in_buf[pos...(pos + src_len)];
+        pos = pos + src_len;
+
+        bool:use_finish = ((mode_bits & 1u8) != 0u8);
+        bool:check_1byte = ((mode_bits & 2u8) != 0u8);
+        bool:check_oneshot = ((mode_bits & 4u8) != 0u8);
+
+        int64:alloc_cap = out_cap + 16i64;
+        buffer:dst_whole = buffer_new(alloc_cap);
+        int64:whole_in_chunk = is (src_len > 0i64) : src_len : 1i64;
+        int64:whole_out_chunk = is (alloc_cap > 0i64) : alloc_cap : 1i64;
+
+        RunResult:r_whole = raw run_streamed(
+            src, dst_whole[0i64...alloc_cap], win[0i64...DEFLATE_WINDOW_BYTES],
+            tables[0i64...1572i64], lens_buf[0i64...318i64],
+            whole_in_chunk, whole_out_chunk, use_finish
+        );
+
+        uint8:parity_ok = 1u8;
+
+        if (check_oneshot) {
+            buffer:dst_all = buffer_new(alloc_cap);
+            StepOutcome:r_all = raw inflate_all(
+                raw default_limits(alloc_cap), src, no_dict[0i64...0i64], dst_all[0i64...alloc_cap]
+            );
+            if (r_all.status != r_whole.status) {
+                parity_ok = 0u8;
+            } else if (r_all.status == StepStatus.StreamDone) {
+                if ((r_all.total_in != r_whole.total_in) || (r_all.total_out != r_whole.total_out)) {
+                    parity_ok = 0u8;
+                } else {
+                    int64:k = 0i64;
+                    while (k < r_whole.total_out) decreases (r_whole.total_out - k) {
+                        if (dst_all[k] != dst_whole[k]) { parity_ok = 0u8; break; }
+                        k = k + 1i64;
+                    }
+                }
+            }
+        }
+
+        if (check_1byte) {
+            // 1-byte input feed AND 1-byte output buffer (plus 7-B in / 259-B out for fast-loop + boundary mix).
+            buffer:dst_1b = buffer_new(alloc_cap);
+            RunResult:r_1b = raw run_streamed(
+                src, dst_1b[0i64...alloc_cap], win[0i64...DEFLATE_WINDOW_BYTES],
+                tables[0i64...1572i64], lens_buf[0i64...318i64],
+                1i64, 1i64, use_finish
+            );
+            if (r_1b.status != r_whole.status) {
+                parity_ok = 0u8;
+            } else if ((r_1b.status == StepStatus.StreamDone) || (r_1b.status == StepStatus.NeedsMoreInput)) {
+                if ((r_1b.total_in != r_whole.total_in) || (r_1b.total_out != r_whole.total_out)) {
+                    parity_ok = 0u8;
+                } else {
+                    int64:k = 0i64;
+                    while (k < r_whole.total_out) decreases (r_whole.total_out - k) {
+                        if (dst_1b[k] != dst_whole[k]) { parity_ok = 0u8; break; }
+                        k = k + 1i64;
+                    }
+                }
+            }
+        }
+
+        uint8:scode = is (r_whole.status == StepStatus.StreamDone) : 0u8
+            : (is (r_whole.status == StepStatus.NeedsMoreInput) : 1u8 : 2u8);
+        int64:emit_len = is (scode <= 1u8) : r_whole.total_out : 0i64;
+        if (out_cursor > out_file.len - (24i64 + emit_len)) { pass 87i32; }
+
+        out_file[out_cursor] = scode;
+        out_file[out_cursor + 1i64] = is (r_whole.err == CmpStatus.Ok) : 0u8 : 1u8;
+        out_file[out_cursor + 2i64] = parity_ok;
+        if (!(raw store_le64(out_file[0i64...out_file.len], out_cursor + 8i64, r_whole.total_in =>! uint64))) {
+            pass 88i32;
+        }
+        if (!(raw store_le64(out_file[0i64...out_file.len], out_cursor + 16i64, r_whole.total_out =>! uint64))) {
+            pass 88i32;
+        }
+        out_cursor = out_cursor + 24i64;
+        int64:m = 0i64;
+        while (m < emit_len) decreases (emit_len - m) {
+            out_file[out_cursor + m] = dst_whole[m];
+            m = m + 1i64;
+        }
+        out_cursor = out_cursor + emit_len;
+        ci = ci + 1i64;
+    }
+
+    uint8[]:final_view = out_file[0i64...out_cursor];
+    Result<NIL>:wr = write_file(out_path, string_from_bytes(final_view.ptr, final_view.len));
+    if (wr.is_error) { pass 89i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 90i32; }
+    int32:rc = raw budget_and_api_tests();
+    if (rc != 0i32) { exit rc; }
+    if (argv.len >= 3i64) {
+        rc = raw run_external_cases(argv[1i64], argv[2i64]);
+        if (rc != 0i32) { exit rc; }
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

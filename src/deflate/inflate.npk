@@ -1,0 +1,1099 @@
+mod:inflate;
+
+pub use "../contracts/stream_types.npk".*;
+pub use "../session/cmp_session.npk".*;
+pub use "../session/bit_io.npk".*;
+pub use "../session/ring_window.npk".*;
+pub use "./huff_tables.npk".*;
+
+pub fixed int64:DEFLATE_WINDOW_BYTES = 32768i64;
+pub fixed int64:DEFLATE_TABLE_WORDS  = 1572i64;  // 852 lit/len + 592 dist + 128 codelen
+pub fixed int64:DEFLATE_LENS_SCRATCH = 318i64;   // up to 286 HLIT + 32 HDIST
+
+fixed int64:LITLEN_OFF  = 0i64;
+fixed int64:DIST_OFF    = 852i64;
+fixed int64:CODELEN_OFF = 1444i64;
+
+#[derive(Copy)]
+pub enum:InflatePhase = {
+    BlockHeader;
+    StoredLen;
+    StoredCopy;
+    DynCounts;
+    DynCodeLenLens;
+    DynSymbolLens;
+    DynRleExtra;
+    HuffmanSym;
+    HuffmanLenExtra;
+    HuffmanDistSym;
+    HuffmanDistExtra;
+    PendingLit;
+    CopyMatch;
+    Done;
+    Failed;
+};
+
+// Plain #[derive(Copy)] state owning no buffer or List so views into session
+// windows, dictionaries, and table arenas pass inline without NITPICK-BORROW-015.
+#[derive(Copy)]
+pub struct:InflateState = {
+    sealed InflatePhase:phase;
+    sealed uint64:bitbuf;
+    sealed int64:bitavail;
+    sealed RingWindow:ring;
+    sealed bool:window_ready;
+    sealed bool:bfinal;
+    sealed bool:dist_empty;
+    sealed int64:hlit;
+    sealed int64:hdist;
+    sealed int64:hclen;
+    sealed int64:cl_idx;
+    sealed int64:lens_idx;
+    sealed uint8:prev_code_len;
+    sealed int64:rle_sym;
+    sealed uint8[4]:stored_hdr;
+    sealed int64:stored_hdr_have;
+    sealed int64:stored_rem;
+    sealed uint8:pending_lit;
+    sealed int64:pending_len;
+    sealed int64:pending_dist;
+    sealed int64:pending_extra;
+};
+
+pub func:inflate_init = InflateState() pure never fails {
+    uint8[4]:zhdr = [0u8, 0u8, 0u8, 0u8];
+    pass InflateState{
+        phase: InflatePhase.BlockHeader,
+        bitbuf: 0u64,
+        bitavail: 0i64,
+        ring: EMPTY_RING,
+        window_ready: false,
+        bfinal: false,
+        dist_empty: false,
+        hlit: 0i64,
+        hdist: 0i64,
+        hclen: 0i64,
+        cl_idx: 0i64,
+        lens_idx: 0i64,
+        prev_code_len: 0u8,
+        rle_sym: 0i64,
+        stored_hdr: zhdr,
+        stored_hdr_have: 0i64,
+        stored_rem: 0i64,
+        pending_lit: 0u8,
+        pending_len: 0i64,
+        pending_dist: 0i64,
+        pending_extra: 0i64
+    };
+};
+
+pub func:inflate_reset = NIL(InflateState->:st, uint8[]:window) never fails {
+    RingWindow:rw = st.ring;
+    bool:was_ready = st.window_ready;
+    <-st = raw inflate_init();
+    if (was_ready && (window.len > 0i64)) {
+        if ((raw ring_reset(@rw, window)) == CmpStatus.Ok) {
+            st.ring = rw;
+            st.window_ready = true;
+        }
+    }
+    pass NIL;
+};
+
+func:phase_rank = int64(InflatePhase:p) pure never fails {
+    pick (p) {
+        (InflatePhase.PendingLit)       { pass 14i64; },
+        (InflatePhase.CopyMatch)        { pass 13i64; },
+        (InflatePhase.StoredLen)        { pass 12i64; },
+        (InflatePhase.StoredCopy)       { pass 11i64; },
+        (InflatePhase.BlockHeader)      { pass 10i64; },
+        (InflatePhase.DynCounts)        { pass 9i64; },
+        (InflatePhase.DynCodeLenLens)   { pass 8i64; },
+        (InflatePhase.DynSymbolLens)    { pass 7i64; },
+        (InflatePhase.DynRleExtra)      { pass 6i64; },
+        (InflatePhase.HuffmanSym)       { pass 5i64; },
+        (InflatePhase.HuffmanLenExtra)  { pass 4i64; },
+        (InflatePhase.HuffmanDistSym)   { pass 3i64; },
+        (InflatePhase.HuffmanDistExtra) { pass 2i64; },
+        (InflatePhase.Done)             { pass 1i64; },
+        (*)                             { pass 0i64; }
+    }
+};
+
+func:fsm_measure = int64(fixed uint8[]:src, int64:in_pos, int64:bitavail,
+                         uint8[]:dst, int64:out_pos, InflatePhase:p) pure never fails {
+    int64:rem_in = is (src.len > in_pos) : (src.len - in_pos) : 0i64;
+    int64:avail = is (bitavail > 0i64) : bitavail : 0i64;
+    int64:rem_out = is (dst.len > out_pos) : (dst.len - out_pos) : 0i64;
+    pass (((rem_in * 8i64 + avail) + rem_out) * 16i64 + (raw phase_rank(p)));
+};
+
+func:low_bits = uint64(uint64:bits, int64:n) pure never fails {
+    if (n <= 0i64) { pass 0u64; }
+    if (n >= 64i64) { pass bits; }
+    pass (bits & ((1u64 << (n =>! uint64)) - 1u64));
+};
+
+// Pull whole bytes from `src` into `(bitbuf, bitavail)`, preserving bits >= bitavail == 0.
+func:pull_bits = NIL(uint64->:bitbuf, int64->:bitavail, fixed uint8[]:src, int64->:pos) never fails {
+    int64:p = <-pos;
+    uint64:bits = <-bitbuf;
+    int64:avail = <-bitavail;
+    if ((avail < 0i64) || (avail > 64i64) || (p < 0i64)) { pass NIL; }
+    if ((avail < 48i64) && (src.len - p >= 8i64)) {
+        BitValue:w = raw load_le64(src, p);
+        if (w.ok) {
+            if (avail == 0i64) {
+                <-bitbuf = w.value;
+                <-bitavail = 64i64;
+                <-pos = p + 8i64;
+                pass NIL;
+            }
+            int64:step_bytes = (63i64 - avail) >> 3i64;
+            int64:added_bits = step_bytes << 3i64;
+            uint64:mask = (1u64 << (added_bits =>! uint64)) - 1u64;
+            <-bitbuf = bits | ((w.value & mask) << (avail =>! uint64));
+            <-bitavail = avail + added_bits;
+            <-pos = p + step_bytes;
+            pass NIL;
+        }
+    }
+    while ((avail <= 56i64) && (p < src.len)) decreases (src.len - p) {
+        bits = bits | ((src[p] => uint64) << (avail =>! uint64));
+        avail = avail + 8i64;
+        p = p + 1i64;
+    }
+    <-bitbuf = bits;
+    <-bitavail = avail;
+    <-pos = p;
+    pass NIL;
+};
+
+func:consume_bits = NIL(uint64->:bitbuf, int64->:bitavail, int64:n) never fails {
+    int64:avail = <-bitavail;
+    if ((n <= 0i64) || (n > avail)) { pass NIL; }
+    <-bitbuf = is (n >= 64i64) : 0u64 : (<-bitbuf >> (n =>! uint64));
+    <-bitavail = avail - n;
+    pass NIL;
+};
+
+func:read_fixed_bits = BitValue(uint64->:bitbuf, int64->:bitavail,
+                                fixed uint8[]:src, int64->:pos, int64:n) never fails {
+    if ((n < 0i64) || (n > 64i64)) { pass BitValue{ ok: false, value: 0u64 }; }
+    if (<-bitavail < n) {
+        drop pull_bits(bitbuf, bitavail, src, pos);
+    }
+    if (<-bitavail < n) {
+        pass BitValue{ ok: false, value: 0u64 };
+    }
+    uint64:val = raw low_bits(<-bitbuf, n);
+    drop consume_bits(bitbuf, bitavail, n);
+    pass BitValue{ ok: true, value: val };
+};
+
+// Hand back unread whole bytes from `bitbuf` to `pos`, optionally dropping sub-byte padding.
+func:handback_bytes = bool(uint64->:bitbuf, int64->:bitavail, int64->:pos, bool:drop_subbyte) never fails {
+    int64:avail = <-bitavail;
+    if (avail < 0i64) { pass false; }
+    int64:unread = avail / 8i64;
+    if (<-pos < unread) { pass false; }
+    <-pos = <-pos - unread;
+    if (drop_subbyte) {
+        <-bitbuf = 0u64;
+        <-bitavail = 0i64;
+    } else {
+        int64:rem = avail % 8i64;
+        <-bitavail = rem;
+        <-bitbuf = raw low_bits(<-bitbuf, rem);
+    }
+    pass true;
+};
+
+#[derive(Copy)]
+struct:DecodedSym = {
+    bool:have;
+    uint32:entry;
+};
+
+// Decode one variable-length symbol (1..15 bits). Succeeds whenever at least
+// the true code length is buffered, even at EOF when < root_bits remain.
+func:try_decode_sym = DecodedSym(uint64->:bitbuf, int64->:bitavail,
+                                 fixed uint8[]:src, int64->:pos,
+                                 fixed uint32[]:table, int64:root_bits) never fails {
+    if (<-bitavail < 15i64) {
+        drop pull_bits(bitbuf, bitavail, src, pos);
+    }
+    int64:root_size = 1i64 << root_bits;
+    if (table.len < root_size) {
+        pass DecodedSym{ have: true, entry: raw huff_pack(0u32, 0u32, 0u32, HUFF_FLAG_ILLEGAL) };
+    }
+    uint64:bits = <-bitbuf;
+    int64:avail = <-bitavail;
+    uint32:entry = table[(bits =>! int64) & (root_size - 1i64)];
+    if ((raw huff_flags(entry)) == HUFF_FLAG_SUBTABLE) {
+        if (avail <= root_bits) {
+            pass DecodedSym{ have: false, entry: 0u32 };
+        }
+        int64:sub_base = (raw huff_val(entry)) => int64;
+        int64:sub_bits = (raw huff_extra(entry)) => int64;
+        int64:sub_size = 1i64 << sub_bits;
+        if ((sub_bits < 1i64) || (sub_bits > 15i64 - root_bits)
+            || (sub_base < 0i64) || (sub_base > table.len - sub_size)) {
+            pass DecodedSym{ have: true, entry: raw huff_pack(0u32, 0u32, 0u32, HUFF_FLAG_ILLEGAL) };
+        }
+        int64:sub_idx = ((bits >> (root_bits =>! uint64)) =>! int64) & (sub_size - 1i64);
+        entry = table[sub_base + sub_idx];
+    }
+    int64:code_bits = (raw huff_bits(entry)) => int64;
+    if ((code_bits <= 0i64) || (code_bits > 15i64)) {
+        pass DecodedSym{ have: true, entry: raw huff_pack(0u32, 0u32, 0u32, HUFF_FLAG_ILLEGAL) };
+    }
+    if (avail < code_bits) {
+        pass DecodedSym{ have: false, entry: 0u32 };
+    }
+    drop consume_bits(bitbuf, bitavail, code_bits);
+    pass DecodedSym{ have: true, entry: entry };
+};
+
+// Compute true bytes consumed from `src` so far (excluding whole bytes still in `bitbuf`)
+// and commit any delta together with `produced` and `entries` via cmp_advance.
+func:charge_step = CmpStatus(CmpStream->:stream, CompressLimits:lim, TickBudget->:ticks,
+                             int64:in_pos, int64:bitavail, int64->:committed_in,
+                             int64:produced, int64:entries) never fails {
+    int64:unread = is (bitavail > 0i64) : (bitavail / 8i64) : 0i64;
+    if (unread > in_pos) { unread = in_pos; }
+    int64:logical_in = in_pos - unread;
+    int64:delta_in = is (logical_in > <-committed_in) : (logical_in - <-committed_in) : 0i64;
+    CmpStatus:err = raw cmp_advance(stream, lim, ticks, delta_in, produced, entries);
+    if (err == CmpStatus.Ok) {
+        <-committed_in = <-committed_in + delta_in;
+    }
+    pass err;
+};
+
+func:fail_inflate = NIL(InflateState->:st, CmpStream->:stream, CmpStatus:err) never fails {
+    stream.err = err;
+    st.phase = InflatePhase.Failed;
+    pass NIL;
+};
+
+// 64-bit fast inner loop: runs while at least 8 input bytes and 258 output
+// bytes are available, handling literals and length+distance matches inline
+// and handing EOB or errors back to the single outer FSM.
+func:inflate_fast_loop = NIL(InflateState->:st, CmpStream->:stream, CompressLimits:lim,
+                             TickBudget->:ticks, fixed uint8[]:src, int64->:in_pos_ptr,
+                             int64->:committed_in, uint8[]:window, fixed uint8[]:dict,
+                             fixed uint32[]:lit_tbl, fixed uint32[]:dist_tbl,
+                             uint8[]:dst, int64->:out_pos_ptr, bool:contiguous) never fails {
+    int64:in_pos = <-in_pos_ptr;
+    int64:out_pos = <-out_pos_ptr;
+    uint64:bitbuf = st.bitbuf;
+    int64:avail = st.bitavail;
+
+    while ((src.len - in_pos >= 8i64) && (dst.len - out_pos >= 258i64))
+        decreases ((src.len - in_pos) * 8i64 + avail + (dst.len - out_pos)) {
+        if (avail < 48i64) {
+            BitValue:w = raw load_le64(src, in_pos);
+            if (!w.ok) { break; }
+            if (avail == 0i64) {
+                bitbuf = w.value;
+                avail = 64i64;
+                in_pos = in_pos + 8i64;
+            } else {
+                int64:step_bytes = (63i64 - avail) >> 3i64;
+                int64:added_bits = step_bytes << 3i64;
+                uint64:mask = (1u64 << (added_bits =>! uint64)) - 1u64;
+                bitbuf = bitbuf | ((w.value & mask) << (avail =>! uint64));
+                avail = avail + added_bits;
+                in_pos = in_pos + step_bytes;
+            }
+        }
+
+        uint32:entry = lit_tbl[(bitbuf =>! int64) & 511i64];
+        uint32:flags = raw huff_flags(entry);
+        if (flags == HUFF_FLAG_SUBTABLE) {
+            int64:sub_base = (raw huff_val(entry)) => int64;
+            int64:sub_bits = (raw huff_extra(entry)) => int64;
+            int64:sub_size = 1i64 << sub_bits;
+            if ((sub_bits < 1i64) || (sub_bits > 6i64)
+                || (sub_base < 0i64) || (sub_base > lit_tbl.len - sub_size)) {
+                break;
+            }
+            int64:sub_idx = ((bitbuf >> 9u64) =>! int64) & (sub_size - 1i64);
+            entry = lit_tbl[sub_base + sub_idx];
+            flags = raw huff_flags(entry);
+        }
+
+        int64:code_bits = (raw huff_bits(entry)) => int64;
+        if ((code_bits <= 0i64) || (code_bits > 15i64) || (avail < code_bits)) { break; }
+
+        if (flags == HUFF_FLAG_LITERAL) {
+            int64:next_avail = avail - code_bits;
+            CmpStatus:berr = raw charge_step(stream, lim, ticks, in_pos, next_avail, committed_in, 1i64, 0i64);
+            bitbuf = bitbuf >> (code_bits =>! uint64);
+            avail = next_avail;
+            if (berr != CmpStatus.Ok) {
+                drop fail_inflate(st, stream, berr);
+                break;
+            }
+            dst[out_pos] = entry =>! uint8;
+            if (!contiguous) {
+                CmpStatus:werr = raw ring_append(@st.ring, window, dst[out_pos...(out_pos + 1i64)]);
+                if (werr != CmpStatus.Ok) {
+                    drop fail_inflate(st, stream, werr);
+                    break;
+                }
+                stream.window_used = st.ring.window_have;
+            }
+            out_pos = out_pos + 1i64;
+        } else if (flags == HUFF_FLAG_LENGTH) {
+            if (st.dist_empty) {
+                bitbuf = bitbuf >> (code_bits =>! uint64);
+                avail = avail - code_bits;
+                drop fail_inflate(st, stream, CmpStatus.ErrDistanceInLiteralOnlyBlock);
+                break;
+            }
+            uint64:b1 = bitbuf >> (code_bits =>! uint64);
+            int64:a1 = avail - code_bits;
+            int64:len_extra = (raw huff_extra(entry)) => int64;
+            if (a1 < len_extra + 15i64) { break; }
+            int64:match_len = ((raw huff_val(entry)) => int64) + ((raw low_bits(b1, len_extra)) =>! int64);
+            b1 = b1 >> (len_extra =>! uint64);
+            a1 = a1 - len_extra;
+
+            uint32:dentry = dist_tbl[(b1 =>! int64) & 63i64];
+            uint32:dflags = raw huff_flags(dentry);
+            if (dflags == HUFF_FLAG_SUBTABLE) {
+                int64:ds_base = (raw huff_val(dentry)) => int64;
+                int64:ds_bits = (raw huff_extra(dentry)) => int64;
+                int64:ds_size = 1i64 << ds_bits;
+                if ((ds_bits < 1i64) || (ds_bits > 9i64)
+                    || (ds_base < 0i64) || (ds_base > dist_tbl.len - ds_size)) {
+                    break;
+                }
+                int64:ds_idx = ((b1 >> 6u64) =>! int64) & (ds_size - 1i64);
+                dentry = dist_tbl[ds_base + ds_idx];
+                dflags = raw huff_flags(dentry);
+            }
+            int64:dbits = (raw huff_bits(dentry)) => int64;
+            if ((dbits <= 0i64) || (dbits > 15i64) || (a1 < dbits)) { break; }
+            if (dflags != HUFF_FLAG_DIST) {
+                bitbuf = b1 >> (dbits =>! uint64);
+                avail = a1 - dbits;
+                drop fail_inflate(st, stream, CmpStatus.ErrInvalidDeflateSymbol);
+                break;
+            }
+            b1 = b1 >> (dbits =>! uint64);
+            a1 = a1 - dbits;
+            int64:d_extra = (raw huff_extra(dentry)) => int64;
+            if (a1 < d_extra) { break; }
+            int64:dist = ((raw huff_val(dentry)) => int64) + ((raw low_bits(b1, d_extra)) =>! int64);
+            b1 = b1 >> (d_extra =>! uint64);
+            a1 = a1 - d_extra;
+
+            bitbuf = b1;
+            avail = a1;
+
+            int64:max_hist = is (contiguous) : (out_pos + dict.len) : st.ring.window_have;
+            if ((dist <= 0i64) || (dist > DEFLATE_WINDOW_BYTES) || (dist > max_hist)) {
+                drop fail_inflate(st, stream, CmpStatus.ErrDistanceBeforeWindowStart);
+                break;
+            }
+            CmpStatus:m_berr = raw charge_step(stream, lim, ticks, in_pos, avail, committed_in, match_len, 0i64);
+            if (m_berr != CmpStatus.Ok) {
+                drop fail_inflate(st, stream, m_berr);
+                break;
+            }
+            CmpStatus:cerr = CmpStatus.Ok;
+            if (contiguous) {
+                cerr = raw contiguous_copy_match(dst, out_pos, dict, dist, match_len);
+            } else {
+                cerr = raw ring_copy_match(@st.ring, window, dst[out_pos...(out_pos + match_len)], dist, match_len);
+                stream.window_used = st.ring.window_have;
+            }
+            if (cerr != CmpStatus.Ok) {
+                drop fail_inflate(st, stream, cerr);
+                break;
+            }
+            out_pos = out_pos + match_len;
+        } else {
+            // EOB or ILLEGAL: hand unconsumed bits to the outer FSM.
+            break;
+        }
+    }
+
+    st.bitbuf = bitbuf;
+    st.bitavail = avail;
+    <-in_pos_ptr = in_pos;
+    <-out_pos_ptr = out_pos;
+    pass NIL;
+};
+
+func:inflate_core = StepOutcome(InflateState->:st, CmpStream->:stream, CompressLimits:lim,
+                                TickBudget->:ticks, fixed uint8[]:src, uint8[]:window,
+                                fixed uint8[]:dict, uint32[]:tables, uint8[]:lens_buf,
+                                uint8[]:dst, FlushMode:flush, bool:contiguous) never fails {
+    if (stream.err != CmpStatus.Ok) {
+        st.phase = InflatePhase.Failed;
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (flush == FlushMode.SyncFlush) {
+        drop fail_inflate(st, stream, CmpStatus.ErrInvalidFlush);
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (st.phase == InflatePhase.Done) {
+        pass StepOutcome{
+            status: StepStatus.StreamDone, err: CmpStatus.Ok,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if ((tables.len < DEFLATE_TABLE_WORDS) || (lens_buf.len < DEFLATE_LENS_SCRATCH)) {
+        drop fail_inflate(st, stream, CmpStatus.ErrWindowLimitExceeded);
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+
+    fixed uint8[]:eff_dict = is (dict.len > DEFLATE_WINDOW_BYTES)
+        : dict[(dict.len - DEFLATE_WINDOW_BYTES)...dict.len]
+        : dict;
+
+    if ((!contiguous) && (!st.window_ready)) {
+        CmpStatus:rerr = raw ring_init(@st.ring, window, 0i64, window.len);
+        if (rerr != CmpStatus.Ok) {
+            drop fail_inflate(st, stream, rerr);
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: stream.err,
+                bytes_read: 0i64, bytes_written: 0i64,
+                total_in: stream.total_in, total_out: stream.total_out
+            };
+        }
+        if (eff_dict.len > 0i64) {
+            rerr = raw ring_append(@st.ring, window, eff_dict);
+            if (rerr != CmpStatus.Ok) {
+                drop fail_inflate(st, stream, rerr);
+                pass StepOutcome{
+                    status: StepStatus.ErrFailed, err: stream.err,
+                    bytes_read: 0i64, bytes_written: 0i64,
+                    total_in: stream.total_in, total_out: stream.total_out
+                };
+            }
+            stream.window_used = st.ring.window_have;
+        }
+        st.window_ready = true;
+    }
+
+    int64:in_pos = 0i64;
+    int64:committed_in = 0i64;
+    int64:out_pos = 0i64;
+    StepStatus:stop_status = StepStatus.NeedsMoreInput;
+
+    fsm: while (true) decreases (raw fsm_measure(src, in_pos, st.bitavail, dst, out_pos, st.phase)) {
+        pick (st.phase) {
+            (InflatePhase.PendingLit) {
+                if (out_pos >= dst.len) {
+                    stop_status = StepStatus.HasMoreOutput;
+                    break fsm;
+                }
+                CmpStatus:berr = raw charge_step(stream, lim, ticks, in_pos, st.bitavail, @committed_in, 1i64, 0i64);
+                if (berr != CmpStatus.Ok) {
+                    drop fail_inflate(st, stream, berr);
+                    break fsm;
+                }
+                dst[out_pos] = st.pending_lit;
+                if (!contiguous) {
+                    CmpStatus:werr = raw ring_append(@st.ring, window, dst[out_pos...(out_pos + 1i64)]);
+                    if (werr != CmpStatus.Ok) {
+                        drop fail_inflate(st, stream, werr);
+                        break fsm;
+                    }
+                    stream.window_used = st.ring.window_have;
+                }
+                out_pos = out_pos + 1i64;
+                st.phase = InflatePhase.HuffmanSym;
+            },
+            (InflatePhase.CopyMatch) {
+                if (st.pending_len <= 0i64) {
+                    st.phase = InflatePhase.HuffmanSym;
+                } else if (out_pos >= dst.len) {
+                    stop_status = StepStatus.HasMoreOutput;
+                    break fsm;
+                } else {
+                    int64:room = dst.len - out_pos;
+                    int64:step_len = is (st.pending_len < room) : st.pending_len : room;
+                    CmpStatus:berr = raw charge_step(
+                        stream, lim, ticks, in_pos, st.bitavail, @committed_in, step_len, 0i64
+                    );
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_inflate(st, stream, berr);
+                        break fsm;
+                    }
+                    CmpStatus:cerr = CmpStatus.Ok;
+                    if (contiguous) {
+                        cerr = raw contiguous_copy_match(dst, out_pos, eff_dict, st.pending_dist, step_len);
+                    } else {
+                        cerr = raw ring_copy_match(
+                            @st.ring, window, dst[out_pos...(out_pos + step_len)], st.pending_dist, step_len
+                        );
+                        stream.window_used = st.ring.window_have;
+                    }
+                    if (cerr != CmpStatus.Ok) {
+                        drop fail_inflate(st, stream, cerr);
+                        break fsm;
+                    }
+                    out_pos = out_pos + step_len;
+                    st.pending_len = st.pending_len - step_len;
+                    if (st.pending_len == 0i64) {
+                        st.phase = InflatePhase.HuffmanSym;
+                    } else {
+                        stop_status = StepStatus.HasMoreOutput;
+                        break fsm;
+                    }
+                }
+            },
+            (InflatePhase.BlockHeader) {
+                BitValue:hdr = raw read_fixed_bits(@st.bitbuf, @st.bitavail, src, @in_pos, 3i64);
+                if (!hdr.ok) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_inflate(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                st.bfinal = ((hdr.value & 1u64) != 0u64);
+                uint64:btype = (hdr.value >> 1u64) & 3u64;
+                if (btype == 0u64) {
+                    if (!(raw handback_bytes(@st.bitbuf, @st.bitavail, @in_pos, true))) {
+                        drop fail_inflate(st, stream, CmpStatus.ErrInvalidHeader);
+                        break fsm;
+                    }
+                    st.stored_hdr_have = 0i64;
+                    st.phase = InflatePhase.StoredLen;
+                } else if (btype == 1u64) {
+                    HuffTableMeta:flm = raw build_fixed_litlen_table(tables[LITLEN_OFF...DIST_OFF]);
+                    HuffTableMeta:fdm = raw build_fixed_dist_table(tables[DIST_OFF...CODELEN_OFF]);
+                    if ((flm.status != CmpStatus.Ok) || (fdm.status != CmpStatus.Ok)) {
+                        drop fail_inflate(st, stream, CmpStatus.ErrInvalidHeader);
+                        break fsm;
+                    }
+                    CmpStatus:berr = raw charge_step(
+                        stream, lim, ticks, in_pos, st.bitavail, @committed_in,
+                        0i64, flm.entries_used + fdm.entries_used
+                    );
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_inflate(st, stream, berr);
+                        break fsm;
+                    }
+                    st.dist_empty = false;
+                    st.phase = InflatePhase.HuffmanSym;
+                } else if (btype == 2u64) {
+                    st.phase = InflatePhase.DynCounts;
+                } else {
+                    drop fail_inflate(st, stream, CmpStatus.ErrInvalidBlockType);
+                    break fsm;
+                }
+            },
+            (InflatePhase.StoredLen) {
+                while ((st.stored_hdr_have < 4i64) && (in_pos < src.len))
+                    decreases (4i64 - st.stored_hdr_have) {
+                    st.stored_hdr[st.stored_hdr_have] = src[in_pos];
+                    st.stored_hdr_have = st.stored_hdr_have + 1i64;
+                    in_pos = in_pos + 1i64;
+                }
+                if (st.stored_hdr_have < 4i64) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_inflate(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                uint32:len_u = (st.stored_hdr[0i64] => uint32) | ((st.stored_hdr[1i64] => uint32) << 8u32);
+                uint32:nlen_u = (st.stored_hdr[2i64] => uint32) | ((st.stored_hdr[3i64] => uint32) << 8u32);
+                if (((len_u ^ nlen_u) & 65535u32) != 65535u32) {
+                    drop fail_inflate(st, stream, CmpStatus.ErrInvalidStoredLength);
+                    break fsm;
+                }
+                st.stored_rem = len_u => int64;
+                st.phase = InflatePhase.StoredCopy;
+            },
+            (InflatePhase.StoredCopy) {
+                if (st.stored_rem <= 0i64) {
+                    if (st.bfinal) {
+                        st.phase = InflatePhase.Done;
+                        stop_status = StepStatus.StreamDone;
+                        break fsm;
+                    }
+                    st.phase = InflatePhase.BlockHeader;
+                } else {
+                    int64:in_avail = src.len - in_pos;
+                    int64:out_avail = dst.len - out_pos;
+                    if (in_avail <= 0i64) {
+                        if (flush == FlushMode.Finish) {
+                            drop fail_inflate(st, stream, CmpStatus.ErrTruncatedInput);
+                        } else {
+                            stop_status = StepStatus.NeedsMoreInput;
+                        }
+                        break fsm;
+                    }
+                    if (stream.total_out >= lim.max_output_bytes) {
+                        drop fail_inflate(st, stream, CmpStatus.ErrOutputLimitExceeded);
+                        break fsm;
+                    }
+                    if (out_avail <= 0i64) {
+                        stop_status = StepStatus.HasMoreOutput;
+                        break fsm;
+                    }
+                    int64:take = st.stored_rem;
+                    if (take > in_avail) { take = in_avail; }
+                    if (take > out_avail) { take = out_avail; }
+                    in_pos = in_pos + take;
+                    CmpStatus:berr = raw charge_step(
+                        stream, lim, ticks, in_pos, st.bitavail, @committed_in, take, 0i64
+                    );
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_inflate(st, stream, berr);
+                        break fsm;
+                    }
+                    int64:src_start = in_pos - take;
+                    int64:k = 0i64;
+                    while (k < take) decreases (take - k) {
+                        dst[out_pos + k] = src[src_start + k];
+                        k = k + 1i64;
+                    }
+                    if (!contiguous) {
+                        CmpStatus:werr = raw ring_append(@st.ring, window, dst[out_pos...(out_pos + take)]);
+                        if (werr != CmpStatus.Ok) {
+                            drop fail_inflate(st, stream, werr);
+                            break fsm;
+                        }
+                        stream.window_used = st.ring.window_have;
+                    }
+                    out_pos = out_pos + take;
+                    st.stored_rem = st.stored_rem - take;
+                }
+            },
+            (InflatePhase.DynCounts) {
+                BitValue:cnts = raw read_fixed_bits(@st.bitbuf, @st.bitavail, src, @in_pos, 14i64);
+                if (!cnts.ok) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_inflate(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                int64:hlit = ((cnts.value & 31u64) =>! int64) + 257i64;
+                int64:hdist = (((cnts.value >> 5u64) & 31u64) =>! int64) + 1i64;
+                int64:hclen = (((cnts.value >> 10u64) & 15u64) =>! int64) + 4i64;
+                if ((hlit > DEFLATE_MAX_LITLEN_SYMS) || (hdist > DEFLATE_MAX_DIST_SYMS)) {
+                    drop fail_inflate(st, stream, CmpStatus.ErrInvalidHeader);
+                    break fsm;
+                }
+                int64:z = 0i64;
+                while (z < DEFLATE_CODELEN_SYMS) decreases (DEFLATE_CODELEN_SYMS - z) {
+                    lens_buf[z] = 0u8;
+                    z = z + 1i64;
+                }
+                st.hlit = hlit;
+                st.hdist = hdist;
+                st.hclen = hclen;
+                st.cl_idx = 0i64;
+                st.phase = InflatePhase.DynCodeLenLens;
+            },
+            (InflatePhase.DynCodeLenLens) {
+                if (st.cl_idx < st.hclen) {
+                    BitValue:clv = raw read_fixed_bits(@st.bitbuf, @st.bitavail, src, @in_pos, 3i64);
+                    if (!clv.ok) {
+                        if (flush == FlushMode.Finish) {
+                            drop fail_inflate(st, stream, CmpStatus.ErrTruncatedInput);
+                        } else {
+                            stop_status = StepStatus.NeedsMoreInput;
+                        }
+                        break fsm;
+                    }
+                    int64:ord = DEFLATE_CODELEN_ORDER[st.cl_idx] => int64;
+                    lens_buf[ord] = clv.value =>! uint8;
+                    st.cl_idx = st.cl_idx + 1i64;
+                } else {
+                    HuffTableMeta:cm = raw build_codelen_table(
+                        lens_buf[0i64...DEFLATE_CODELEN_SYMS],
+                        tables[CODELEN_OFF...DEFLATE_TABLE_WORDS]
+                    );
+                    if (cm.status != CmpStatus.Ok) {
+                        drop fail_inflate(st, stream, cm.status);
+                        break fsm;
+                    }
+                    CmpStatus:berr = raw charge_step(
+                        stream, lim, ticks, in_pos, st.bitavail, @committed_in, 0i64, cm.entries_used
+                    );
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_inflate(st, stream, berr);
+                        break fsm;
+                    }
+                    st.lens_idx = 0i64;
+                    st.prev_code_len = 0u8;
+                    st.phase = InflatePhase.DynSymbolLens;
+                }
+            },
+            (InflatePhase.DynSymbolLens) {
+                int64:total_syms = st.hlit + st.hdist;
+                if (st.lens_idx < total_syms) {
+                    DecodedSym:ds = raw try_decode_sym(
+                        @st.bitbuf, @st.bitavail, src, @in_pos,
+                        tables[CODELEN_OFF...DEFLATE_TABLE_WORDS],
+                        DEFLATE_CODELEN_ROOT_BITS
+                    );
+                    if (!ds.have) {
+                        if (flush == FlushMode.Finish) {
+                            drop fail_inflate(st, stream, CmpStatus.ErrTruncatedInput);
+                        } else {
+                            stop_status = StepStatus.NeedsMoreInput;
+                        }
+                        break fsm;
+                    }
+                    if ((raw huff_flags(ds.entry)) != HUFF_FLAG_CODELEN) {
+                        drop fail_inflate(st, stream, CmpStatus.ErrInvalidHeader);
+                        break fsm;
+                    }
+                    int64:sym = (raw huff_val(ds.entry)) => int64;
+                    if (sym < 16i64) {
+                        uint8:lv = sym =>! uint8;
+                        lens_buf[st.lens_idx] = lv;
+                        st.prev_code_len = lv;
+                        st.lens_idx = st.lens_idx + 1i64;
+                    } else {
+                        if ((sym == 16i64) && (st.lens_idx == 0i64)) {
+                            drop fail_inflate(st, stream, CmpStatus.ErrRepeatWithNoPrevCodeLen);
+                            break fsm;
+                        }
+                        st.rle_sym = sym;
+                        st.phase = InflatePhase.DynRleExtra;
+                    }
+                } else {
+                    HuffTableMeta:lm = raw build_litlen_table(
+                        lens_buf[0i64...st.hlit],
+                        tables[LITLEN_OFF...DIST_OFF]
+                    );
+                    if (lm.status != CmpStatus.Ok) {
+                        drop fail_inflate(st, stream, lm.status);
+                        break fsm;
+                    }
+                    HuffTableMeta:dm = raw build_dist_table(
+                        lens_buf[st.hlit...(st.hlit + st.hdist)],
+                        tables[DIST_OFF...CODELEN_OFF]
+                    );
+                    if (dm.status != CmpStatus.Ok) {
+                        drop fail_inflate(st, stream, dm.status);
+                        break fsm;
+                    }
+                    CmpStatus:berr = raw charge_step(
+                        stream, lim, ticks, in_pos, st.bitavail, @committed_in,
+                        0i64, lm.entries_used + dm.entries_used
+                    );
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_inflate(st, stream, berr);
+                        break fsm;
+                    }
+                    st.dist_empty = dm.dist_empty;
+                    st.phase = InflatePhase.HuffmanSym;
+                }
+            },
+            (InflatePhase.DynRleExtra) {
+                int64:ebits = is (st.rle_sym == 16i64) : 2i64 : (is (st.rle_sym == 17i64) : 3i64 : 7i64);
+                int64:base_rep = is (st.rle_sym == 16i64) : 3i64 : (is (st.rle_sym == 17i64) : 3i64 : 11i64);
+                BitValue:ev = raw read_fixed_bits(@st.bitbuf, @st.bitavail, src, @in_pos, ebits);
+                if (!ev.ok) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_inflate(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                int64:rep = base_rep + (ev.value =>! int64);
+                int64:total_syms = st.hlit + st.hdist;
+                if (st.lens_idx + rep > total_syms) {
+                    drop fail_inflate(st, stream, CmpStatus.ErrCodeLengthOverrun);
+                    break fsm;
+                }
+                uint8:fill_val = is (st.rle_sym == 16i64) : st.prev_code_len : 0u8;
+                st.prev_code_len = fill_val;
+                int64:r = 0i64;
+                while (r < rep) decreases (rep - r) {
+                    lens_buf[st.lens_idx + r] = fill_val;
+                    r = r + 1i64;
+                }
+                st.lens_idx = st.lens_idx + rep;
+                st.phase = InflatePhase.DynSymbolLens;
+            },
+            (InflatePhase.HuffmanSym) {
+                if ((src.len - in_pos >= 8i64) && (dst.len - out_pos >= 258i64)) {
+                    drop inflate_fast_loop(
+                        st, stream, lim, ticks, src, @in_pos, @committed_in,
+                        window, eff_dict, tables[LITLEN_OFF...DIST_OFF],
+                        tables[DIST_OFF...CODELEN_OFF], dst, @out_pos, contiguous
+                    );
+                    if (st.phase == InflatePhase.Failed) { break fsm; }
+                }
+
+                DecodedSym:ls = raw try_decode_sym(
+                    @st.bitbuf, @st.bitavail, src, @in_pos,
+                    tables[LITLEN_OFF...DIST_OFF],
+                    DEFLATE_LITLEN_ROOT_BITS
+                );
+                if (!ls.have) {
+                    if ((out_pos >= dst.len) && (out_pos > 0i64) && (flush != FlushMode.Finish)) {
+                        stop_status = StepStatus.HasMoreOutput;
+                    } else if (flush == FlushMode.Finish) {
+                        drop fail_inflate(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+
+                uint32:flags = raw huff_flags(ls.entry);
+                if (flags == HUFF_FLAG_LITERAL) {
+                    uint8:lit = ls.entry =>! uint8;
+                    if (stream.total_out >= lim.max_output_bytes) {
+                        drop fail_inflate(st, stream, CmpStatus.ErrOutputLimitExceeded);
+                        break fsm;
+                    }
+                    if (out_pos >= dst.len) {
+                        st.pending_lit = lit;
+                        st.phase = InflatePhase.PendingLit;
+                        stop_status = StepStatus.HasMoreOutput;
+                        break fsm;
+                    }
+                    CmpStatus:berr = raw charge_step(
+                        stream, lim, ticks, in_pos, st.bitavail, @committed_in, 1i64, 0i64
+                    );
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_inflate(st, stream, berr);
+                        break fsm;
+                    }
+                    dst[out_pos] = lit;
+                    if (!contiguous) {
+                        CmpStatus:werr = raw ring_append(@st.ring, window, dst[out_pos...(out_pos + 1i64)]);
+                        if (werr != CmpStatus.Ok) {
+                            drop fail_inflate(st, stream, werr);
+                            break fsm;
+                        }
+                        stream.window_used = st.ring.window_have;
+                    }
+                    out_pos = out_pos + 1i64;
+                } else if (flags == HUFF_FLAG_EOB) {
+                    if (st.bfinal) {
+                        if (!(raw handback_bytes(@st.bitbuf, @st.bitavail, @in_pos, true))) {
+                            drop fail_inflate(st, stream, CmpStatus.ErrInvalidHeader);
+                            break fsm;
+                        }
+                        st.phase = InflatePhase.Done;
+                        stop_status = StepStatus.StreamDone;
+                        break fsm;
+                    }
+                    st.phase = InflatePhase.BlockHeader;
+                } else if (flags == HUFF_FLAG_LENGTH) {
+                    if (st.dist_empty) {
+                        drop fail_inflate(st, stream, CmpStatus.ErrDistanceInLiteralOnlyBlock);
+                        break fsm;
+                    }
+                    st.pending_len = (raw huff_val(ls.entry)) => int64;
+                    int64:lex = (raw huff_extra(ls.entry)) => int64;
+                    if (lex > 0i64) {
+                        st.pending_extra = lex;
+                        st.phase = InflatePhase.HuffmanLenExtra;
+                    } else {
+                        st.phase = InflatePhase.HuffmanDistSym;
+                    }
+                } else {
+                    drop fail_inflate(st, stream, CmpStatus.ErrInvalidDeflateSymbol);
+                    break fsm;
+                }
+            },
+            (InflatePhase.HuffmanLenExtra) {
+                BitValue:lv = raw read_fixed_bits(@st.bitbuf, @st.bitavail, src, @in_pos, st.pending_extra);
+                if (!lv.ok) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_inflate(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                st.pending_len = st.pending_len + (lv.value =>! int64);
+                st.pending_extra = 0i64;
+                st.phase = InflatePhase.HuffmanDistSym;
+            },
+            (InflatePhase.HuffmanDistSym) {
+                DecodedSym:ds = raw try_decode_sym(
+                    @st.bitbuf, @st.bitavail, src, @in_pos,
+                    tables[DIST_OFF...CODELEN_OFF],
+                    DEFLATE_DIST_ROOT_BITS
+                );
+                if (!ds.have) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_inflate(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                if ((raw huff_flags(ds.entry)) != HUFF_FLAG_DIST) {
+                    drop fail_inflate(st, stream, CmpStatus.ErrInvalidDeflateSymbol);
+                    break fsm;
+                }
+                st.pending_dist = (raw huff_val(ds.entry)) => int64;
+                int64:dex = (raw huff_extra(ds.entry)) => int64;
+                if (dex > 0i64) {
+                    st.pending_extra = dex;
+                    st.phase = InflatePhase.HuffmanDistExtra;
+                } else {
+                    int64:max_hist = is (contiguous) : (out_pos + eff_dict.len) : st.ring.window_have;
+                    if ((st.pending_dist <= 0i64) || (st.pending_dist > DEFLATE_WINDOW_BYTES)
+                        || (st.pending_dist > max_hist)) {
+                        drop fail_inflate(st, stream, CmpStatus.ErrDistanceBeforeWindowStart);
+                        break fsm;
+                    }
+                    if (st.pending_len > lim.max_output_bytes - stream.total_out) {
+                        drop fail_inflate(st, stream, CmpStatus.ErrOutputLimitExceeded);
+                        break fsm;
+                    }
+                    st.phase = InflatePhase.CopyMatch;
+                }
+            },
+            (InflatePhase.HuffmanDistExtra) {
+                BitValue:dv = raw read_fixed_bits(@st.bitbuf, @st.bitavail, src, @in_pos, st.pending_extra);
+                if (!dv.ok) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_inflate(st, stream, CmpStatus.ErrTruncatedInput);
+                    } else {
+                        stop_status = StepStatus.NeedsMoreInput;
+                    }
+                    break fsm;
+                }
+                st.pending_dist = st.pending_dist + (dv.value =>! int64);
+                st.pending_extra = 0i64;
+                int64:max_hist = is (contiguous) : (out_pos + eff_dict.len) : st.ring.window_have;
+                if ((st.pending_dist <= 0i64) || (st.pending_dist > DEFLATE_WINDOW_BYTES)
+                    || (st.pending_dist > max_hist)) {
+                    drop fail_inflate(st, stream, CmpStatus.ErrDistanceBeforeWindowStart);
+                    break fsm;
+                }
+                if (st.pending_len > lim.max_output_bytes - stream.total_out) {
+                    drop fail_inflate(st, stream, CmpStatus.ErrOutputLimitExceeded);
+                    break fsm;
+                }
+                st.phase = InflatePhase.CopyMatch;
+            },
+            (*) {
+                break fsm;
+            }
+        }
+    }
+
+    // Hand back unread whole bytes on Done, HasMoreOutput, or Failed; on
+    // NeedsMoreInput keep all buffered prefix bits (< 15) across 1-byte feeds.
+    if (st.phase == InflatePhase.Done) {
+        discard(raw handback_bytes(@st.bitbuf, @st.bitavail, @in_pos, true));
+    } else if ((stop_status == StepStatus.HasMoreOutput) || (st.phase == InflatePhase.Failed)) {
+        int64:can_return = is (st.bitavail > 0i64) : (st.bitavail / 8i64) : 0i64;
+        if (can_return > in_pos) { can_return = in_pos; }
+        if (can_return > 0i64) {
+            in_pos = in_pos - can_return;
+            int64:keep = st.bitavail - can_return * 8i64;
+            st.bitavail = keep;
+            st.bitbuf = raw low_bits(st.bitbuf, keep);
+        }
+    }
+
+    if ((st.phase != InflatePhase.Failed) && (in_pos > committed_in)) {
+        CmpStatus:ferr = raw cmp_advance(stream, lim, ticks, in_pos - committed_in, 0i64, 0i64);
+        if (ferr != CmpStatus.Ok) {
+            drop fail_inflate(st, stream, ferr);
+        } else {
+            committed_in = in_pos;
+        }
+    }
+
+    if (st.phase == InflatePhase.Failed) {
+        pass StepOutcome{
+            status: StepStatus.ErrFailed,
+            err: stream.err,
+            bytes_read: committed_in,
+            bytes_written: out_pos,
+            total_in: stream.total_in,
+            total_out: stream.total_out
+        };
+    }
+
+    pass StepOutcome{
+        status: stop_status,
+        err: CmpStatus.Ok,
+        bytes_read: in_pos,
+        bytes_written: out_pos,
+        total_in: stream.total_in,
+        total_out: stream.total_out
+    };
+};
+
+// Sans-I/O streaming RFC 1951 inflater over a pre-zeroed RingWindow.
+pub func:inflate_step = StepOutcome(InflateState->:st, CmpStream->:stream, CompressLimits:lim,
+                                    TickBudget->:ticks, fixed uint8[]:src, uint8[]:window,
+                                    fixed uint8[]:dict, uint32[]:tables, uint8[]:lens_buf,
+                                    uint8[]:dst, FlushMode:flush) never fails {
+    pass (raw inflate_core(
+        st, stream, lim, ticks, src, window, dict, tables, lens_buf, dst, flush, false
+    ));
+};
+
+// Contiguous one-shot RFC 1951 inflater: `dst` is the full output buffer and
+// history, so no 32 KiB sliding window is allocated.
+pub func:inflate_all = StepOutcome(CompressLimits:lim, fixed uint8[]:src,
+                                   fixed uint8[]:dict, uint8[]:dst) never fails {
+    InflateState:st = raw inflate_init();
+    CmpStream:stream = CmpStream{
+        id: StreamId{ i: 1i64 },
+        active: true,
+        kind: CodecKind.DeflateRaw,
+        level: -1i32,
+        dict: NO_DICT,
+        err: CmpStatus.Ok,
+        total_in: 0i64,
+        total_out: 0i64,
+        window_used: 0i64
+    };
+    TickBudget:ticks = raw cmp_tick_budget(lim);
+    uint32[1572]:tables = [];
+    uint8[318]:lens_buf = [];
+    uint8[1]:no_win = [0u8];
+    StepOutcome:out = raw inflate_core(
+        @st, @stream, lim, @ticks, src, no_win[0i64...0i64],
+        dict, tables[0i64...1572i64], lens_buf[0i64...318i64],
+        dst, FlushMode.Finish, true
+    );
+    if (out.status == StepStatus.HasMoreOutput) {
+        pass StepOutcome{
+            status: StepStatus.ErrFailed,
+            err: CmpStatus.ErrOutputLimitExceeded,
+            bytes_read: out.bytes_read,
+            bytes_written: out.bytes_written,
+            total_in: out.total_in,
+            total_out: out.total_out
+        };
+    }
+    pass out;
+};
