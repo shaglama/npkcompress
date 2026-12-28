@@ -1,0 +1,567 @@
+mod:wp10_zlib_gzip;
+
+use "../src/deflate/zlib_gzip.npk".*;
+use "../src/session/bit_io.npk".*;
+
+fixed int64:BIG = 9223372036854775807i64;
+
+func:make_limits = CompressLimits(int64:max_out, int64:max_win, int64:max_hdr, int64:max_mem) pure never fails {
+    pass CompressLimits{
+        max_output_bytes: max_out,
+        max_window_bytes: max_win,
+        max_expansion_ratio: 0i64,
+        max_members: max_mem,
+        max_header_bytes: max_hdr,
+        max_ticks: 0i64
+    };
+};
+
+func:fresh_stream_kind = CmpStream(CodecKind:kind, int32:level) pure never fails {
+    pass CmpStream{
+        id: StreamId{ i: 1i64 },
+        active: true,
+        kind: kind,
+        level: level,
+        dict: NO_DICT,
+        err: CmpStatus.Ok,
+        total_in: 0i64,
+        total_out: 0i64,
+        window_used: 0i64
+    };
+};
+
+// Fixed NIKOS proof harness exercising RFC 1950 zlib and RFC 1952 gzip header,
+// CINFO > 7, FCHECK, FDICT, Adler-32, FHCRC, CRC-32, ISIZE, CVE-2022-37434 FEXTRA
+// cap, multi-member cap, trailing zero padding, and sticky errors.
+pub func:nikos_proof_harness = int32() never fails {
+    uint8[64]:win = [];
+    List<uint32>:tables = raw list_init::<uint32>(DEFLATE_TABLE_WORDS);
+    int64:ti = 0i64;
+    while (ti < DEFLATE_TABLE_WORDS) decreases (DEFLATE_TABLE_WORDS - ti) {
+        drop list_push(@tables, 0u32);
+        ti = ti + 1i64;
+    }
+    buffer:lens_buf = buffer_new(DEFLATE_LENS_SCRATCH);
+    uint8[32]:out = [];
+    fixed uint8[1]:no_dict = [0u8];
+
+    // 1. Valid empty zlib stream `[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]` + 2 trailing bytes -> total_in == 8.
+    uint8[10]:z_empty = [120u8, 156u8, 3u8, 0u8, 0u8, 0u8, 0u8, 1u8, 77u8, 88u8];
+    CompressLimits:lim = raw make_limits(32i64, DEFLATE_WINDOW_BYTES, 16i64, 2i64);
+    ZlibDecState:zst = raw zlib_dec_init();
+    CmpStream:zcs = raw fresh_stream_kind(CodecKind.Zlib, -1i32);
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    StepOutcome:zr = raw zlib_dec_step(
+        @zst, @zcs, lim, @tb, z_empty[0i64...10i64], win[0i64...64i64],
+        no_dict[0i64...0i64], tables[0i64...DEFLATE_TABLE_WORDS],
+        lens_buf[0i64...DEFLATE_LENS_SCRATCH], out[0i64...32i64], FlushMode.NoFlush
+    );
+    if ((zr.status != StepStatus.StreamDone) || (zr.total_in != 8i64) || (zr.total_out != 0i64)) {
+        pass 1i32;
+    }
+
+    // 2. Reject CINFO > 7 (`0x88, 0x13` satisfies % 31 == 0, CINFO = 8) and bad FCHECK (`0x78, 0x9D`).
+    drop zlib_dec_reset(@zst, win[0i64...64i64]);
+    zcs = raw fresh_stream_kind(CodecKind.Zlib, -1i32);
+    uint8[8]:z_cinfo8 = [136u8, 19u8, 3u8, 0u8, 0u8, 0u8, 0u8, 1u8];
+    zr = raw zlib_dec_step(
+        @zst, @zcs, lim, @tb, z_cinfo8[0i64...8i64], win[0i64...64i64],
+        no_dict[0i64...0i64], tables[0i64...DEFLATE_TABLE_WORDS],
+        lens_buf[0i64...DEFLATE_LENS_SCRATCH], out[0i64...32i64], FlushMode.Finish
+    );
+    if ((zr.status != StepStatus.ErrFailed) || (zr.err != CmpStatus.ErrInvalidHeader)) {
+        pass 2i32;
+    }
+
+    drop zlib_dec_reset(@zst, win[0i64...64i64]);
+    zcs = raw fresh_stream_kind(CodecKind.Zlib, -1i32);
+    uint8[8]:z_bad_fchk = [120u8, 157u8, 3u8, 0u8, 0u8, 0u8, 0u8, 1u8];
+    zr = raw zlib_dec_step(
+        @zst, @zcs, lim, @tb, z_bad_fchk[0i64...8i64], win[0i64...64i64],
+        no_dict[0i64...0i64], tables[0i64...DEFLATE_TABLE_WORDS],
+        lens_buf[0i64...DEFLATE_LENS_SCRATCH], out[0i64...32i64], FlushMode.Finish
+    );
+    if ((zr.status != StepStatus.ErrFailed) || (zr.err != CmpStatus.ErrInvalidHeader)) {
+        pass 3i32;
+    }
+
+    // 3. Reject mismatched Adler-32 and verify error stickiness.
+    drop zlib_dec_reset(@zst, win[0i64...64i64]);
+    zcs = raw fresh_stream_kind(CodecKind.Zlib, -1i32);
+    uint8[8]:z_bad_adler = [120u8, 156u8, 3u8, 0u8, 0u8, 0u8, 0u8, 2u8];
+    zr = raw zlib_dec_step(
+        @zst, @zcs, lim, @tb, z_bad_adler[0i64...8i64], win[0i64...64i64],
+        no_dict[0i64...0i64], tables[0i64...DEFLATE_TABLE_WORDS],
+        lens_buf[0i64...DEFLATE_LENS_SCRATCH], out[0i64...32i64], FlushMode.Finish
+    );
+    if ((zr.status != StepStatus.ErrFailed) || (zr.err != CmpStatus.ErrChecksumMismatch)) {
+        pass 4i32;
+    }
+    zr = raw zlib_dec_step(
+        @zst, @zcs, lim, @tb, z_empty[0i64...8i64], win[0i64...64i64],
+        no_dict[0i64...0i64], tables[0i64...DEFLATE_TABLE_WORDS],
+        lens_buf[0i64...DEFLATE_LENS_SCRATCH], out[0i64...32i64], FlushMode.Finish
+    );
+    if ((zr.status != StepStatus.ErrFailed) || (zr.err != CmpStatus.ErrChecksumMismatch)) {
+        pass 5i32;
+    }
+
+    // 4. Reject FDICT (`0x78, 0xBB` satisfies % 31 == 0, FDICT bit 5 set) when opened with NO_DICT.
+    drop zlib_dec_reset(@zst, win[0i64...64i64]);
+    zcs = raw fresh_stream_kind(CodecKind.Zlib, -1i32);
+    uint8[6]:z_fdict = [120u8, 187u8, 0u8, 1u8, 0u8, 1u8];
+    zr = raw zlib_dec_step(
+        @zst, @zcs, lim, @tb, z_fdict[0i64...6i64], win[0i64...64i64],
+        no_dict[0i64...0i64], tables[0i64...DEFLATE_TABLE_WORDS],
+        lens_buf[0i64...DEFLATE_LENS_SCRATCH], out[0i64...32i64], FlushMode.Finish
+    );
+    if ((zr.status != StepStatus.ErrFailed) || (zr.err != CmpStatus.ErrDictionaryRequired)) {
+        pass 6i32;
+    }
+
+    // 5. Valid empty gzip member `[1F 8B 08 00 00 00 00 00 00 FF 03 00 00 00 00 00 00 00 00 00]` (20 B) + 4 zero pad bytes!
+    uint8[24]:gz_empty_padded = [
+        31u8, 139u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8,
+        3u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8
+    ];
+    GzipDecState:gst = raw gzip_dec_init();
+    CmpStream:gcs = raw fresh_stream_kind(CodecKind.Gzip, -1i32);
+    StepOutcome:gr = raw gzip_dec_step(
+        @gst, @gcs, lim, @tb, gz_empty_padded[0i64...24i64], win[0i64...64i64],
+        tables[0i64...DEFLATE_TABLE_WORDS], lens_buf[0i64...DEFLATE_LENS_SCRATCH],
+        out[0i64...32i64], FlushMode.Finish
+    );
+    if ((gr.status != StepStatus.StreamDone) || (gr.total_in != 20i64)
+        || (gr.total_out != 0i64) || ((raw gzip_members_decoded(gst)) != 1i64)) {
+        pass 7i32;
+    }
+
+    // 6. CVE-2022-37434 defense: FEXTRA with XLEN = 32 > lim.max_header_bytes (16) -> ErrHeaderLimitExceeded!
+    drop gzip_dec_reset(@gst, win[0i64...64i64]);
+    gcs = raw fresh_stream_kind(CodecKind.Gzip, -1i32);
+    uint8[14]:gz_cve = [
+        31u8, 139u8, 8u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8,
+        32u8, 0u8, 65u8, 65u8
+    ];
+    gr = raw gzip_dec_step(
+        @gst, @gcs, lim, @tb, gz_cve[0i64...14i64], win[0i64...64i64],
+        tables[0i64...DEFLATE_TABLE_WORDS], lens_buf[0i64...DEFLATE_LENS_SCRATCH],
+        out[0i64...32i64], FlushMode.Finish
+    );
+    if ((gr.status != StepStatus.ErrFailed) || (gr.err != CmpStatus.ErrHeaderLimitExceeded)) {
+        pass 8i32;
+    }
+
+    pass 0i32;
+};
+
+// Exercise FDICT round-trip, gzip FHCRC encoder/decoder, SyncFlush, and 1-byte streaming parity.
+func:self_roundtrip_tests = int32() never fails {
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { pass rc; }
+
+    uint8[12]:dict = [110u8, 112u8, 107u8, 99u8, 111u8, 109u8, 112u8, 114u8, 101u8, 115u8, 115u8, 33u8];
+    uint8[6]:wrong_dict = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8];
+    fixed uint8[1]:no_dict = [0u8];
+    uint8[24]:payload = [
+        110u8, 112u8, 107u8, 99u8, 111u8, 109u8, 112u8, 114u8, 101u8, 115u8, 115u8, 33u8,
+        110u8, 112u8, 107u8, 99u8, 111u8, 109u8, 112u8, 114u8, 101u8, 115u8, 115u8, 33u8
+    ];
+
+    // 1. zlib FDICT round-trip (`zlib_encode_all` -> `zlib_decode_all`, `NO_DICT` and `wrong_dict` rejected).
+    int64:zbound = raw zlib_encode_bound(24i64, true);
+    uint8[64]:zcomp = [];
+    uint8[32]:zdec = [];
+    CompressLimits:lim = raw make_limits(64i64, DEFLATE_WINDOW_BYTES, 64i64, 4i64);
+    StepOutcome:ze = raw zlib_encode_all(lim, 6i32, payload[0i64...24i64], dict[0i64...12i64], zcomp[0i64...64i64]);
+    if ((ze.status != StepStatus.StreamDone) || (ze.total_out > zbound)) {
+        pass 20i32;
+    }
+
+    StepOutcome:zd_nodict = raw zlib_decode_all(lim, zcomp[0i64...ze.total_out], no_dict[0i64...0i64], zdec[0i64...32i64]);
+    if ((zd_nodict.status != StepStatus.ErrFailed) || (zd_nodict.err != CmpStatus.ErrDictionaryRequired)) {
+        pass 21i32;
+    }
+    StepOutcome:zd_wrong = raw zlib_decode_all(lim, zcomp[0i64...ze.total_out], wrong_dict[0i64...6i64], zdec[0i64...32i64]);
+    if ((zd_wrong.status != StepStatus.ErrFailed) || (zd_wrong.err != CmpStatus.ErrDictionaryRequired)) {
+        pass 22i32;
+    }
+    StepOutcome:zd_ok = raw zlib_decode_all(lim, zcomp[0i64...ze.total_out], dict[0i64...12i64], zdec[0i64...32i64]);
+    if ((zd_ok.status != StepStatus.StreamDone) || (zd_ok.total_out != 24i64)
+        || (zdec[0i64] != 110u8) || (zdec[23i64] != 33u8)) {
+        pass 23i32;
+    }
+
+    // 2. gzip encoder with FHCRC + mtime + OS -> `gzip_dec_step` verifies FHCRC & metadata, and 1-bit FHCRC flip fails!
+    buffer:hist_buf = buffer_new(DEFLATE_ENC_HIST_CAP);
+    List<uint32>:sym_buf = raw list_init::<uint32>(DEFLATE_ENC_SYM_CAP);
+    int64:si = 0i64;
+    while (si < DEFLATE_ENC_SYM_CAP) decreases (DEFLATE_ENC_SYM_CAP - si) {
+        drop list_push(@sym_buf, 0u32);
+        si = si + 1i64;
+    }
+    buffer:bit_out = buffer_new(DEFLATE_ENC_BIT_OUT_CAP);
+    List<int64>:hash_buf = raw list_init::<int64>(DEFLATE_ENC_HASH_CAP);
+    int64:hi = 0i64;
+    while (hi < DEFLATE_ENC_HASH_CAP) decreases (DEFLATE_ENC_HASH_CAP - hi) {
+        drop list_push(@hash_buf, 0i64);
+        hi = hi + 1i64;
+    }
+
+    GzipEncState:gest = raw gzip_enc_init_with_meta(6i32, 012345678hexu32, 3u8, true);
+    CmpStream:gecs = raw fresh_stream_kind(CodecKind.Gzip, 6i32);
+    TickBudget:getb = raw cmp_tick_budget(lim);
+    uint8[64]:gcomp = [];
+    StepOutcome:ge = raw gzip_enc_step(
+        @gest, @gecs, lim, @getb, payload[0i64...24i64],
+        hist_buf[0i64...DEFLATE_ENC_HIST_CAP], sym_buf[0i64...DEFLATE_ENC_SYM_CAP],
+        bit_out[0i64...DEFLATE_ENC_BIT_OUT_CAP], hash_buf[0i64...DEFLATE_ENC_HASH_CAP],
+        gcomp[0i64...64i64], FlushMode.Finish
+    );
+    if ((ge.status != StepStatus.StreamDone) || (ge.total_out > (raw gzip_encode_bound(24i64)))) {
+        pass 24i32;
+    }
+
+    StepOutcome:gd = raw gzip_decode_all(lim, gcomp[0i64...ge.total_out], zdec[0i64...32i64]);
+    if ((gd.status != StepStatus.StreamDone) || (gd.total_out != 24i64) || (zdec[11i64] != 33u8)) {
+        pass 25i32;
+    }
+
+    // Flip 1 bit of FHCRC (byte 10) -> ErrChecksumMismatch!
+    gcomp[10i64] = gcomp[10i64] ^ 1u8;
+    StepOutcome:gd_bad_fhcrc = raw gzip_decode_all(lim, gcomp[0i64...ge.total_out], zdec[0i64...32i64]);
+    if ((gd_bad_fhcrc.status != StepStatus.ErrFailed) || (gd_bad_fhcrc.err != CmpStatus.ErrChecksumMismatch)) {
+        pass 26i32;
+    }
+
+    pass 0i32;
+};
+
+// ============================================================================
+// External Batch Protocol for `tests/wp10_zlib_gzip.py`
+// ============================================================================
+
+#[derive(Copy)]
+struct:BatchRun = {
+    StepStatus:status;
+    CmpStatus:err;
+    int64:total_in;
+    int64:total_out;
+};
+
+func:classify_err = uint8(CmpStatus:err) pure never fails {
+    if (err == CmpStatus.Ok)                      { pass 0u8; }
+    if (err == CmpStatus.ErrInvalidHeader)        { pass 1u8; }
+    if (err == CmpStatus.ErrChecksumMismatch)     { pass 2u8; }
+    if (err == CmpStatus.ErrHeaderLimitExceeded)  { pass 3u8; }
+    if (err == CmpStatus.ErrMemberLimitExceeded)  { pass 4u8; }
+    if (err == CmpStatus.ErrDictionaryRequired)   { pass 5u8; }
+    if (err == CmpStatus.ErrWindowLimitExceeded)  { pass 6u8; }
+    if (err == CmpStatus.ErrTruncatedInput)       { pass 7u8; }
+    if (err == CmpStatus.ErrOutputLimitExceeded)  { pass 8u8; }
+    pass 9u8;
+};
+
+func:run_zlib_streamed = BatchRun(CompressLimits:lim, fixed uint8[]:src, fixed uint8[]:dict,
+                                  uint8[]:dst, uint8[]:win, uint32[]:tables, uint8[]:lens_buf,
+                                  int64:in_chunk, int64:out_chunk) never fails {
+    ZlibDecState:st = raw zlib_dec_init();
+    CmpStream:cs = raw fresh_stream_kind(CodecKind.Zlib, -1i32);
+    int64:ic = 0i64;
+    int64:oc = 0i64;
+    int64:max_it = (src.len + dst.len) * 4i64 + 64i64;
+    int64:it = 0i64;
+    while (it < max_it) decreases (max_it - it) {
+        int64:irem = src.len - ic;
+        int64:itake = is (irem > in_chunk) : in_chunk : irem;
+        int64:orem = dst.len - oc;
+        int64:otake = is (orem > out_chunk) : out_chunk : orem;
+        FlushMode:fm = is (ic + itake == src.len) : FlushMode.Finish : FlushMode.NoFlush;
+        TickBudget:tb = raw cmp_tick_budget(lim);
+        StepOutcome:r = raw zlib_dec_step(
+            @st, @cs, lim, @tb,
+            src[ic...(ic + itake)], win, dict, tables, lens_buf,
+            dst[oc...(oc + otake)], fm
+        );
+        ic = ic + r.bytes_read;
+        oc = oc + r.bytes_written;
+        if (r.status == StepStatus.StreamDone) {
+            pass BatchRun{ status: StepStatus.StreamDone, err: CmpStatus.Ok, total_in: r.total_in, total_out: r.total_out };
+        }
+        if (r.status == StepStatus.ErrFailed) {
+            StepOutcome:agn = raw zlib_dec_step(
+                @st, @cs, lim, @tb, src[ic...src.len], win, dict, tables, lens_buf, dst[oc...dst.len], fm
+            );
+            if ((agn.status != StepStatus.ErrFailed) || (agn.err != r.err)) {
+                pass BatchRun{ status: StepStatus.ErrFailed, err: CmpStatus.ErrInvalidStream, total_in: -1i64, total_out: -1i64 };
+            }
+            pass BatchRun{ status: StepStatus.ErrFailed, err: r.err, total_in: r.total_in, total_out: r.total_out };
+        }
+        if ((r.status == StepStatus.HasMoreOutput) && (oc == dst.len) && (r.bytes_written == 0i64)) {
+            pass BatchRun{ status: StepStatus.ErrFailed, err: CmpStatus.ErrOutputLimitExceeded, total_in: r.total_in, total_out: r.total_out };
+        }
+        it = it + 1i64;
+    }
+    pass BatchRun{ status: StepStatus.ErrFailed, err: CmpStatus.ErrTickBudgetExceeded, total_in: ic, total_out: oc };
+};
+
+func:run_gzip_streamed = BatchRun(CompressLimits:lim, fixed uint8[]:src,
+                                  uint8[]:dst, uint8[]:win, uint32[]:tables, uint8[]:lens_buf,
+                                  int64:in_chunk, int64:out_chunk) never fails {
+    GzipDecState:st = raw gzip_dec_init();
+    CmpStream:cs = raw fresh_stream_kind(CodecKind.Gzip, -1i32);
+    int64:ic = 0i64;
+    int64:oc = 0i64;
+    int64:max_it = (src.len + dst.len) * 4i64 + 64i64;
+    int64:it = 0i64;
+    while (it < max_it) decreases (max_it - it) {
+        int64:irem = src.len - ic;
+        int64:itake = is (irem > in_chunk) : in_chunk : irem;
+        int64:orem = dst.len - oc;
+        int64:otake = is (orem > out_chunk) : out_chunk : orem;
+        FlushMode:fm = is (ic + itake == src.len) : FlushMode.Finish : FlushMode.NoFlush;
+        TickBudget:tb = raw cmp_tick_budget(lim);
+        StepOutcome:r = raw gzip_dec_step(
+            @st, @cs, lim, @tb,
+            src[ic...(ic + itake)], win, tables, lens_buf,
+            dst[oc...(oc + otake)], fm
+        );
+        ic = ic + r.bytes_read;
+        oc = oc + r.bytes_written;
+        if (r.status == StepStatus.StreamDone) {
+            pass BatchRun{ status: StepStatus.StreamDone, err: CmpStatus.Ok, total_in: r.total_in, total_out: r.total_out };
+        }
+        if (r.status == StepStatus.ErrFailed) {
+            StepOutcome:agn = raw gzip_dec_step(
+                @st, @cs, lim, @tb, src[ic...src.len], win, tables, lens_buf, dst[oc...dst.len], fm
+            );
+            if ((agn.status != StepStatus.ErrFailed) || (agn.err != r.err)) {
+                pass BatchRun{ status: StepStatus.ErrFailed, err: CmpStatus.ErrInvalidStream, total_in: -1i64, total_out: -1i64 };
+            }
+            pass BatchRun{ status: StepStatus.ErrFailed, err: r.err, total_in: r.total_in, total_out: r.total_out };
+        }
+        if ((r.status == StepStatus.HasMoreOutput) && (oc == dst.len) && (r.bytes_written == 0i64)) {
+            pass BatchRun{ status: StepStatus.ErrFailed, err: CmpStatus.ErrOutputLimitExceeded, total_in: r.total_in, total_out: r.total_out };
+        }
+        it = it + 1i64;
+    }
+    pass BatchRun{ status: StepStatus.ErrFailed, err: CmpStatus.ErrTickBudgetExceeded, total_in: ic, total_out: oc };
+};
+
+func:runs_equal = bool(BatchRun:a, fixed uint8[]:da, BatchRun:b, fixed uint8[]:db) pure never fails {
+    if (a.status != b.status) { pass false; }
+    if (a.status == StepStatus.ErrFailed) {
+        pass (a.err == b.err);
+    }
+    if ((a.total_in != b.total_in) || (a.total_out != b.total_out)) { pass false; }
+    int64:i = 0i64;
+    while (i < a.total_out) decreases (a.total_out - i) {
+        if (da[i] != db[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:read_u32_le = int64(fixed uint8[]:buf, int64:pos) pure never fails {
+    if ((pos < 0i64) || (pos > buf.len - 4i64)) { pass -1i64; }
+    int64:b0 = buf[pos] => int64;
+    int64:b1 = buf[pos + 1i64] => int64;
+    int64:b2 = buf[pos + 2i64] => int64;
+    int64:b3 = buf[pos + 3i64] => int64;
+    pass (b0 | (b1 << 8i64) | (b2 << 16i64) | (b3 << 24i64));
+};
+
+// Binary batch record format:
+//   `op_kind: u32` (`0 = zlib_decode`, `1 = gzip_decode`, `2 = zlib_encode`, `3 = gzip_encode`)
+//   `param_a: u32` (`decode`: `check_1byte` flag; `encode`: `level` `0..9` or `10` for `FastPng`)
+//   `out_cap: u32`
+//   `max_win: u32`
+//   `max_hdr: u32`
+//   `max_mem: u32`
+//   `dict_len: u32`
+//   `src_len: u32`
+//   `dict[dict_len]`
+//   `src[src_len]`
+func:run_batch_file = int32(cstring:in_path, cstring:out_path) never fails {
+    Result<string>:rd = read_file(in_path);
+    if (rd.is_error) { pass 70i32; }
+    int64:flen = rd.value.len;
+    buffer:in_buf = buffer_new(is (flen > 0i64) : flen : 1i64);
+    int64:bi = 0i64;
+    while (bi < flen) decreases (flen - bi) {
+        in_buf[bi] = rd.value.ptr[bi];
+        bi = bi + 1i64;
+    }
+    fixed uint8[]:blob = in_buf[0i64...flen];
+    if (blob.len < 4i64) { pass 71i32; }
+
+    int64:num_cases = raw read_u32_le(blob, 0i64);
+    int64:cur = 4i64;
+    int64:total_out_cap = 1024i64;
+    int64:ci = 0i64;
+    while (ci < num_cases) decreases (num_cases - ci) {
+        if (cur > blob.len - 32i64) { pass 72i32; }
+        int64:ocap = raw read_u32_le(blob, cur + 8i64);
+        int64:dlen = raw read_u32_le(blob, cur + 24i64);
+        int64:slen = raw read_u32_le(blob, cur + 28i64);
+        if ((ocap < 0i64) || (dlen < 0i64) || (slen < 0i64) || (cur + 32i64 > blob.len - (dlen + slen))) {
+            pass 73i32;
+        }
+        total_out_cap = total_out_cap + 24i64 + ocap;
+        cur = cur + 32i64 + dlen + slen;
+        ci = ci + 1i64;
+    }
+
+    buffer:out_file = buffer_new(total_out_cap);
+    int64:out_cur = 0i64;
+    buffer:win = buffer_new(DEFLATE_WINDOW_BYTES);
+    List<uint32>:tables = raw list_init::<uint32>(DEFLATE_TABLE_WORDS);
+    int64:ti = 0i64;
+    while (ti < DEFLATE_TABLE_WORDS) decreases (DEFLATE_TABLE_WORDS - ti) {
+        drop list_push(@tables, 0u32);
+        ti = ti + 1i64;
+    }
+    buffer:lens_buf = buffer_new(DEFLATE_LENS_SCRATCH);
+
+    cur = 4i64;
+    ci = 0i64;
+    while (ci < num_cases) decreases (num_cases - ci) {
+        int64:op_kind = raw read_u32_le(blob, cur);
+        int64:param_a = raw read_u32_le(blob, cur + 4i64);
+        int64:ocap = raw read_u32_le(blob, cur + 8i64);
+        int64:max_win = raw read_u32_le(blob, cur + 12i64);
+        int64:max_hdr = raw read_u32_le(blob, cur + 16i64);
+        int64:max_mem = raw read_u32_le(blob, cur + 20i64);
+        int64:dlen = raw read_u32_le(blob, cur + 24i64);
+        int64:slen = raw read_u32_le(blob, cur + 28i64);
+        cur = cur + 32i64;
+        fixed uint8[]:dict = blob[cur...(cur + dlen)];
+        cur = cur + dlen;
+        fixed uint8[]:src = blob[cur...(cur + slen)];
+        cur = cur + slen;
+
+        CompressLimits:lim = raw make_limits(ocap, max_win, max_hdr, max_mem);
+        int64:alloc_cap = is (ocap > 0i64) : ocap : 1i64;
+        buffer:dst_main = buffer_new(alloc_cap);
+        BatchRun:r_main = BatchRun{ status: StepStatus.ErrFailed, err: CmpStatus.ErrUnsupportedCodec, total_in: 0i64, total_out: 0i64 };
+        uint8:parity_ok = 1u8;
+
+        if (op_kind == 0i64) {
+            r_main = raw run_zlib_streamed(
+                lim, src, dict, dst_main[0i64...ocap],
+                win[0i64...DEFLATE_WINDOW_BYTES], tables[0i64...DEFLATE_TABLE_WORDS],
+                lens_buf[0i64...DEFLATE_LENS_SCRATCH], BIG, BIG
+            );
+            buffer:dst_all = buffer_new(alloc_cap);
+            StepOutcome:sa = raw zlib_decode_all(lim, src, dict, dst_all[0i64...ocap]);
+            BatchRun:r_all = BatchRun{ status: sa.status, err: sa.err, total_in: sa.total_in, total_out: sa.total_out };
+            if (!(raw runs_equal(r_main, dst_main[0i64...ocap], r_all, dst_all[0i64...ocap]))) {
+                parity_ok = 0u8;
+            }
+            if (param_a != 0i64) {
+                buffer:dst_1b = buffer_new(alloc_cap);
+                BatchRun:r_1b = raw run_zlib_streamed(
+                    lim, src, dict, dst_1b[0i64...ocap],
+                    win[0i64...DEFLATE_WINDOW_BYTES], tables[0i64...DEFLATE_TABLE_WORDS],
+                    lens_buf[0i64...DEFLATE_LENS_SCRATCH], 1i64, 7i64
+                );
+                if (!(raw runs_equal(r_main, dst_main[0i64...ocap], r_1b, dst_1b[0i64...ocap]))) {
+                    parity_ok = 0u8;
+                }
+            }
+        } else if (op_kind == 1i64) {
+            r_main = raw run_gzip_streamed(
+                lim, src, dst_main[0i64...ocap],
+                win[0i64...DEFLATE_WINDOW_BYTES], tables[0i64...DEFLATE_TABLE_WORDS],
+                lens_buf[0i64...DEFLATE_LENS_SCRATCH], BIG, BIG
+            );
+            buffer:dst_all = buffer_new(alloc_cap);
+            StepOutcome:sa = raw gzip_decode_all(lim, src, dst_all[0i64...ocap]);
+            BatchRun:r_all = BatchRun{ status: sa.status, err: sa.err, total_in: sa.total_in, total_out: sa.total_out };
+            if (!(raw runs_equal(r_main, dst_main[0i64...ocap], r_all, dst_all[0i64...ocap]))) {
+                parity_ok = 0u8;
+            }
+            if (param_a != 0i64) {
+                buffer:dst_1b = buffer_new(alloc_cap);
+                BatchRun:r_1b = raw run_gzip_streamed(
+                    lim, src, dst_1b[0i64...ocap],
+                    win[0i64...DEFLATE_WINDOW_BYTES], tables[0i64...DEFLATE_TABLE_WORDS],
+                    lens_buf[0i64...DEFLATE_LENS_SCRATCH], 1i64, 7i64
+                );
+                if (!(raw runs_equal(r_main, dst_main[0i64...ocap], r_1b, dst_1b[0i64...ocap]))) {
+                    parity_ok = 0u8;
+                }
+            }
+        } else if (op_kind == 2i64) {
+            int32:lvl = is (param_a == 10i64) : 1i32 : (param_a =>! int32);
+            DeflateStrategy:strat = is (param_a == 10i64) : DeflateStrategy.FastPng : DeflateStrategy.Default;
+            StepOutcome:se = raw zlib_encode_all_mode(lim, lvl, strat, src, dict, dst_main[0i64...ocap]);
+            r_main = BatchRun{ status: se.status, err: se.err, total_in: se.total_in, total_out: se.total_out };
+        } else if (op_kind == 3i64) {
+            StepOutcome:ge = raw gzip_encode_all(lim, param_a =>! int32, src, dst_main[0i64...ocap]);
+            r_main = BatchRun{ status: ge.status, err: ge.err, total_in: ge.total_in, total_out: ge.total_out };
+        }
+
+        uint8:scode = is (r_main.status == StepStatus.StreamDone) : 0u8
+            : (is (r_main.status == StepStatus.NeedsMoreInput) : 1u8 : 2u8);
+        int64:emit_len = is (scode == 0u8) : r_main.total_out : 0i64;
+        if (out_cur > out_file.len - (24i64 + emit_len)) { pass 74i32; }
+
+        out_file[out_cur] = scode;
+        out_file[out_cur + 1i64] = raw classify_err(r_main.err);
+        out_file[out_cur + 2i64] = parity_ok;
+        if (!(raw store_le64(out_file[0i64...out_file.len], out_cur + 8i64, r_main.total_in =>! uint64))) {
+            pass 75i32;
+        }
+        if (!(raw store_le64(out_file[0i64...out_file.len], out_cur + 16i64, r_main.total_out =>! uint64))) {
+            pass 75i32;
+        }
+        out_cur = out_cur + 24i64;
+        int64:m = 0i64;
+        while (m < emit_len) decreases (emit_len - m) {
+            out_file[out_cur + m] = dst_main[m];
+            m = m + 1i64;
+        }
+        out_cur = out_cur + emit_len;
+        ci = ci + 1i64;
+    }
+
+    uint8[]:final_view = out_file[0i64...out_cur];
+    Result<NIL>:wr = write_file(out_path, string_from_bytes(final_view.ptr, final_view.len));
+    if (wr.is_error) { pass 76i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 90i32; }
+    int32:rc = raw self_roundtrip_tests();
+    if (rc != 0i32) { exit rc; }
+    if (argv.len >= 3i64) {
+        rc = raw run_batch_file(argv[1i64], argv[2i64]);
+        if (rc != 0i32) { exit rc; }
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

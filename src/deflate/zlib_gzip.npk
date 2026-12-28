@@ -1,0 +1,1816 @@
+mod:zlib_gzip;
+
+pub use "../contracts/stream_types.npk".*;
+pub use "../session/cmp_session.npk".*;
+pub use "../checksum/adler_crc32.npk".*;
+pub use "./inflate.npk".*;
+pub use "./deflate_enc.npk".*;
+
+// RFC 1952 §2.3.1 gzip header flag bits.
+pub fixed uint8:GZIP_FLG_FTEXT    = 1u8;
+pub fixed uint8:GZIP_FLG_FHCRC    = 2u8;
+pub fixed uint8:GZIP_FLG_FEXTRA   = 4u8;
+pub fixed uint8:GZIP_FLG_FNAME    = 8u8;
+pub fixed uint8:GZIP_FLG_FCOMMENT = 16u8;
+fixed uint8:GZIP_FLG_RESERVED     = 224u8;  // 0xE0: bits 5..7 must be zero
+
+// ============================================================================
+// 1. RFC 1950 `zlib` Streaming & One-Shot Decoder
+// ============================================================================
+
+#[derive(Copy)]
+pub enum:ZlibDecPhase = {
+    Header;
+    DictIdBytes;
+    InflateBody;
+    Trailer;
+    Done;
+    Failed;
+};
+
+#[derive(Copy)]
+pub struct:ZlibDecState = {
+    sealed ZlibDecPhase:phase;
+    sealed CmpStatus:last_err;
+    sealed uint8[4]:scratch;
+    sealed int64:scratch_have;
+    sealed int64:window_cap_needed;
+    sealed bool:use_dict;
+    sealed uint32:adler;
+    sealed InflateState:inf;
+};
+
+pub func:zlib_dec_init = ZlibDecState() pure never fails {
+    uint8[4]:z4 = [0u8, 0u8, 0u8, 0u8];
+    pass ZlibDecState{
+        phase: ZlibDecPhase.Header,
+        last_err: CmpStatus.Ok,
+        scratch: z4,
+        scratch_have: 0i64,
+        window_cap_needed: DEFLATE_WINDOW_BYTES,
+        use_dict: false,
+        adler: ADLER32_INIT,
+        inf: raw inflate_init()
+    };
+};
+
+pub func:zlib_dec_reset = NIL(ZlibDecState->:st, uint8[]:window) never fails {
+    InflateState:prev_inf = st.inf;
+    drop inflate_reset(@prev_inf, window);
+    <-st = raw zlib_dec_init();
+    st.inf = prev_inf;
+    pass NIL;
+};
+
+func:fail_zlib_dec = NIL(ZlibDecState->:st, CmpStream->:stream, CmpStatus:err) never fails {
+    stream.err = err;
+    st.last_err = err;
+    st.phase = ZlibDecPhase.Failed;
+    pass NIL;
+};
+
+func:read_be32_arr = uint32(uint8[4]:b) pure never fails {
+    pass (((b[0i64] => uint32) << 24u32)
+        | ((b[1i64] => uint32) << 16u32)
+        | ((b[2i64] => uint32) << 8u32)
+        | (b[3i64] => uint32));
+};
+
+// RFC 1950 §2.2 header validator: CM == 8, CINFO <= 7, (CMF*256 + FLG) % 31 == 0.
+pub func:zlib_validate_header_pair = CmpStatus(uint8:cmf, uint8:flg, CompressLimits:lim) pure never fails {
+    int64:cm = (cmf => int64) & 15i64;
+    int64:cinfo = ((cmf => int64) >> 4i64) & 15i64;
+    if ((cm != 8i64) || (cinfo > 7i64)) {
+        pass CmpStatus.ErrInvalidHeader;
+    }
+    int64:hdr16 = ((cmf => int64) << 8i64) | (flg => int64);
+    if ((hdr16 % 31i64) != 0i64) {
+        pass CmpStatus.ErrInvalidHeader;
+    }
+    int64:req_win = 1i64 << (cinfo + 8i64);
+    if ((lim.max_window_bytes > 0i64) && (req_win > lim.max_window_bytes)) {
+        pass CmpStatus.ErrWindowLimitExceeded;
+    }
+    pass CmpStatus.Ok;
+};
+
+pub func:zlib_dec_step = StepOutcome(ZlibDecState->:st, CmpStream->:stream,
+                                     CompressLimits:lim, TickBudget->:ticks,
+                                     fixed uint8[]:src, uint8[]:window,
+                                     fixed uint8[]:dict, uint32[]:tables,
+                                     uint8[]:lens_buf, uint8[]:dst,
+                                     FlushMode:flush) never fails {
+    if (stream.err != CmpStatus.Ok) {
+        st.last_err = stream.err;
+        st.phase = ZlibDecPhase.Failed;
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (st.phase == ZlibDecPhase.Failed) {
+        CmpStatus:sticky = is (st.last_err != CmpStatus.Ok) : st.last_err : CmpStatus.ErrInvalidHeader;
+        stream.err = sticky;
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: sticky,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (flush == FlushMode.SyncFlush) {
+        drop fail_zlib_dec(st, stream, CmpStatus.ErrInvalidFlush);
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (st.phase == ZlibDecPhase.Done) {
+        pass StepOutcome{
+            status: StepStatus.StreamDone, err: CmpStatus.Ok,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+
+    int64:in_pos = 0i64;
+    int64:out_pos = 0i64;
+    fixed uint8[1]:no_dict = [0u8];
+
+    int64:step_guard = 0i64;
+    fsm: while (step_guard < 16i64) decreases (16i64 - step_guard) {
+        step_guard = step_guard + 1i64;
+        pick (st.phase) {
+            (ZlibDecPhase.Header) {
+                while ((st.scratch_have < 2i64) && (in_pos < src.len)) decreases (2i64 - st.scratch_have) {
+                    CmpStatus:berr = raw cmp_advance(stream, lim, ticks, 1i64, 0i64, 0i64);
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_zlib_dec(st, stream, berr);
+                        break fsm;
+                    }
+                    st.scratch[st.scratch_have] = src[in_pos];
+                    st.scratch_have = st.scratch_have + 1i64;
+                    in_pos = in_pos + 1i64;
+                }
+                if (st.scratch_have < 2i64) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_zlib_dec(st, stream, CmpStatus.ErrTruncatedInput);
+                    }
+                    break fsm;
+                }
+                uint8:cmf = st.scratch[0i64];
+                uint8:flg = st.scratch[1i64];
+                CmpStatus:herr = raw zlib_validate_header_pair(cmf, flg, lim);
+                if (herr != CmpStatus.Ok) {
+                    drop fail_zlib_dec(st, stream, herr);
+                    break fsm;
+                }
+                st.scratch_have = 0i64;
+                bool:fdict = ((flg & 32u8) != 0u8);
+                if (fdict) {
+                    if (dict.len == 0i64) {
+                        drop fail_zlib_dec(st, stream, CmpStatus.ErrDictionaryRequired);
+                        break fsm;
+                    }
+                    st.use_dict = true;
+                    st.phase = ZlibDecPhase.DictIdBytes;
+                } else {
+                    st.use_dict = false;
+                    st.phase = ZlibDecPhase.InflateBody;
+                }
+            },
+            (ZlibDecPhase.DictIdBytes) {
+                while ((st.scratch_have < 4i64) && (in_pos < src.len)) decreases (4i64 - st.scratch_have) {
+                    CmpStatus:berr = raw cmp_advance(stream, lim, ticks, 1i64, 0i64, 0i64);
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_zlib_dec(st, stream, berr);
+                        break fsm;
+                    }
+                    st.scratch[st.scratch_have] = src[in_pos];
+                    st.scratch_have = st.scratch_have + 1i64;
+                    in_pos = in_pos + 1i64;
+                }
+                if (st.scratch_have < 4i64) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_zlib_dec(st, stream, CmpStatus.ErrTruncatedInput);
+                    }
+                    break fsm;
+                }
+                uint32:want_id = raw read_be32_arr(st.scratch);
+                uint32:got_id = raw adler32_update(ADLER32_INIT, dict);
+                st.scratch_have = 0i64;
+                if (want_id != got_id) {
+                    drop fail_zlib_dec(st, stream, CmpStatus.ErrDictionaryRequired);
+                    break fsm;
+                }
+                st.phase = ZlibDecPhase.InflateBody;
+            },
+            (ZlibDecPhase.InflateBody) {
+                // Note: pass NoFlush to inflate_step when src still might hold or omit the 4-byte
+                // Adler-32 trailer; if Finish was passed and inflate still NeedsMoreInput, the stream
+                // was truncated inside the DEFLATE payload!
+                fixed uint8[]:active_dict = is (st.use_dict) : dict : no_dict[0i64...0i64];
+                StepOutcome:ires = raw inflate_step(
+                    @st.inf, stream, lim, ticks,
+                    src[in_pos...src.len], window, active_dict,
+                    tables, lens_buf, dst[out_pos...dst.len],
+                    FlushMode.NoFlush
+                );
+                if (ires.bytes_written > 0i64) {
+                    st.adler = raw adler32_update(
+                        st.adler, dst[out_pos...(out_pos + ires.bytes_written)]
+                    );
+                }
+                in_pos = in_pos + ires.bytes_read;
+                out_pos = out_pos + ires.bytes_written;
+
+                if (ires.status == StepStatus.ErrFailed) {
+                    drop fail_zlib_dec(st, stream, ires.err);
+                    break fsm;
+                }
+                if (ires.status == StepStatus.HasMoreOutput) {
+                    pass StepOutcome{
+                        status: StepStatus.HasMoreOutput, err: CmpStatus.Ok,
+                        bytes_read: in_pos, bytes_written: out_pos,
+                        total_in: stream.total_in, total_out: stream.total_out
+                    };
+                }
+                if (ires.status == StepStatus.NeedsMoreInput) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_zlib_dec(st, stream, CmpStatus.ErrTruncatedInput);
+                    }
+                    break fsm;
+                }
+                // `ires.status == StepStatus.StreamDone`: unread trailer bytes were handed back!
+                st.scratch_have = 0i64;
+                st.phase = ZlibDecPhase.Trailer;
+            },
+            (ZlibDecPhase.Trailer) {
+                while ((st.scratch_have < 4i64) && (in_pos < src.len)) decreases (4i64 - st.scratch_have) {
+                    CmpStatus:berr = raw cmp_advance(stream, lim, ticks, 1i64, 0i64, 0i64);
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_zlib_dec(st, stream, berr);
+                        break fsm;
+                    }
+                    st.scratch[st.scratch_have] = src[in_pos];
+                    st.scratch_have = st.scratch_have + 1i64;
+                    in_pos = in_pos + 1i64;
+                }
+                if (st.scratch_have < 4i64) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_zlib_dec(st, stream, CmpStatus.ErrTruncatedInput);
+                    }
+                    break fsm;
+                }
+                uint32:expect_adler = raw read_be32_arr(st.scratch);
+                if (expect_adler != st.adler) {
+                    drop fail_zlib_dec(st, stream, CmpStatus.ErrChecksumMismatch);
+                    break fsm;
+                }
+                st.phase = ZlibDecPhase.Done;
+                pass StepOutcome{
+                    status: StepStatus.StreamDone, err: CmpStatus.Ok,
+                    bytes_read: in_pos, bytes_written: out_pos,
+                    total_in: stream.total_in, total_out: stream.total_out
+                };
+            },
+            (*) {
+                break fsm;
+            }
+        }
+    }
+
+    if (st.phase == ZlibDecPhase.Failed) {
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: in_pos, bytes_written: out_pos,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    pass StepOutcome{
+        status: is (st.phase == ZlibDecPhase.Done) : StepStatus.StreamDone : StepStatus.NeedsMoreInput,
+        err: CmpStatus.Ok,
+        bytes_read: in_pos, bytes_written: out_pos,
+        total_in: stream.total_in, total_out: stream.total_out
+    };
+};
+
+// Contiguous zero-window one-shot RFC 1950 `zlib` decoder.
+pub func:zlib_decode_all = StepOutcome(CompressLimits:lim, fixed uint8[]:src,
+                                       fixed uint8[]:dict, uint8[]:dst) never fails {
+    CmpStream:stream = CmpStream{
+        id: StreamId{ i: 1i64 }, active: true, kind: CodecKind.Zlib,
+        level: -1i32, dict: NO_DICT, err: CmpStatus.Ok,
+        total_in: 0i64, total_out: 0i64, window_used: 0i64
+    };
+    TickBudget:ticks = raw cmp_tick_budget(lim);
+    if (src.len < 2i64) {
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: CmpStatus.ErrTruncatedInput,
+            bytes_read: src.len, bytes_written: 0i64,
+            total_in: src.len, total_out: 0i64
+        };
+    }
+    CmpStatus:herr = raw zlib_validate_header_pair(src[0i64], src[1i64], lim);
+    if (herr != CmpStatus.Ok) {
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: herr,
+            bytes_read: 2i64, bytes_written: 0i64,
+            total_in: 2i64, total_out: 0i64
+        };
+    }
+    int64:hdr_len = 2i64;
+    bool:fdict = ((src[1i64] & 32u8) != 0u8);
+    if (fdict) {
+        if (dict.len == 0i64) {
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: CmpStatus.ErrDictionaryRequired,
+                bytes_read: 2i64, bytes_written: 0i64,
+                total_in: 2i64, total_out: 0i64
+            };
+        }
+        if (src.len < 6i64) {
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: CmpStatus.ErrTruncatedInput,
+                bytes_read: src.len, bytes_written: 0i64,
+                total_in: src.len, total_out: 0i64
+            };
+        }
+        uint8[4]:did_b = [src[2i64], src[3i64], src[4i64], src[5i64]];
+        if ((raw read_be32_arr(did_b)) != (raw adler32_update(ADLER32_INIT, dict))) {
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: CmpStatus.ErrDictionaryRequired,
+                bytes_read: 6i64, bytes_written: 0i64,
+                total_in: 6i64, total_out: 0i64
+            };
+        }
+        hdr_len = 6i64;
+    }
+
+    CmpStatus:aerr = raw cmp_advance(@stream, lim, @ticks, hdr_len, 0i64, 0i64);
+    if (aerr != CmpStatus.Ok) {
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: aerr,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: 0i64, total_out: 0i64
+        };
+    }
+
+    fixed uint8[1]:no_dict = [0u8];
+    fixed uint8[]:active_dict = is (fdict) : dict : no_dict[0i64...0i64];
+    CompressLimits:body_lim = lim;
+    body_lim.max_expansion_ratio = 0i64;
+    if (ticks.enabled) {
+        body_lim.max_ticks = is (ticks.remaining > 4i64) : (ticks.remaining - 4i64) : -1i64;
+    }
+    if (body_lim.max_ticks < 0i64) {
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: CmpStatus.ErrTickBudgetExceeded,
+            bytes_read: hdr_len, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: 0i64
+        };
+    }
+
+    StepOutcome:inf = raw inflate_all(body_lim, src[hdr_len...src.len], active_dict, dst);
+    if (inf.status != StepStatus.StreamDone) {
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: inf.err,
+            bytes_read: hdr_len + inf.bytes_read, bytes_written: inf.bytes_written,
+            total_in: hdr_len + inf.total_in, total_out: inf.total_out
+        };
+    }
+
+    int64:trl_off = hdr_len + inf.total_in;
+    if (trl_off > src.len - 4i64) {
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: CmpStatus.ErrTruncatedInput,
+            bytes_read: src.len, bytes_written: inf.total_out,
+            total_in: src.len, total_out: inf.total_out
+        };
+    }
+
+    CmpStatus:ferr = raw cmp_advance(@stream, lim, @ticks, inf.total_in + 4i64, inf.total_out, 0i64);
+    if (ferr != CmpStatus.Ok) {
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: ferr,
+            bytes_read: trl_off + 4i64, bytes_written: inf.total_out,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+
+    uint8[4]:tb = [src[trl_off], src[trl_off + 1i64], src[trl_off + 2i64], src[trl_off + 3i64]];
+    uint32:got_adler = raw adler32_update(ADLER32_INIT, dst[0i64...inf.total_out]);
+    if ((raw read_be32_arr(tb)) != got_adler) {
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: CmpStatus.ErrChecksumMismatch,
+            bytes_read: trl_off + 4i64, bytes_written: inf.total_out,
+            total_in: trl_off + 4i64, total_out: inf.total_out
+        };
+    }
+
+    pass StepOutcome{
+        status: StepStatus.StreamDone, err: CmpStatus.Ok,
+        bytes_read: trl_off + 4i64, bytes_written: inf.total_out,
+        total_in: trl_off + 4i64, total_out: inf.total_out
+    };
+};
+
+// ============================================================================
+// 2. RFC 1950 `zlib` Streaming & One-Shot Encoder
+// ============================================================================
+
+#[derive(Copy)]
+pub enum:ZlibEncPhase = {
+    EmitHeader;
+    DeflateBody;
+    EmitTrailer;
+    Done;
+    Failed;
+};
+
+#[derive(Copy)]
+pub struct:ZlibEncState = {
+    sealed ZlibEncPhase:phase;
+    sealed CmpStatus:last_err;
+    sealed uint8[6]:frame_buf;
+    sealed int64:frame_pos;
+    sealed int64:frame_len;
+    sealed bool:header_built;
+    sealed uint32:adler;
+    sealed DeflateEncState:enc;
+};
+
+pub func:zlib_encode_bound = int64(int64:src_len, bool:with_dict) pure never fails {
+    int64:extra = is (with_dict) : 10i64 : 6i64;
+    pass ((raw deflate_encode_bound(src_len)) + extra);
+};
+
+pub func:zlib_enc_init_mode = ZlibEncState(int32:level, DeflateStrategy:strategy) pure never fails {
+    uint8[6]:z6 = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    bool:ok = (level >= 0i32) && (level <= 9i32);
+    pass ZlibEncState{
+        phase: is (ok) : ZlibEncPhase.EmitHeader : ZlibEncPhase.Failed,
+        last_err: is (ok) : CmpStatus.Ok : CmpStatus.ErrUnsupportedCodec,
+        frame_buf: z6,
+        frame_pos: 0i64,
+        frame_len: 0i64,
+        header_built: false,
+        adler: ADLER32_INIT,
+        enc: raw deflate_enc_init_mode(level, strategy)
+    };
+};
+
+pub func:zlib_enc_init = ZlibEncState(int32:level) pure never fails {
+    pass (raw zlib_enc_init_mode(level, DeflateStrategy.Default));
+};
+
+pub func:zlib_enc_reset = NIL(ZlibEncState->:st, int64[]:hash_buf) never fails {
+    DeflateEncState:e = st.enc;
+    drop deflate_enc_reset(@e, hash_buf);
+    uint8[6]:z6 = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    st.phase = is (e.last_err == CmpStatus.Ok) : ZlibEncPhase.EmitHeader : ZlibEncPhase.Failed;
+    st.last_err = e.last_err;
+    st.frame_buf = z6;
+    st.frame_pos = 0i64;
+    st.frame_len = 0i64;
+    st.header_built = false;
+    st.adler = ADLER32_INIT;
+    st.enc = e;
+    pass NIL;
+};
+
+func:build_zlib_header = NIL(ZlibEncState->:st, int32:level, fixed uint8[]:dict) never fails {
+    int64:flevel = is (level <= 1i32) : 0i64
+        : (is (level <= 5i32) : 1i64 : (is (level == 6i32) : 2i64 : 3i64));
+    int64:fdict_bit = is (dict.len > 0i64) : 32i64 : 0i64;
+    int64:cmf = 120i64;  // 0x78: CM=8, CINFO=7 (32 KiB)
+    int64:base_flg = (flevel << 6i64) | fdict_bit;
+    int64:rem31 = ((cmf << 8i64) | base_flg) % 31i64;
+    int64:fcheck = (31i64 - rem31) % 31i64;
+    st.frame_buf[0i64] = cmf =>! uint8;
+    st.frame_buf[1i64] = (base_flg | fcheck) =>! uint8;
+    st.frame_pos = 0i64;
+    if (dict.len > 0i64) {
+        uint32:did = raw adler32_update(ADLER32_INIT, dict);
+        st.frame_buf[2i64] = ((did >> 24u32) & 255u32) =>! uint8;
+        st.frame_buf[3i64] = ((did >> 16u32) & 255u32) =>! uint8;
+        st.frame_buf[4i64] = ((did >> 8u32) & 255u32) =>! uint8;
+        st.frame_buf[5i64] = (did & 255u32) =>! uint8;
+        st.frame_len = 6i64;
+    } else {
+        st.frame_len = 2i64;
+    }
+    st.header_built = true;
+    pass NIL;
+};
+
+pub func:zlib_enc_step = StepOutcome(ZlibEncState->:st, CmpStream->:stream,
+                                     CompressLimits:lim, TickBudget->:ticks,
+                                     fixed uint8[]:src, fixed uint8[]:dict,
+                                     uint8[]:hist_buf, uint32[]:sym_buf,
+                                     uint8[]:bit_out, int64[]:hash_buf,
+                                     uint8[]:dst, FlushMode:flush) never fails {
+    if (stream.err != CmpStatus.Ok) {
+        st.last_err = stream.err;
+        st.phase = ZlibEncPhase.Failed;
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (st.phase == ZlibEncPhase.Failed) {
+        CmpStatus:sticky = is (st.last_err != CmpStatus.Ok) : st.last_err : CmpStatus.ErrUnsupportedCodec;
+        stream.err = sticky;
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: sticky,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (st.phase == ZlibEncPhase.Done) {
+        pass StepOutcome{
+            status: StepStatus.StreamDone, err: CmpStatus.Ok,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+
+    int64:in_pos = 0i64;
+    int64:out_pos = 0i64;
+
+    if (st.phase == ZlibEncPhase.EmitHeader) {
+        if (!st.header_built) {
+            drop build_zlib_header(st, stream.level, dict);
+        }
+        int64:hrem = st.frame_len - st.frame_pos;
+        int64:room = dst.len - out_pos;
+        int64:take = is (hrem < room) : hrem : room;
+        if (take > 0i64) {
+            CmpStatus:herr = raw cmp_advance(stream, lim, ticks, 0i64, take, 0i64);
+            if (herr != CmpStatus.Ok) {
+                st.last_err = herr;
+                st.phase = ZlibEncPhase.Failed;
+                pass StepOutcome{
+                    status: StepStatus.ErrFailed, err: herr,
+                    bytes_read: 0i64, bytes_written: 0i64,
+                    total_in: stream.total_in, total_out: stream.total_out
+                };
+            }
+            int64:i = 0i64;
+            while (i < take) decreases (take - i) {
+                dst[out_pos + i] = st.frame_buf[st.frame_pos + i];
+                i = i + 1i64;
+            }
+            st.frame_pos = st.frame_pos + take;
+            out_pos = out_pos + take;
+        }
+        if (st.frame_pos < st.frame_len) {
+            pass StepOutcome{
+                status: StepStatus.HasMoreOutput, err: CmpStatus.Ok,
+                bytes_read: 0i64, bytes_written: out_pos,
+                total_in: stream.total_in, total_out: stream.total_out
+            };
+        }
+        st.phase = ZlibEncPhase.DeflateBody;
+    }
+
+    if (st.phase == ZlibEncPhase.DeflateBody) {
+        StepOutcome:eres = raw deflate_enc_step(
+            @st.enc, stream, lim, ticks,
+            src[in_pos...src.len], dict,
+            hist_buf, sym_buf, bit_out, hash_buf,
+            dst[out_pos...dst.len], flush
+        );
+        if (eres.bytes_read > 0i64) {
+            st.adler = raw adler32_update(st.adler, src[in_pos...(in_pos + eres.bytes_read)]);
+        }
+        in_pos = in_pos + eres.bytes_read;
+        out_pos = out_pos + eres.bytes_written;
+        if (eres.status == StepStatus.ErrFailed) {
+            st.last_err = eres.err;
+            st.phase = ZlibEncPhase.Failed;
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: eres.err,
+                bytes_read: in_pos, bytes_written: out_pos,
+                total_in: stream.total_in, total_out: stream.total_out
+            };
+        }
+        if ((eres.status == StepStatus.NeedsMoreInput) || (eres.status == StepStatus.HasMoreOutput)) {
+            pass StepOutcome{
+                status: eres.status, err: CmpStatus.Ok,
+                bytes_read: in_pos, bytes_written: out_pos,
+                total_in: stream.total_in, total_out: stream.total_out
+            };
+        }
+        // `eres.status == StepStatus.StreamDone`: stage 4-byte big-endian Adler-32 trailer.
+        st.frame_buf[0i64] = ((st.adler >> 24u32) & 255u32) =>! uint8;
+        st.frame_buf[1i64] = ((st.adler >> 16u32) & 255u32) =>! uint8;
+        st.frame_buf[2i64] = ((st.adler >> 8u32) & 255u32) =>! uint8;
+        st.frame_buf[3i64] = (st.adler & 255u32) =>! uint8;
+        st.frame_pos = 0i64;
+        st.frame_len = 4i64;
+        st.phase = ZlibEncPhase.EmitTrailer;
+    }
+
+    if (st.phase == ZlibEncPhase.EmitTrailer) {
+        int64:trem = st.frame_len - st.frame_pos;
+        int64:room = dst.len - out_pos;
+        int64:take = is (trem < room) : trem : room;
+        if (take > 0i64) {
+            CmpStatus:terr = raw cmp_advance(stream, lim, ticks, 0i64, take, 0i64);
+            if (terr != CmpStatus.Ok) {
+                st.last_err = terr;
+                st.phase = ZlibEncPhase.Failed;
+                pass StepOutcome{
+                    status: StepStatus.ErrFailed, err: terr,
+                    bytes_read: in_pos, bytes_written: out_pos,
+                    total_in: stream.total_in, total_out: stream.total_out
+                };
+            }
+            int64:i = 0i64;
+            while (i < take) decreases (take - i) {
+                dst[out_pos + i] = st.frame_buf[st.frame_pos + i];
+                i = i + 1i64;
+            }
+            st.frame_pos = st.frame_pos + take;
+            out_pos = out_pos + take;
+        }
+        if (st.frame_pos < st.frame_len) {
+            pass StepOutcome{
+                status: StepStatus.HasMoreOutput, err: CmpStatus.Ok,
+                bytes_read: in_pos, bytes_written: out_pos,
+                total_in: stream.total_in, total_out: stream.total_out
+            };
+        }
+        st.phase = ZlibEncPhase.Done;
+    }
+
+    pass StepOutcome{
+        status: StepStatus.StreamDone, err: CmpStatus.Ok,
+        bytes_read: in_pos, bytes_written: out_pos,
+        total_in: stream.total_in, total_out: stream.total_out
+    };
+};
+
+pub func:zlib_encode_all_mode = StepOutcome(CompressLimits:lim, int32:level,
+                                            DeflateStrategy:strategy,
+                                            fixed uint8[]:src, fixed uint8[]:dict,
+                                            uint8[]:dst) never fails {
+    ZlibEncState:st = raw zlib_enc_init_mode(level, strategy);
+    CmpStream:stream = CmpStream{
+        id: StreamId{ i: 1i64 }, active: true, kind: CodecKind.Zlib,
+        level: level, dict: NO_DICT, err: CmpStatus.Ok,
+        total_in: 0i64, total_out: 0i64, window_used: 0i64
+    };
+    TickBudget:ticks = raw cmp_tick_budget(lim);
+    buffer:hist_buf = buffer_new(DEFLATE_ENC_HIST_CAP);
+    List<uint32>:sym_buf = raw list_init::<uint32>(DEFLATE_ENC_SYM_CAP);
+    int64:si = 0i64;
+    while (si < DEFLATE_ENC_SYM_CAP) decreases (DEFLATE_ENC_SYM_CAP - si) {
+        drop list_push(@sym_buf, 0u32);
+        si = si + 1i64;
+    }
+    buffer:bit_out = buffer_new(DEFLATE_ENC_BIT_OUT_CAP);
+    List<int64>:hash_buf = raw list_init::<int64>(DEFLATE_ENC_HASH_CAP);
+    int64:hi = 0i64;
+    while (hi < DEFLATE_ENC_HASH_CAP) decreases (DEFLATE_ENC_HASH_CAP - hi) {
+        drop list_push(@hash_buf, 0i64);
+        hi = hi + 1i64;
+    }
+
+    int64:in_cur = 0i64;
+    int64:out_cur = 0i64;
+    int64:max_steps = (src.len / 32768i64) + 32i64;
+    int64:step_i = 0i64;
+    while (step_i < max_steps) decreases (max_steps - step_i) {
+        StepOutcome:res = raw zlib_enc_step(
+            @st, @stream, lim, @ticks,
+            src[in_cur...src.len], dict,
+            hist_buf[0i64...DEFLATE_ENC_HIST_CAP],
+            sym_buf[0i64...DEFLATE_ENC_SYM_CAP],
+            bit_out[0i64...DEFLATE_ENC_BIT_OUT_CAP],
+            hash_buf[0i64...DEFLATE_ENC_HASH_CAP],
+            dst[out_cur...dst.len], FlushMode.Finish
+        );
+        in_cur = in_cur + res.bytes_read;
+        out_cur = out_cur + res.bytes_written;
+        if (res.status == StepStatus.StreamDone) {
+            pass StepOutcome{
+                status: StepStatus.StreamDone, err: CmpStatus.Ok,
+                bytes_read: in_cur, bytes_written: out_cur,
+                total_in: res.total_in, total_out: res.total_out
+            };
+        }
+        if (res.status == StepStatus.ErrFailed) { pass res; }
+        if ((res.status == StepStatus.HasMoreOutput) && (out_cur >= dst.len)) {
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: CmpStatus.ErrOutputLimitExceeded,
+                bytes_read: in_cur, bytes_written: out_cur,
+                total_in: res.total_in, total_out: res.total_out
+            };
+        }
+        step_i = step_i + 1i64;
+    }
+    pass StepOutcome{
+        status: StepStatus.ErrFailed, err: CmpStatus.ErrOutputLimitExceeded,
+        bytes_read: in_cur, bytes_written: out_cur,
+        total_in: stream.total_in, total_out: stream.total_out
+    };
+};
+
+pub func:zlib_encode_all = StepOutcome(CompressLimits:lim, int32:level,
+                                       fixed uint8[]:src, fixed uint8[]:dict,
+                                       uint8[]:dst) never fails {
+    pass (raw zlib_encode_all_mode(lim, level, DeflateStrategy.Default, src, dict, dst));
+};
+
+// ============================================================================
+// 3. RFC 1952 `gzip` Streaming & One-Shot Decoder (CVE-2022-37434 Safe)
+// ============================================================================
+
+#[derive(Copy)]
+pub enum:GzipDecPhase = {
+    FixedHeader;
+    ExtraLen;
+    ExtraData;
+    NameZ;
+    CommentZ;
+    HeaderCrc16;
+    InflateBody;
+    Trailer;
+    ProbeNextMember;
+    Done;
+    Failed;
+};
+
+#[derive(Copy)]
+pub struct:GzipDecState = {
+    sealed GzipDecPhase:phase;
+    sealed CmpStatus:last_err;
+    sealed uint8[10]:scratch;
+    sealed int64:scratch_have;
+    sealed GzipHeaderMeta:meta;
+    sealed int64:opt_hdr_bytes;
+    sealed int64:extra_rem;
+    sealed uint32:hdr_crc;
+    sealed uint32:body_crc;
+    sealed uint32:member_out_mod32;
+    sealed int64:members_done;
+    sealed bool:probe_saw_1f;
+    sealed InflateState:inf;
+};
+
+func:empty_gzip_meta = GzipHeaderMeta() pure never fails {
+    pass GzipHeaderMeta{
+        flags: 0u8, mtime: 0u32, xfl: 0u8, os: 0u8,
+        extra_len: 0i64, name_len: 0i64, comment_len: 0i64
+    };
+};
+
+pub func:gzip_dec_init = GzipDecState() pure never fails {
+    uint8[10]:z10 = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    pass GzipDecState{
+        phase: GzipDecPhase.FixedHeader,
+        last_err: CmpStatus.Ok,
+        scratch: z10,
+        scratch_have: 0i64,
+        meta: raw empty_gzip_meta(),
+        opt_hdr_bytes: 0i64,
+        extra_rem: 0i64,
+        hdr_crc: CRC32_INIT,
+        body_crc: CRC32_INIT,
+        member_out_mod32: 0u32,
+        members_done: 0i64,
+        probe_saw_1f: false,
+        inf: raw inflate_init()
+    };
+};
+
+pub func:gzip_dec_reset = NIL(GzipDecState->:st, uint8[]:window) never fails {
+    InflateState:prev_inf = st.inf;
+    drop inflate_reset(@prev_inf, window);
+    <-st = raw gzip_dec_init();
+    st.inf = prev_inf;
+    pass NIL;
+};
+
+pub func:gzip_last_header = GzipHeaderMeta(GzipDecState:st) pure never fails {
+    pass st.meta;
+};
+
+pub func:gzip_members_decoded = int64(GzipDecState:st) pure never fails {
+    pass st.members_done;
+};
+
+func:fail_gzip_dec = NIL(GzipDecState->:st, CmpStream->:stream, CmpStatus:err) never fails {
+    stream.err = err;
+    st.last_err = err;
+    st.phase = GzipDecPhase.Failed;
+    pass NIL;
+};
+
+func:next_gzip_hdr_phase = GzipDecPhase(uint8:flg, GzipDecPhase:after) pure never fails {
+    if ((after == GzipDecPhase.FixedHeader) && ((flg & GZIP_FLG_FEXTRA) != 0u8)) {
+        pass GzipDecPhase.ExtraLen;
+    }
+    if (((after == GzipDecPhase.FixedHeader) || (after == GzipDecPhase.ExtraData))
+        && ((flg & GZIP_FLG_FNAME) != 0u8)) {
+        pass GzipDecPhase.NameZ;
+    }
+    if (((after == GzipDecPhase.FixedHeader) || (after == GzipDecPhase.ExtraData) || (after == GzipDecPhase.NameZ))
+        && ((flg & GZIP_FLG_FCOMMENT) != 0u8)) {
+        pass GzipDecPhase.CommentZ;
+    }
+    if ((flg & GZIP_FLG_FHCRC) != 0u8) {
+        pass GzipDecPhase.HeaderCrc16;
+    }
+    pass GzipDecPhase.InflateBody;
+};
+
+func:read_le32_at = uint32(uint8[10]:b, int64:off) pure never fails {
+    pass ((b[off] => uint32)
+        | ((b[off + 1i64] => uint32) << 8u32)
+        | ((b[off + 2i64] => uint32) << 16u32)
+        | ((b[off + 3i64] => uint32) << 24u32));
+};
+
+pub func:gzip_dec_step = StepOutcome(GzipDecState->:st, CmpStream->:stream,
+                                     CompressLimits:lim, TickBudget->:ticks,
+                                     fixed uint8[]:src, uint8[]:window,
+                                     uint32[]:tables, uint8[]:lens_buf,
+                                     uint8[]:dst, FlushMode:flush) never fails {
+    if (stream.err != CmpStatus.Ok) {
+        st.last_err = stream.err;
+        st.phase = GzipDecPhase.Failed;
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (st.phase == GzipDecPhase.Failed) {
+        CmpStatus:sticky = is (st.last_err != CmpStatus.Ok) : st.last_err : CmpStatus.ErrInvalidHeader;
+        stream.err = sticky;
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: sticky,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (flush == FlushMode.SyncFlush) {
+        drop fail_gzip_dec(st, stream, CmpStatus.ErrInvalidFlush);
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (st.phase == GzipDecPhase.Done) {
+        pass StepOutcome{
+            status: StepStatus.StreamDone, err: CmpStatus.Ok,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+
+    int64:in_pos = 0i64;
+    int64:out_pos = 0i64;
+    fixed uint8[1]:no_dict = [0u8];
+    int64:max_iters = src.len + 32i64;
+    int64:iter = 0i64;
+
+    fsm: while (iter < max_iters) decreases (max_iters - iter) {
+        iter = iter + 1i64;
+        pick (st.phase) {
+            (GzipDecPhase.FixedHeader) {
+                while ((st.scratch_have < 10i64) && (in_pos < src.len)) decreases (10i64 - st.scratch_have) {
+                    CmpStatus:berr = raw cmp_advance(stream, lim, ticks, 1i64, 0i64, 0i64);
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_gzip_dec(st, stream, berr);
+                        break fsm;
+                    }
+                    st.scratch[st.scratch_have] = src[in_pos];
+                    st.scratch_have = st.scratch_have + 1i64;
+                    in_pos = in_pos + 1i64;
+                }
+                if (st.scratch_have < 10i64) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_gzip_dec(st, stream, CmpStatus.ErrTruncatedInput);
+                    }
+                    break fsm;
+                }
+                uint8:id1 = st.scratch[0i64];
+                uint8:id2 = st.scratch[1i64];
+                uint8:cm = st.scratch[2i64];
+                uint8:flg = st.scratch[3i64];
+                if ((id1 != 31u8) || (id2 != 139u8) || (cm != 8u8) || ((flg & GZIP_FLG_RESERVED) != 0u8)) {
+                    drop fail_gzip_dec(st, stream, CmpStatus.ErrInvalidHeader);
+                    break fsm;
+                }
+                if ((lim.max_window_bytes > 0i64) && (lim.max_window_bytes < DEFLATE_WINDOW_BYTES)) {
+                    drop fail_gzip_dec(st, stream, CmpStatus.ErrWindowLimitExceeded);
+                    break fsm;
+                }
+                st.hdr_crc = raw crc32_update(CRC32_INIT, st.scratch[0i64...10i64]);
+                st.meta = GzipHeaderMeta{
+                    flags: flg,
+                    mtime: raw read_le32_at(st.scratch, 4i64),
+                    xfl: st.scratch[8i64],
+                    os: st.scratch[9i64],
+                    extra_len: 0i64,
+                    name_len: 0i64,
+                    comment_len: 0i64
+                };
+                st.opt_hdr_bytes = 0i64;
+                st.scratch_have = 0i64;
+                st.body_crc = CRC32_INIT;
+                st.member_out_mod32 = 0u32;
+                st.phase = raw next_gzip_hdr_phase(flg, GzipDecPhase.FixedHeader);
+            },
+            (GzipDecPhase.ExtraLen) {
+                while ((st.scratch_have < 2i64) && (in_pos < src.len)) decreases (2i64 - st.scratch_have) {
+                    CmpStatus:berr = raw cmp_advance(stream, lim, ticks, 1i64, 0i64, 0i64);
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_gzip_dec(st, stream, berr);
+                        break fsm;
+                    }
+                    st.scratch[st.scratch_have] = src[in_pos];
+                    st.scratch_have = st.scratch_have + 1i64;
+                    in_pos = in_pos + 1i64;
+                }
+                if (st.scratch_have < 2i64) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_gzip_dec(st, stream, CmpStatus.ErrTruncatedInput);
+                    }
+                    break fsm;
+                }
+                st.hdr_crc = raw crc32_update(st.hdr_crc, st.scratch[0i64...2i64]);
+                int64:xlen = (st.scratch[0i64] => int64) | ((st.scratch[1i64] => int64) << 8i64);
+                st.scratch_have = 0i64;
+                // CVE-2022-37434 defense: enforce `opt_hdr_bytes <= lim.max_header_bytes` before reading FEXTRA data!
+                if (xlen > lim.max_header_bytes - st.opt_hdr_bytes) {
+                    drop fail_gzip_dec(st, stream, CmpStatus.ErrHeaderLimitExceeded);
+                    break fsm;
+                }
+                st.opt_hdr_bytes = st.opt_hdr_bytes + xlen;
+                st.meta.extra_len = xlen;
+                st.extra_rem = xlen;
+                st.phase = GzipDecPhase.ExtraData;
+            },
+            (GzipDecPhase.ExtraData) {
+                if (st.extra_rem > 0i64) {
+                    int64:avail = src.len - in_pos;
+                    if (avail <= 0i64) {
+                        if (flush == FlushMode.Finish) {
+                            drop fail_gzip_dec(st, stream, CmpStatus.ErrTruncatedInput);
+                        }
+                        break fsm;
+                    }
+                    int64:take = is (st.extra_rem < avail) : st.extra_rem : avail;
+                    CmpStatus:berr = raw cmp_advance(stream, lim, ticks, take, 0i64, 0i64);
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_gzip_dec(st, stream, berr);
+                        break fsm;
+                    }
+                    st.hdr_crc = raw crc32_update(st.hdr_crc, src[in_pos...(in_pos + take)]);
+                    in_pos = in_pos + take;
+                    st.extra_rem = st.extra_rem - take;
+                }
+                if (st.extra_rem > 0i64) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_gzip_dec(st, stream, CmpStatus.ErrTruncatedInput);
+                    }
+                    break fsm;
+                }
+                st.phase = raw next_gzip_hdr_phase(st.meta.flags, GzipDecPhase.ExtraData);
+            },
+            (GzipDecPhase.NameZ) {
+                bool:found_nul = false;
+                while (in_pos < src.len) decreases (src.len - in_pos) {
+                    uint8:b = src[in_pos];
+                    if (b != 0u8) {
+                        if (st.opt_hdr_bytes >= lim.max_header_bytes) {
+                            drop fail_gzip_dec(st, stream, CmpStatus.ErrHeaderLimitExceeded);
+                            break fsm;
+                        }
+                        st.opt_hdr_bytes = st.opt_hdr_bytes + 1i64;
+                        st.meta.name_len = st.meta.name_len + 1i64;
+                    }
+                    CmpStatus:berr = raw cmp_advance(stream, lim, ticks, 1i64, 0i64, 0i64);
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_gzip_dec(st, stream, berr);
+                        break fsm;
+                    }
+                    st.hdr_crc = raw crc32_update(st.hdr_crc, src[in_pos...(in_pos + 1i64)]);
+                    in_pos = in_pos + 1i64;
+                    if (b == 0u8) {
+                        found_nul = true;
+                        break;
+                    }
+                }
+                if (!found_nul) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_gzip_dec(st, stream, CmpStatus.ErrTruncatedInput);
+                    }
+                    break fsm;
+                }
+                st.phase = raw next_gzip_hdr_phase(st.meta.flags, GzipDecPhase.NameZ);
+            },
+            (GzipDecPhase.CommentZ) {
+                bool:found_nul = false;
+                while (in_pos < src.len) decreases (src.len - in_pos) {
+                    uint8:b = src[in_pos];
+                    if (b != 0u8) {
+                        if (st.opt_hdr_bytes >= lim.max_header_bytes) {
+                            drop fail_gzip_dec(st, stream, CmpStatus.ErrHeaderLimitExceeded);
+                            break fsm;
+                        }
+                        st.opt_hdr_bytes = st.opt_hdr_bytes + 1i64;
+                        st.meta.comment_len = st.meta.comment_len + 1i64;
+                    }
+                    CmpStatus:berr = raw cmp_advance(stream, lim, ticks, 1i64, 0i64, 0i64);
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_gzip_dec(st, stream, berr);
+                        break fsm;
+                    }
+                    st.hdr_crc = raw crc32_update(st.hdr_crc, src[in_pos...(in_pos + 1i64)]);
+                    in_pos = in_pos + 1i64;
+                    if (b == 0u8) {
+                        found_nul = true;
+                        break;
+                    }
+                }
+                if (!found_nul) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_gzip_dec(st, stream, CmpStatus.ErrTruncatedInput);
+                    }
+                    break fsm;
+                }
+                st.phase = raw next_gzip_hdr_phase(st.meta.flags, GzipDecPhase.CommentZ);
+            },
+            (GzipDecPhase.HeaderCrc16) {
+                while ((st.scratch_have < 2i64) && (in_pos < src.len)) decreases (2i64 - st.scratch_have) {
+                    CmpStatus:berr = raw cmp_advance(stream, lim, ticks, 1i64, 0i64, 0i64);
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_gzip_dec(st, stream, berr);
+                        break fsm;
+                    }
+                    st.scratch[st.scratch_have] = src[in_pos];
+                    st.scratch_have = st.scratch_have + 1i64;
+                    in_pos = in_pos + 1i64;
+                }
+                if (st.scratch_have < 2i64) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_gzip_dec(st, stream, CmpStatus.ErrTruncatedInput);
+                    }
+                    break fsm;
+                }
+                uint16:want_crc16 = ((st.scratch[0i64] => uint32) | ((st.scratch[1i64] => uint32) << 8u32)) =>! uint16;
+                uint16:got_crc16 = raw crc16_gzip_fhcrc(st.hdr_crc);
+                st.scratch_have = 0i64;
+                if (want_crc16 != got_crc16) {
+                    drop fail_gzip_dec(st, stream, CmpStatus.ErrChecksumMismatch);
+                    break fsm;
+                }
+                st.phase = GzipDecPhase.InflateBody;
+            },
+            (GzipDecPhase.InflateBody) {
+                StepOutcome:ires = raw inflate_step(
+                    @st.inf, stream, lim, ticks,
+                    src[in_pos...src.len], window, no_dict[0i64...0i64],
+                    tables, lens_buf, dst[out_pos...dst.len],
+                    FlushMode.NoFlush
+                );
+                if (ires.bytes_written > 0i64) {
+                    st.body_crc = raw crc32_update(
+                        st.body_crc, dst[out_pos...(out_pos + ires.bytes_written)]
+                    );
+                    st.member_out_mod32 = st.member_out_mod32 +% (ires.bytes_written =>! uint32);
+                }
+                in_pos = in_pos + ires.bytes_read;
+                out_pos = out_pos + ires.bytes_written;
+
+                if (ires.status == StepStatus.ErrFailed) {
+                    drop fail_gzip_dec(st, stream, ires.err);
+                    break fsm;
+                }
+                if (ires.status == StepStatus.HasMoreOutput) {
+                    pass StepOutcome{
+                        status: StepStatus.HasMoreOutput, err: CmpStatus.Ok,
+                        bytes_read: in_pos, bytes_written: out_pos,
+                        total_in: stream.total_in, total_out: stream.total_out
+                    };
+                }
+                if (ires.status == StepStatus.NeedsMoreInput) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_gzip_dec(st, stream, CmpStatus.ErrTruncatedInput);
+                    }
+                    break fsm;
+                }
+                st.scratch_have = 0i64;
+                st.phase = GzipDecPhase.Trailer;
+            },
+            (GzipDecPhase.Trailer) {
+                while ((st.scratch_have < 8i64) && (in_pos < src.len)) decreases (8i64 - st.scratch_have) {
+                    CmpStatus:berr = raw cmp_advance(stream, lim, ticks, 1i64, 0i64, 0i64);
+                    if (berr != CmpStatus.Ok) {
+                        drop fail_gzip_dec(st, stream, berr);
+                        break fsm;
+                    }
+                    st.scratch[st.scratch_have] = src[in_pos];
+                    st.scratch_have = st.scratch_have + 1i64;
+                    in_pos = in_pos + 1i64;
+                }
+                if (st.scratch_have < 8i64) {
+                    if (flush == FlushMode.Finish) {
+                        drop fail_gzip_dec(st, stream, CmpStatus.ErrTruncatedInput);
+                    }
+                    break fsm;
+                }
+                uint32:expect_crc = raw read_le32_at(st.scratch, 0i64);
+                uint32:expect_isize = raw read_le32_at(st.scratch, 4i64);
+                st.scratch_have = 0i64;
+                if ((expect_crc != st.body_crc) || (expect_isize != st.member_out_mod32)) {
+                    drop fail_gzip_dec(st, stream, CmpStatus.ErrChecksumMismatch);
+                    break fsm;
+                }
+                st.members_done = st.members_done + 1i64;
+                st.probe_saw_1f = false;
+                st.phase = GzipDecPhase.ProbeNextMember;
+            },
+            (GzipDecPhase.ProbeNextMember) {
+                // Blueprint §4.3: after a complete member, bytes that do not start with `1F 8B`
+                // end the stream (`StreamDone` with `total_in` at the end of the last member,
+                // leaving trailing bytes/zero padding unread).
+                if (!st.probe_saw_1f) {
+                    int64:rem = src.len - in_pos;
+                    if (rem == 0i64) {
+                        if (flush == FlushMode.Finish) {
+                            st.phase = GzipDecPhase.Done;
+                        }
+                        break fsm;
+                    }
+                    if (src[in_pos] != 31u8) {
+                        st.phase = GzipDecPhase.Done;
+                        break fsm;
+                    }
+                    if (rem >= 2i64) {
+                        if (src[in_pos + 1i64] != 139u8) {
+                            st.phase = GzipDecPhase.Done;
+                            break fsm;
+                        }
+                        if (st.members_done >= lim.max_members) {
+                            drop fail_gzip_dec(st, stream, CmpStatus.ErrMemberLimitExceeded);
+                            break fsm;
+                        }
+                        CmpStatus:merr = raw cmp_advance(stream, lim, ticks, 2i64, 0i64, 0i64);
+                        if (merr != CmpStatus.Ok) {
+                            drop fail_gzip_dec(st, stream, merr);
+                            break fsm;
+                        }
+                        in_pos = in_pos + 2i64;
+                        drop inflate_reset(@st.inf, window);
+                        st.scratch[0i64] = 31u8;
+                        st.scratch[1i64] = 139u8;
+                        st.scratch_have = 2i64;
+                        st.phase = GzipDecPhase.FixedHeader;
+                    } else {
+                        // `rem == 1` and `src[in_pos] == 0x1F`.
+                        if (flush == FlushMode.Finish) {
+                            // 1 byte at EOF cannot be `1F 8B`; leave it unread and finish!
+                            st.phase = GzipDecPhase.Done;
+                            break fsm;
+                        }
+                        st.probe_saw_1f = true;
+                        in_pos = in_pos + 1i64;
+                        break fsm;
+                    }
+                } else {
+                    // Previous 1-byte chunk ended on a tentative `0x1F` (not yet charged to `total_in`).
+                    if (in_pos >= src.len) {
+                        if (flush == FlushMode.Finish) {
+                            st.probe_saw_1f = false;
+                            st.phase = GzipDecPhase.Done;
+                        }
+                        break fsm;
+                    }
+                    if (src[in_pos] != 139u8) {
+                        st.probe_saw_1f = false;
+                        st.phase = GzipDecPhase.Done;
+                        break fsm;
+                    }
+                    if (st.members_done >= lim.max_members) {
+                        drop fail_gzip_dec(st, stream, CmpStatus.ErrMemberLimitExceeded);
+                        break fsm;
+                    }
+                    CmpStatus:merr2 = raw cmp_advance(stream, lim, ticks, 2i64, 0i64, 0i64);
+                    if (merr2 != CmpStatus.Ok) {
+                        drop fail_gzip_dec(st, stream, merr2);
+                        break fsm;
+                    }
+                    in_pos = in_pos + 1i64;
+                    st.probe_saw_1f = false;
+                    drop inflate_reset(@st.inf, window);
+                    st.scratch[0i64] = 31u8;
+                    st.scratch[1i64] = 139u8;
+                    st.scratch_have = 2i64;
+                    st.phase = GzipDecPhase.FixedHeader;
+                }
+            },
+            (*) {
+                break fsm;
+            }
+        }
+    }
+
+    if (st.phase == GzipDecPhase.Failed) {
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: in_pos, bytes_written: out_pos,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    pass StepOutcome{
+        status: is (st.phase == GzipDecPhase.Done) : StepStatus.StreamDone : StepStatus.NeedsMoreInput,
+        err: CmpStatus.Ok,
+        bytes_read: in_pos, bytes_written: out_pos,
+        total_in: stream.total_in, total_out: stream.total_out
+    };
+};
+
+// Contiguous zero-window multi-member one-shot RFC 1952 `gzip` decoder.
+pub func:gzip_decode_all = StepOutcome(CompressLimits:lim, fixed uint8[]:src,
+                                       uint8[]:dst) never fails {
+    if (lim.max_members <= 0i64) {
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: CmpStatus.ErrInvalidHeader,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: 0i64, total_out: 0i64
+        };
+    }
+    if ((lim.max_window_bytes > 0i64) && (lim.max_window_bytes < DEFLATE_WINDOW_BYTES)) {
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: CmpStatus.ErrWindowLimitExceeded,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: 0i64, total_out: 0i64
+        };
+    }
+
+    CmpStream:stream = CmpStream{
+        id: StreamId{ i: 1i64 }, active: true, kind: CodecKind.Gzip,
+        level: -1i32, dict: NO_DICT, err: CmpStatus.Ok,
+        total_in: 0i64, total_out: 0i64, window_used: 0i64
+    };
+    TickBudget:ticks = raw cmp_tick_budget(lim);
+    uint8[1]:no_dict = [0u8];
+
+    int64:cursor = 0i64;
+    int64:out_cur = 0i64;
+    int64:members = 0i64;
+
+    while (true) decreases (src.len + 1i64 - cursor) {
+        int64:member_start = cursor;
+        if (src.len - cursor < 10i64) {
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: CmpStatus.ErrTruncatedInput,
+                bytes_read: src.len, bytes_written: out_cur,
+                total_in: src.len, total_out: out_cur
+            };
+        }
+        uint8:id1 = src[cursor];
+        uint8:id2 = src[cursor + 1i64];
+        uint8:cm = src[cursor + 2i64];
+        uint8:flg = src[cursor + 3i64];
+        if ((id1 != 31u8) || (id2 != 139u8) || (cm != 8u8) || ((flg & GZIP_FLG_RESERVED) != 0u8)) {
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: CmpStatus.ErrInvalidHeader,
+                bytes_read: cursor + 4i64, bytes_written: out_cur,
+                total_in: cursor + 4i64, total_out: out_cur
+            };
+        }
+
+        int64:opt_used = 0i64;
+        cursor = cursor + 10i64;
+
+        if ((flg & GZIP_FLG_FEXTRA) != 0u8) {
+            if (src.len - cursor < 2i64) {
+                pass StepOutcome{
+                    status: StepStatus.ErrFailed, err: CmpStatus.ErrTruncatedInput,
+                    bytes_read: src.len, bytes_written: out_cur,
+                    total_in: src.len, total_out: out_cur
+                };
+            }
+            int64:xlen = (src[cursor] => int64) | ((src[cursor + 1i64] => int64) << 8i64);
+            cursor = cursor + 2i64;
+            if (xlen > lim.max_header_bytes - opt_used) {
+                pass StepOutcome{
+                    status: StepStatus.ErrFailed, err: CmpStatus.ErrHeaderLimitExceeded,
+                    bytes_read: cursor, bytes_written: out_cur,
+                    total_in: cursor, total_out: out_cur
+                };
+            }
+            opt_used = opt_used + xlen;
+            if (src.len - cursor < xlen) {
+                pass StepOutcome{
+                    status: StepStatus.ErrFailed, err: CmpStatus.ErrTruncatedInput,
+                    bytes_read: src.len, bytes_written: out_cur,
+                    total_in: src.len, total_out: out_cur
+                };
+            }
+            cursor = cursor + xlen;
+        }
+
+        if ((flg & GZIP_FLG_FNAME) != 0u8) {
+            bool:got_nul = false;
+            while (cursor < src.len) decreases (src.len - cursor) {
+                uint8:b = src[cursor];
+                if (b != 0u8) {
+                    if (opt_used >= lim.max_header_bytes) {
+                        pass StepOutcome{
+                            status: StepStatus.ErrFailed, err: CmpStatus.ErrHeaderLimitExceeded,
+                            bytes_read: cursor, bytes_written: out_cur,
+                            total_in: cursor, total_out: out_cur
+                        };
+                    }
+                    opt_used = opt_used + 1i64;
+                }
+                cursor = cursor + 1i64;
+                if (b == 0u8) {
+                    got_nul = true;
+                    break;
+                }
+            }
+            if (!got_nul) {
+                pass StepOutcome{
+                    status: StepStatus.ErrFailed, err: CmpStatus.ErrTruncatedInput,
+                    bytes_read: src.len, bytes_written: out_cur,
+                    total_in: src.len, total_out: out_cur
+                };
+            }
+        }
+
+        if ((flg & GZIP_FLG_FCOMMENT) != 0u8) {
+            bool:got_nul = false;
+            while (cursor < src.len) decreases (src.len - cursor) {
+                uint8:b = src[cursor];
+                if (b != 0u8) {
+                    if (opt_used >= lim.max_header_bytes) {
+                        pass StepOutcome{
+                            status: StepStatus.ErrFailed, err: CmpStatus.ErrHeaderLimitExceeded,
+                            bytes_read: cursor, bytes_written: out_cur,
+                            total_in: cursor, total_out: out_cur
+                        };
+                    }
+                    opt_used = opt_used + 1i64;
+                }
+                cursor = cursor + 1i64;
+                if (b == 0u8) {
+                    got_nul = true;
+                    break;
+                }
+            }
+            if (!got_nul) {
+                pass StepOutcome{
+                    status: StepStatus.ErrFailed, err: CmpStatus.ErrTruncatedInput,
+                    bytes_read: src.len, bytes_written: out_cur,
+                    total_in: src.len, total_out: out_cur
+                };
+            }
+        }
+
+        if ((flg & GZIP_FLG_FHCRC) != 0u8) {
+            int64:hdr_crc_end = cursor;
+            if (src.len - cursor < 2i64) {
+                pass StepOutcome{
+                    status: StepStatus.ErrFailed, err: CmpStatus.ErrTruncatedInput,
+                    bytes_read: src.len, bytes_written: out_cur,
+                    total_in: src.len, total_out: out_cur
+                };
+            }
+            uint16:want16 = ((src[cursor] => uint32) | ((src[cursor + 1i64] => uint32) << 8u32)) =>! uint16;
+            uint32:hcrc = raw crc32_update(CRC32_INIT, src[member_start...hdr_crc_end]);
+            cursor = cursor + 2i64;
+            if (want16 != (raw crc16_gzip_fhcrc(hcrc))) {
+                pass StepOutcome{
+                    status: StepStatus.ErrFailed, err: CmpStatus.ErrChecksumMismatch,
+                    bytes_read: cursor, bytes_written: out_cur,
+                    total_in: cursor, total_out: out_cur
+                };
+            }
+        }
+
+        CmpStatus:ha_err = raw cmp_advance(@stream, lim, @ticks, cursor - member_start, 0i64, 0i64);
+        if (ha_err != CmpStatus.Ok) {
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: ha_err,
+                bytes_read: cursor, bytes_written: out_cur,
+                total_in: stream.total_in, total_out: out_cur
+            };
+        }
+
+        CompressLimits:mlim = lim;
+        mlim.max_output_bytes = lim.max_output_bytes - out_cur;
+        mlim.max_expansion_ratio = 0i64;
+        if (ticks.enabled) {
+            mlim.max_ticks = is (ticks.remaining > 8i64) : (ticks.remaining - 8i64) : -1i64;
+        }
+        if (mlim.max_ticks < 0i64) {
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: CmpStatus.ErrTickBudgetExceeded,
+                bytes_read: cursor, bytes_written: out_cur,
+                total_in: stream.total_in, total_out: out_cur
+            };
+        }
+
+        StepOutcome:inf = raw inflate_all(
+            mlim, src[cursor...src.len], no_dict[0i64...0i64], dst[out_cur...dst.len]
+        );
+        if (inf.status != StepStatus.StreamDone) {
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: inf.err,
+                bytes_read: cursor + inf.bytes_read, bytes_written: out_cur + inf.bytes_written,
+                total_in: cursor + inf.total_in, total_out: out_cur + inf.total_out
+            };
+        }
+
+        int64:trl_off = cursor + inf.total_in;
+        if (trl_off > src.len - 8i64) {
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: CmpStatus.ErrTruncatedInput,
+                bytes_read: src.len, bytes_written: out_cur + inf.total_out,
+                total_in: src.len, total_out: out_cur + inf.total_out
+            };
+        }
+
+        CmpStatus:ba_err = raw cmp_advance(@stream, lim, @ticks, inf.total_in + 8i64, inf.total_out, 0i64);
+        if (ba_err != CmpStatus.Ok) {
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: ba_err,
+                bytes_read: trl_off + 8i64, bytes_written: out_cur + inf.total_out,
+                total_in: stream.total_in, total_out: stream.total_out
+            };
+        }
+
+        uint32:want_crc = (src[trl_off] => uint32)
+            | ((src[trl_off + 1i64] => uint32) << 8u32)
+            | ((src[trl_off + 2i64] => uint32) << 16u32)
+            | ((src[trl_off + 3i64] => uint32) << 24u32);
+        uint32:want_isize = (src[trl_off + 4i64] => uint32)
+            | ((src[trl_off + 5i64] => uint32) << 8u32)
+            | ((src[trl_off + 6i64] => uint32) << 16u32)
+            | ((src[trl_off + 7i64] => uint32) << 24u32);
+        uint32:got_crc = raw crc32_update(CRC32_INIT, dst[out_cur...(out_cur + inf.total_out)]);
+        uint32:got_isize = inf.total_out =>! uint32;
+
+        cursor = trl_off + 8i64;
+        out_cur = out_cur + inf.total_out;
+        members = members + 1i64;
+
+        if ((want_crc != got_crc) || (want_isize != got_isize)) {
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: CmpStatus.ErrChecksumMismatch,
+                bytes_read: cursor, bytes_written: out_cur,
+                total_in: cursor, total_out: out_cur
+            };
+        }
+
+        // Check for concatenated member (`1F 8B`); any other trailing bytes end the stream cleanly.
+        if ((src.len - cursor < 2i64) || (src[cursor] != 31u8) || (src[cursor + 1i64] != 139u8)) {
+            break;
+        }
+        if (members >= lim.max_members) {
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: CmpStatus.ErrMemberLimitExceeded,
+                bytes_read: cursor, bytes_written: out_cur,
+                total_in: cursor, total_out: out_cur
+            };
+        }
+    }
+
+    pass StepOutcome{
+        status: StepStatus.StreamDone, err: CmpStatus.Ok,
+        bytes_read: cursor, bytes_written: out_cur,
+        total_in: cursor, total_out: out_cur
+    };
+};
+
+// ============================================================================
+// 4. RFC 1952 `gzip` Streaming & One-Shot Encoder
+// ============================================================================
+
+#[derive(Copy)]
+pub enum:GzipEncPhase = {
+    EmitHeader;
+    DeflateBody;
+    EmitTrailer;
+    Done;
+    Failed;
+};
+
+#[derive(Copy)]
+pub struct:GzipEncState = {
+    sealed GzipEncPhase:phase;
+    sealed CmpStatus:last_err;
+    sealed uint8[12]:frame_buf;
+    sealed int64:frame_pos;
+    sealed int64:frame_len;
+    sealed uint32:mtime;
+    sealed uint8:os;
+    sealed bool:use_fhcrc;
+    sealed bool:header_built;
+    sealed uint32:crc;
+    sealed uint32:in_size_mod32;
+    sealed DeflateEncState:enc;
+};
+
+pub func:gzip_encode_bound = int64(int64:src_len) pure never fails {
+    pass ((raw deflate_encode_bound(src_len)) + 20i64);
+};
+
+pub func:gzip_enc_init_with_meta = GzipEncState(int32:level, uint32:mtime,
+                                                uint8:os, bool:use_fhcrc) pure never fails {
+    uint8[12]:z12 = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    bool:ok = (level >= 0i32) && (level <= 9i32);
+    pass GzipEncState{
+        phase: is (ok) : GzipEncPhase.EmitHeader : GzipEncPhase.Failed,
+        last_err: is (ok) : CmpStatus.Ok : CmpStatus.ErrUnsupportedCodec,
+        frame_buf: z12,
+        frame_pos: 0i64,
+        frame_len: 0i64,
+        mtime: mtime,
+        os: os,
+        use_fhcrc: use_fhcrc,
+        header_built: false,
+        crc: CRC32_INIT,
+        in_size_mod32: 0u32,
+        enc: raw deflate_enc_init(level)
+    };
+};
+
+pub func:gzip_enc_init = GzipEncState(int32:level) pure never fails {
+    pass (raw gzip_enc_init_with_meta(level, 0u32, 255u8, false));
+};
+
+pub func:gzip_enc_reset = NIL(GzipEncState->:st, int64[]:hash_buf) never fails {
+    DeflateEncState:e = st.enc;
+    drop deflate_enc_reset(@e, hash_buf);
+    uint8[12]:z12 = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    st.phase = is (e.last_err == CmpStatus.Ok) : GzipEncPhase.EmitHeader : GzipEncPhase.Failed;
+    st.last_err = e.last_err;
+    st.frame_buf = z12;
+    st.frame_pos = 0i64;
+    st.frame_len = 0i64;
+    st.header_built = false;
+    st.crc = CRC32_INIT;
+    st.in_size_mod32 = 0u32;
+    st.enc = e;
+    pass NIL;
+};
+
+func:build_gzip_header = NIL(GzipEncState->:st, int32:level) never fails {
+    uint8:xfl = is (level == 9i32) : 2u8 : (is (level == 1i32) : 4u8 : 0u8);
+    uint8:flg = is (st.use_fhcrc) : GZIP_FLG_FHCRC : 0u8;
+    st.frame_buf[0i64] = 31u8;
+    st.frame_buf[1i64] = 139u8;
+    st.frame_buf[2i64] = 8u8;
+    st.frame_buf[3i64] = flg;
+    st.frame_buf[4i64] = (st.mtime & 255u32) =>! uint8;
+    st.frame_buf[5i64] = ((st.mtime >> 8u32) & 255u32) =>! uint8;
+    st.frame_buf[6i64] = ((st.mtime >> 16u32) & 255u32) =>! uint8;
+    st.frame_buf[7i64] = ((st.mtime >> 24u32) & 255u32) =>! uint8;
+    st.frame_buf[8i64] = xfl;
+    st.frame_buf[9i64] = st.os;
+    st.frame_pos = 0i64;
+    if (st.use_fhcrc) {
+        uint32:hcrc = raw crc32_update(CRC32_INIT, st.frame_buf[0i64...10i64]);
+        uint16:c16 = raw crc16_gzip_fhcrc(hcrc);
+        st.frame_buf[10i64] = ((c16 => uint32) & 255u32) =>! uint8;
+        st.frame_buf[11i64] = (((c16 => uint32) >> 8u32) & 255u32) =>! uint8;
+        st.frame_len = 12i64;
+    } else {
+        st.frame_len = 10i64;
+    }
+    st.header_built = true;
+    pass NIL;
+};
+
+pub func:gzip_enc_step = StepOutcome(GzipEncState->:st, CmpStream->:stream,
+                                     CompressLimits:lim, TickBudget->:ticks,
+                                     fixed uint8[]:src, uint8[]:hist_buf,
+                                     uint32[]:sym_buf, uint8[]:bit_out,
+                                     int64[]:hash_buf, uint8[]:dst,
+                                     FlushMode:flush) never fails {
+    if (stream.err != CmpStatus.Ok) {
+        st.last_err = stream.err;
+        st.phase = GzipEncPhase.Failed;
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: stream.err,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (st.phase == GzipEncPhase.Failed) {
+        CmpStatus:sticky = is (st.last_err != CmpStatus.Ok) : st.last_err : CmpStatus.ErrUnsupportedCodec;
+        stream.err = sticky;
+        pass StepOutcome{
+            status: StepStatus.ErrFailed, err: sticky,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+    if (st.phase == GzipEncPhase.Done) {
+        pass StepOutcome{
+            status: StepStatus.StreamDone, err: CmpStatus.Ok,
+            bytes_read: 0i64, bytes_written: 0i64,
+            total_in: stream.total_in, total_out: stream.total_out
+        };
+    }
+
+    int64:in_pos = 0i64;
+    int64:out_pos = 0i64;
+    fixed uint8[1]:no_dict = [0u8];
+
+    if (st.phase == GzipEncPhase.EmitHeader) {
+        if (!st.header_built) {
+            drop build_gzip_header(st, stream.level);
+        }
+        int64:hrem = st.frame_len - st.frame_pos;
+        int64:room = dst.len - out_pos;
+        int64:take = is (hrem < room) : hrem : room;
+        if (take > 0i64) {
+            CmpStatus:herr = raw cmp_advance(stream, lim, ticks, 0i64, take, 0i64);
+            if (herr != CmpStatus.Ok) {
+                st.last_err = herr;
+                st.phase = GzipEncPhase.Failed;
+                pass StepOutcome{
+                    status: StepStatus.ErrFailed, err: herr,
+                    bytes_read: 0i64, bytes_written: 0i64,
+                    total_in: stream.total_in, total_out: stream.total_out
+                };
+            }
+            int64:i = 0i64;
+            while (i < take) decreases (take - i) {
+                dst[out_pos + i] = st.frame_buf[st.frame_pos + i];
+                i = i + 1i64;
+            }
+            st.frame_pos = st.frame_pos + take;
+            out_pos = out_pos + take;
+        }
+        if (st.frame_pos < st.frame_len) {
+            pass StepOutcome{
+                status: StepStatus.HasMoreOutput, err: CmpStatus.Ok,
+                bytes_read: 0i64, bytes_written: out_pos,
+                total_in: stream.total_in, total_out: stream.total_out
+            };
+        }
+        st.phase = GzipEncPhase.DeflateBody;
+    }
+
+    if (st.phase == GzipEncPhase.DeflateBody) {
+        StepOutcome:eres = raw deflate_enc_step(
+            @st.enc, stream, lim, ticks,
+            src[in_pos...src.len], no_dict[0i64...0i64],
+            hist_buf, sym_buf, bit_out, hash_buf,
+            dst[out_pos...dst.len], flush
+        );
+        if (eres.bytes_read > 0i64) {
+            st.crc = raw crc32_update(st.crc, src[in_pos...(in_pos + eres.bytes_read)]);
+            st.in_size_mod32 = st.in_size_mod32 +% (eres.bytes_read =>! uint32);
+        }
+        in_pos = in_pos + eres.bytes_read;
+        out_pos = out_pos + eres.bytes_written;
+        if (eres.status == StepStatus.ErrFailed) {
+            st.last_err = eres.err;
+            st.phase = GzipEncPhase.Failed;
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: eres.err,
+                bytes_read: in_pos, bytes_written: out_pos,
+                total_in: stream.total_in, total_out: stream.total_out
+            };
+        }
+        if ((eres.status == StepStatus.NeedsMoreInput) || (eres.status == StepStatus.HasMoreOutput)) {
+            pass StepOutcome{
+                status: eres.status, err: CmpStatus.Ok,
+                bytes_read: in_pos, bytes_written: out_pos,
+                total_in: stream.total_in, total_out: stream.total_out
+            };
+        }
+        // Stage 8-byte little-endian `[CRC32, ISIZE]` trailer.
+        st.frame_buf[0i64] = (st.crc & 255u32) =>! uint8;
+        st.frame_buf[1i64] = ((st.crc >> 8u32) & 255u32) =>! uint8;
+        st.frame_buf[2i64] = ((st.crc >> 16u32) & 255u32) =>! uint8;
+        st.frame_buf[3i64] = ((st.crc >> 24u32) & 255u32) =>! uint8;
+        st.frame_buf[4i64] = (st.in_size_mod32 & 255u32) =>! uint8;
+        st.frame_buf[5i64] = ((st.in_size_mod32 >> 8u32) & 255u32) =>! uint8;
+        st.frame_buf[6i64] = ((st.in_size_mod32 >> 16u32) & 255u32) =>! uint8;
+        st.frame_buf[7i64] = ((st.in_size_mod32 >> 24u32) & 255u32) =>! uint8;
+        st.frame_pos = 0i64;
+        st.frame_len = 8i64;
+        st.phase = GzipEncPhase.EmitTrailer;
+    }
+
+    if (st.phase == GzipEncPhase.EmitTrailer) {
+        int64:trem = st.frame_len - st.frame_pos;
+        int64:room = dst.len - out_pos;
+        int64:take = is (trem < room) : trem : room;
+        if (take > 0i64) {
+            CmpStatus:terr = raw cmp_advance(stream, lim, ticks, 0i64, take, 0i64);
+            if (terr != CmpStatus.Ok) {
+                st.last_err = terr;
+                st.phase = GzipEncPhase.Failed;
+                pass StepOutcome{
+                    status: StepStatus.ErrFailed, err: terr,
+                    bytes_read: in_pos, bytes_written: out_pos,
+                    total_in: stream.total_in, total_out: stream.total_out
+                };
+            }
+            int64:i = 0i64;
+            while (i < take) decreases (take - i) {
+                dst[out_pos + i] = st.frame_buf[st.frame_pos + i];
+                i = i + 1i64;
+            }
+            st.frame_pos = st.frame_pos + take;
+            out_pos = out_pos + take;
+        }
+        if (st.frame_pos < st.frame_len) {
+            pass StepOutcome{
+                status: StepStatus.HasMoreOutput, err: CmpStatus.Ok,
+                bytes_read: in_pos, bytes_written: out_pos,
+                total_in: stream.total_in, total_out: stream.total_out
+            };
+        }
+        st.phase = GzipEncPhase.Done;
+    }
+
+    pass StepOutcome{
+        status: StepStatus.StreamDone, err: CmpStatus.Ok,
+        bytes_read: in_pos, bytes_written: out_pos,
+        total_in: stream.total_in, total_out: stream.total_out
+    };
+};
+
+pub func:gzip_encode_all = StepOutcome(CompressLimits:lim, int32:level,
+                                       fixed uint8[]:src, uint8[]:dst) never fails {
+    GzipEncState:st = raw gzip_enc_init(level);
+    CmpStream:stream = CmpStream{
+        id: StreamId{ i: 1i64 }, active: true, kind: CodecKind.Gzip,
+        level: level, dict: NO_DICT, err: CmpStatus.Ok,
+        total_in: 0i64, total_out: 0i64, window_used: 0i64
+    };
+    TickBudget:ticks = raw cmp_tick_budget(lim);
+    buffer:hist_buf = buffer_new(DEFLATE_ENC_HIST_CAP);
+    List<uint32>:sym_buf = raw list_init::<uint32>(DEFLATE_ENC_SYM_CAP);
+    int64:si = 0i64;
+    while (si < DEFLATE_ENC_SYM_CAP) decreases (DEFLATE_ENC_SYM_CAP - si) {
+        drop list_push(@sym_buf, 0u32);
+        si = si + 1i64;
+    }
+    buffer:bit_out = buffer_new(DEFLATE_ENC_BIT_OUT_CAP);
+    List<int64>:hash_buf = raw list_init::<int64>(DEFLATE_ENC_HASH_CAP);
+    int64:hi = 0i64;
+    while (hi < DEFLATE_ENC_HASH_CAP) decreases (DEFLATE_ENC_HASH_CAP - hi) {
+        drop list_push(@hash_buf, 0i64);
+        hi = hi + 1i64;
+    }
+
+    int64:in_cur = 0i64;
+    int64:out_cur = 0i64;
+    int64:max_steps = (src.len / 32768i64) + 32i64;
+    int64:step_i = 0i64;
+    while (step_i < max_steps) decreases (max_steps - step_i) {
+        StepOutcome:res = raw gzip_enc_step(
+            @st, @stream, lim, @ticks,
+            src[in_cur...src.len],
+            hist_buf[0i64...DEFLATE_ENC_HIST_CAP],
+            sym_buf[0i64...DEFLATE_ENC_SYM_CAP],
+            bit_out[0i64...DEFLATE_ENC_BIT_OUT_CAP],
+            hash_buf[0i64...DEFLATE_ENC_HASH_CAP],
+            dst[out_cur...dst.len], FlushMode.Finish
+        );
+        in_cur = in_cur + res.bytes_read;
+        out_cur = out_cur + res.bytes_written;
+        if (res.status == StepStatus.StreamDone) {
+            pass StepOutcome{
+                status: StepStatus.StreamDone, err: CmpStatus.Ok,
+                bytes_read: in_cur, bytes_written: out_cur,
+                total_in: res.total_in, total_out: res.total_out
+            };
+        }
+        if (res.status == StepStatus.ErrFailed) { pass res; }
+        if ((res.status == StepStatus.HasMoreOutput) && (out_cur >= dst.len)) {
+            pass StepOutcome{
+                status: StepStatus.ErrFailed, err: CmpStatus.ErrOutputLimitExceeded,
+                bytes_read: in_cur, bytes_written: out_cur,
+                total_in: res.total_in, total_out: res.total_out
+            };
+        }
+        step_i = step_i + 1i64;
+    }
+    pass StepOutcome{
+        status: StepStatus.ErrFailed, err: CmpStatus.ErrOutputLimitExceeded,
+        bytes_read: in_cur, bytes_written: out_cur,
+        total_in: stream.total_in, total_out: stream.total_out
+    };
+};
