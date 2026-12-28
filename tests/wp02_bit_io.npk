@@ -1,0 +1,290 @@
+mod:wp02_bit_io;
+
+use "../src/session/bit_io.npk".*;
+use "../src/contracts/errors.npk".*;
+
+fixed int64:BIG = 9223372036854775807i64;
+
+// Independent oracle: walk checked bytes one bit at a time.
+func:reference = uint64(fixed uint8[]:src, int64:start, int64:n) never fails {
+    uint64:v = 0u64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:at = start + i;
+        uint64:b = src[at / 8i64] => uint64;
+        uint64:bit = (b >> ((at % 8i64) =>! uint64)) & 1u64;
+        v = v | (bit << (i =>! uint64));
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    uint8[10]:a = [7u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8];
+    BitValue:v = raw load_le64(a[0i64...10i64], 1i64);
+    if ((!v.ok) || (v.value != 0706050403020100hexu64)) { pass 1i32; }
+    if ((raw load_le64(a[0i64...10i64], 3i64)).ok) { pass 2i32; }
+    if (!(raw store_le64(a[0i64...10i64], 1i64, 71E2D3C4B5A69788hexu64))) { pass 3i32; }
+    if ((a[1i64] != 136u8) || (a[8i64] != 113u8)) { pass 4i32; }
+    if (raw copy_run(a[0i64...10i64], 1i64, 0i64, 2i64)) { pass 5i32; }
+    if (!(raw copy_run(a[0i64...10i64], 6i64, 1i64, 4i64))) { pass 6i32; }
+    if (a[6i64] != 136u8) { pass 7i32; }
+
+    BitReader:r = EMPTY_READER;
+    int64:p = 0i64;
+    v = raw read_bits(@r, a[0i64...10i64], @p, 3i64);
+    if ((!v.ok) || (v.value != 7u64) || (p != 8i64)) { pass 8i32; }
+    if (!(raw finish_read(@r, @p)) || (p != 1i64)) { pass 9i32; }
+    BitWriter:w = EMPTY_WRITER;
+    p = 0i64;
+    if (!(raw write_bits(@w, a[0i64...10i64], @p, 13u64, 4i64))) { pass 10i32; }
+    if (!(raw finish_write(@w, a[0i64...10i64], @p)) || (a[0i64] != 13u8)) { pass 11i32; }
+    BackwardBitReader:b = raw backward_init(a[0i64...1i64]);
+    v = raw backward_read(@b, a[0i64...1i64], 3i64);
+    if ((!v.ok) || (v.value != 5u64) || ((raw backward_finish(b)) != CmpStatus.Ok)) { pass 12i32; }
+    pass 0i32;
+};
+
+func:byte_tests = int32(uint8[]:data) never fails {
+    buffer:out = buffer_new(32i64);
+    int64:p = 0i64;
+    while (p <= 32i64) decreases (33i64 - p) {
+        BitValue:v = raw load_le64(data, p);
+        if (p <= 24i64) {
+            if ((!v.ok) || (v.value != (raw reference(data, p * 8i64, 64i64)))) { pass 20i32; }
+        } else if (v.ok) { pass 21i32; }
+        if ((raw store_le64(out[0i64...32i64], p, v.value)) != (p <= 24i64)) { pass 22i32; }
+        p = p + 1i64;
+    }
+    if ((raw load_le64(data, BIG)).ok || (raw load_le64(data, -1i64)).ok) { pass 23i32; }
+    if (raw store_le64(data, BIG, 0u64)) { pass 24i32; }
+    if (raw store_le64(data, -1i64, 0u64)) { pass 25i32; }
+    if (raw copy_run(data, 1i64, 2i64, 2i64)) { pass 26i32; }
+    if (raw copy_run(data, BIG, 0i64, 1i64)) { pass 27i32; }
+    if (raw copy_run(data, 0i64, -1i64, 1i64)) { pass 28i32; }
+    if (raw copy_run(data, 0i64, 1i64, BIG)) { pass 29i32; }
+    if (raw copy_run(data, 0i64, 1i64, -1i64)) { pass 30i32; }
+    if (!(raw copy_run(data, 32i64, 32i64, 0i64))) { pass 31i32; }
+    p = 0i64;
+    while (p < 32i64) decreases (32i64 - p) {
+        if (data[p] != out[p]) { pass 32i32; }
+        p = p + 1i64;
+    }
+    if (!(raw copy_run(out[0i64...32i64], 16i64, 0i64, 16i64))) { pass 33i32; }
+    p = 0i64;
+    while (p < 16i64) decreases (16i64 - p) {
+        if ((out[p] != data[p]) || (out[p + 16i64] != data[p])) { pass 34i32; }
+        p = p + 1i64;
+    }
+    pass 0i32;
+};
+
+// Four fields force both a refill and an unaligned 64-bit boundary.
+// A chunk is replaced only after an incomplete field has used it up.
+func:read_test = int32(fixed uint8[]:src, int64:prefix, int64:width, int64:chunk) never fails {
+    int64[4]:widths = [prefix, width, 64i64, 64i64];
+    BitReader:r = EMPTY_READER;
+    int64:base = 0i64;
+    int64:p = 0i64;
+    int64:start = 0i64;
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) * 33i64 + (32i64 - base) {
+        int64:end_pos = base + chunk;
+        if (end_pos > src.len) { end_pos = src.len; }
+        int64:n = widths[i];
+        BitValue:look = raw peek_bits(r, src[base...end_pos], p, n);
+        BitValue:v = raw read_bits(@r, src[base...end_pos], @p, n);
+        if ((look.ok != v.ok) || (look.value != v.value)) { pass 40i32; }
+        if (v.ok) {
+            if (v.value != (raw reference(src, start, n))) { pass 41i32; }
+            start = start + n;
+            i = i + 1i64;
+        } else {
+            if ((base + p != end_pos) || (end_pos == src.len)) { pass 42i32; }
+            base = end_pos;
+            p = 0i64;
+        }
+    }
+    if (!(raw finish_read(@r, @p))) { pass 43i32; }
+    if ((base + p != (start + 7i64) / 8i64) || (r.available != 0i64)) { pass 44i32; }
+    pass 0i32;
+};
+
+func:write_test = int32(fixed uint8[]:src, uint8[]:out, int64:prefix, int64:width, int64:chunk) never fails {
+    int64[4]:widths = [prefix, width, 64i64, 64i64];
+    BitWriter:w = EMPTY_WRITER;
+    int64:base = 0i64;
+    int64:p = 0i64;
+    int64:start = 0i64;
+    int64:i = 0i64;
+    int64:total = prefix + width + 128i64;
+    int64:size = (total + 7i64) / 8i64;
+    out[size] = 170u8;
+    while (i < 5i64) decreases (5i64 - i) * 33i64 + (32i64 - base) {
+        int64:end_pos = base + chunk;
+        if (end_pos > out.len) { end_pos = out.len; }
+        bool:ok = false;
+        if (i == 4i64) {
+            ok = raw finish_write(@w, out[base...end_pos], @p);
+        } else {
+            int64:n = widths[i];
+            uint64:v = raw reference(src, start, n);
+            // The unused high bits must never leak into the next field.
+            if (n < 64i64) { v = v | ((0u64 -% 1u64) << (n =>! uint64)); }
+            ok = raw write_bits(@w, out[base...end_pos], @p, v, n);
+            if (ok) { start = start + n; }
+        }
+        if (ok) {
+            i = i + 1i64;
+        } else {
+            if ((base + p != end_pos) || (end_pos == out.len)) { pass 45i32; }
+            base = end_pos;
+            p = 0i64;
+        }
+    }
+    if ((base + p != size) || (w.pending != 0i64) || (out[size] != 170u8)) { pass 46i32; }
+    i = 0i64;
+    while (i < size) decreases (size - i) {
+        int64:n = total - i * 8i64;
+        if (n > 8i64) { n = 8i64; }
+        if ((out[i] => uint64) != (raw reference(src, i * 8i64, n))) { pass 47i32; }
+        i = i + 1i64;
+    }
+    pass 0i32;
+};
+
+// Set the sentinel independently of the reader, then check fields in
+// reverse order against their original little-endian positions.
+func:backward_test = int32(uint8[]:data, int64:top, int64:width) never fails {
+    int64:last = data.len - 1i64;
+    uint8:saved = data[last];
+    uint64:marker = 1u64 << (top =>! uint64);
+    data[last] = (marker | ((saved => uint64) & (marker - 1u64))) =>! uint8;
+    BackwardBitReader:b = raw backward_init(data);
+    int64:left = last * 8i64 + top;
+    if ((b.err != CmpStatus.Ok) || (b.remaining != left)) { pass 50i32; }
+    if ((left > 0i64) && ((raw backward_finish(b)) != CmpStatus.ErrCorruptedBackwardBitstream)) { pass 51i32; }
+    int64:n = width;
+    if (n > left) { n = left; }
+    BitValue:v = raw backward_read(@b, data, n);
+    left = left - n;
+    if ((!v.ok) || (v.value != (raw reference(data, left, n)))) { pass 52i32; }
+    while (left > 0i64) decreases left {
+        n = is (left > 13i64) : 13i64 : left;
+        v = raw backward_read(@b, data, n);
+        left = left - n;
+        if ((!v.ok) || (v.value != (raw reference(data, left, n))) || (b.remaining != left)) { pass 53i32; }
+    }
+    if ((raw backward_finish(b)) != CmpStatus.Ok) { pass 54i32; }
+    if ((raw backward_read(@b, data, 1i64)).ok) { pass 55i32; }
+    if ((raw backward_finish(b)) != CmpStatus.ErrCorruptedBackwardBitstream) { pass 56i32; }
+    if ((raw backward_read(@b, data, 0i64)).ok) { pass 57i32; }
+    data[last] = saved;
+    pass 0i32;
+};
+
+// Pause after three bits, then resume with the five-bit prefix and a
+// new view. The next stream starts exactly two bytes from the original base.
+func:handoff_test = int32(fixed uint8[]:src) never fails {
+    int64:trailing = 0i64;
+    while (trailing <= 16i64) decreases (17i64 - trailing) {
+        int64:end_pos = 2i64 + trailing;
+        int64:p = 0i64;
+        BitReader:r = EMPTY_READER;
+        BitValue:v = raw read_bits(@r, src[0i64...end_pos], @p, 3i64);
+        if ((!v.ok) || (v.value != (raw reference(src, 0i64, 3i64)))) { pass 72i32; }
+        if (!(raw release_bytes(@r, @p)) || (p != 1i64) || (r.available != 5i64)) { pass 73i32; }
+        p = 0i64;
+        v = raw read_bits(@r, src[1i64...end_pos], @p, 9i64);
+        if ((!v.ok) || (v.value != (raw reference(src, 3i64, 9i64)))) { pass 74i32; }
+        if (!(raw finish_read(@r, @p)) || (p != 1i64) || (r.available != 0i64)) { pass 75i32; }
+        trailing = trailing + 1i64;
+    }
+    pass 0i32;
+};
+
+func:bounds_test = int32() never fails {
+    uint8[2]:a = [255u8, 0u8];
+    BitReader:r = EMPTY_READER;
+    BitWriter:w = EMPTY_WRITER;
+    int64:p = 0i64;
+    if ((raw read_bits(@r, a[0i64...2i64], @p, -1i64)).ok) { pass 60i32; }
+    if ((raw read_bits(@r, a[0i64...2i64], @p, 65i64)).ok) { pass 61i32; }
+    if (raw write_bits(@w, a[0i64...2i64], @p, 0u64, BIG)) { pass 62i32; }
+    if (raw write_bits(@w, a[0i64...2i64], @p, 0u64, -1i64)) { pass 63i32; }
+    if ((p != 0i64) || (r.available != 0i64) || (w.pending != 0i64)) { pass 64i32; }
+    if ((raw read_bits(@r, a[0i64...0i64], @p, 1i64)).ok) { pass 65i32; }
+    if (!(raw write_bits(@w, a[0i64...0i64], @p, 5u64, 3i64))) { pass 66i32; }
+    if (raw finish_write(@w, a[0i64...0i64], @p)) { pass 67i32; }
+    if (!(raw finish_write(@w, a[0i64...2i64], @p)) || (a[0i64] != 5u8)) { pass 68i32; }
+    BackwardBitReader:b = raw backward_init(a[0i64...0i64]);
+    if (b.err != CmpStatus.ErrCorruptedBackwardBitstream) { pass 69i32; }
+    b = raw backward_init(a[0i64...2i64]);
+    if (b.err != CmpStatus.ErrCorruptedBackwardBitstream) { pass 70i32; }
+    b = raw backward_init(a[0i64...1i64]);
+    if ((raw backward_read(@b, a[0i64...1i64], 3i64)).ok || (b.remaining != 2i64)) { pass 71i32; }
+    pass 0i32;
+};
+
+func:all_cases = int32() never fails {
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { pass rc; }
+    rc = raw bounds_test();
+    if (rc != 0i32) { pass rc; }
+    buffer:data = buffer_new(32i64);
+    buffer:out = buffer_new(32i64);
+    int64:i = 0i64;
+    while (i < data.len) decreases (data.len - i) {
+        data[i] = (i * 157i64 + 197i64) =>! uint8;
+        i = i + 1i64;
+    }
+    rc = raw byte_tests(data[0i64...32i64]);
+    if (rc != 0i32) { pass rc; }
+    rc = raw handoff_test(data[0i64...32i64]);
+    if (rc != 0i32) { pass rc; }
+    int64:prefix = 0i64;
+    while (prefix < 8i64) decreases (8i64 - prefix) {
+        int64:n = 0i64;
+        while (n <= 64i64) decreases (65i64 - n) {
+            int64:chunk = 1i64;
+            while (chunk <= 32i64) decreases (33i64 - chunk) {
+                rc = raw read_test(data[0i64...32i64], prefix, n, chunk);
+                if (rc != 0i32) { pass rc; }
+                rc = raw write_test(data[0i64...32i64], out[0i64...32i64], prefix, n, chunk);
+                if (rc != 0i32) { pass rc; }
+                rc = raw backward_test(data[0i64...chunk], prefix, n);
+                if (rc != 0i32) { pass rc; }
+                chunk = chunk + 1i64;
+            }
+            n = n + 1i64;
+        }
+        prefix = prefix + 1i64;
+    }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 90i32; }
+    exit (raw all_cases());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

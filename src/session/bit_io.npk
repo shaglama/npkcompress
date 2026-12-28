@@ -1,0 +1,262 @@
+mod:bit_io;
+
+use "../contracts/errors.npk".*;
+
+// Counts and offsets are signed like slice lengths. A failed read never
+// substitutes zero for data: callers must check ok, even for a zero bit.
+#[derive(Copy)]
+pub struct:BitValue = { bool:ok; uint64:value; };
+fixed BitValue:NO_BITS = BitValue{ ok: false, value: 0u64 };
+
+// The pinned x86-64 target is little endian. Copy through a local so an
+// odd address never acquires the alignment requirement of a uint64 pointer.
+// Check against len - size before forming any end offset. The guarded +%
+// cannot wrap and keeps the exact copy size visible to NIKOS.
+pub func:load_le64 = BitValue(fixed uint8[]:src, int64:pos) never fails {
+    if ((pos < 0i64) || (pos > src.len - 8i64)) { pass NO_BITS; }
+    fixed uint8[]:w = src[pos...(pos +% 8i64)];
+    uint64:v = 0u64;
+    discard(mcpy((@v) =>! wild uint8->, w.ptr, w.len));
+    pass BitValue{ ok: true, value: v };
+};
+
+pub func:store_le64 = bool(uint8[]:dst, int64:pos, uint64:value) never fails {
+    if ((pos < 0i64) || (pos > dst.len - 8i64)) { pass false; }
+    uint8[]:w = dst[pos...(pos +% 8i64)];
+    uint64:v = value;
+    discard(mcpy(w.ptr =>! wild uint8->, (@v) =>! wild uint8->, w.len));
+    pass true;
+};
+
+// Two offsets in one history view make disjointness checkable even for
+// adjacent runs. The match copier splits a repeating match into such runs.
+pub func:copy_run = bool(uint8[]:data, int64:dst_pos, int64:src_pos, int64:n) never fails {
+    if ((n < 0i64) || (n > data.len)) { pass false; }
+    int64:last = data.len - n;
+    if ((src_pos < 0i64) || (src_pos > last) || (dst_pos < 0i64) || (dst_pos > last)) { pass false; }
+    if (n == 0i64) { pass true; }
+    int64:src_end = src_pos +% n;
+    int64:dst_end = dst_pos +% n;
+    if ((src_pos < dst_end) && (dst_pos < src_end)) { pass false; }
+    fixed uint8[]:sv = data[src_pos...src_end];
+    uint8[]:d = data[dst_pos...dst_end];
+    discard(mcpy(d.ptr =>! wild uint8->, sv.ptr, sv.len));
+    pass true;
+};
+
+// Internal widths are in 0..64. Never shift by the word size.
+func:low_mask = uint64(int64:n) pure never fails {
+    if (n == 64i64) { pass (0u64 -% 1u64); }
+    pass ((1u64 << (n =>! uint64)) - 1u64);
+};
+
+// Read exactly n bytes (0..8) from a previously checked interval.
+func:read_word = uint64(fixed uint8[]:src, int64:pos, int64:n) never fails {
+    if (n == 8i64) { pass (raw load_le64(src, pos)).value; }
+    uint64:v = 0u64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        v = v | ((src[pos + i] => uint64) << ((i * 8i64) =>! uint64));
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+#[derive(Copy)]
+pub struct:BitReader = { sealed uint64:bits; sealed int64:available; };
+pub fixed BitReader:EMPTY_READER = BitReader{ bits: 0u64, available: 0i64 };
+
+// pos belongs to the current chunk. A short read saves its prefix and
+// advances pos to src.len. Retry the same field with pos = 0 in the next
+// chunk. For optional lookahead, use peek_bits instead.
+pub func:read_bits = BitValue(BitReader->:r, fixed uint8[]:src, int64->:pos, int64:n) never fails {
+    int64:p = <-pos;
+    if ((n < 0i64) || (n > 64i64) || (p < 0i64) || (p > src.len)) { pass NO_BITS; }
+    if (n <= r.available) {
+        uint64:v = r.bits & (raw low_mask(n));
+        r.bits = r.bits >> (n =>! uint64);
+        r.available = r.available - n;
+        pass BitValue{ ok: true, value: v };
+    }
+
+    // A field can straddle two words. Keep the unused high bits of the
+    // refill itself, including when the field is an unaligned 64 bits.
+    int64:need = n - r.available;
+    int64:count = is (src.len - p >= 8i64) : 8i64 : (src.len - p);
+    uint64:word = raw read_word(src, p, count);
+    <-pos = p + count;
+    uint64:combined = r.bits | (word << (r.available =>! uint64));
+    int64:loaded = count * 8i64;
+    if (loaded < need) {
+        r.bits = combined;
+        r.available = r.available + loaded;
+        pass NO_BITS;
+    }
+    r.available = loaded - need;
+    r.bits = is (need == 64i64) : 0u64 : (word >> (need =>! uint64));
+    pass BitValue{ ok: true, value: combined & (raw low_mask(n)) };
+};
+
+pub func:peek_bits = BitValue(BitReader:r, fixed uint8[]:src, int64:pos, int64:n) never fails {
+    BitReader:trial = r;
+    int64:p = pos;
+    pass (raw read_bits(@trial, src, @p, n));
+};
+
+// Between fields, before returning for more output, hand back whole bytes
+// of lookahead. Only the unconsumed part of the current byte stays buffered.
+pub func:release_bytes = bool(BitReader->:r, int64->:pos) never fails {
+    int64:unread = r.available / 8i64;
+    if (<-pos < unread) { pass false; }
+    <-pos = <-pos - unread;
+    r.available = r.available % 8i64;
+    r.bits = r.bits & (raw low_mask(r.available));
+    pass true;
+};
+
+// At stream end or before an aligned trailer, also drop sub-byte padding.
+pub func:finish_read = bool(BitReader->:r, int64->:pos) never fails {
+    if (!(raw release_bytes(r, pos))) { pass false; }
+    <-r = EMPTY_READER;
+    pass true;
+};
+
+#[derive(Copy)]
+pub struct:BitWriter = { sealed uint64:bits; sealed int64:pending; };
+pub fixed BitWriter:EMPTY_WRITER = BitWriter{ bits: 0u64, pending: 0i64 };
+
+// Emit complete bytes, retaining a partial byte for the next field.
+pub func:flush_bytes = bool(BitWriter->:w, uint8[]:dst, int64->:pos) never fails {
+    int64:p = <-pos;
+    if ((p < 0i64) || (p > dst.len)) { pass false; }
+    if ((w.pending == 64i64) && (dst.len - p >= 8i64)) {
+        if (!(raw store_le64(dst, p, w.bits))) { pass false; }
+        <-pos = p + 8i64;
+        <-w = EMPTY_WRITER;
+        pass true;
+    }
+    while ((w.pending >= 8i64) && (p < dst.len)) decreases w.pending {
+        dst[p] = w.bits =>! uint8;
+        w.bits = w.bits >> 8u64;
+        w.pending = w.pending - 8i64;
+        p = p + 1i64;
+    }
+    <-pos = p;
+    pass (w.pending < 8i64);
+};
+
+// Accept the low n bits as one field. A full chunk can drain previously
+// accepted bytes and still return false. Retry only the unaccepted field.
+pub func:write_bits = bool(BitWriter->:w, uint8[]:dst, int64->:pos, uint64:value, int64:n) never fails {
+    int64:p = <-pos;
+    if ((n < 0i64) || (n > 64i64) || (p < 0i64) || (p > dst.len)) { pass false; }
+    if (n == 0i64) { pass true; }
+    uint64:v = value & (raw low_mask(n));
+    // Both operands are in 0..64, so their sum fits even before spilling.
+    int64:total = w.pending +% n;
+    if ((total > 64i64) && (dst.len - p < 8i64)) {
+        // Short destination: make room a byte at a time, even for 64-bit fields.
+        discard(raw flush_bytes(w, dst, pos));
+        p = <-pos;
+        total = w.pending +% n;
+    }
+    if (total <= 64i64) {
+        w.bits = w.bits | (v << (w.pending =>! uint64));
+        w.pending = total;
+        pass true;
+    }
+    if (p == dst.len) { pass false; }
+
+    // Spill one word, or one byte if flush_bytes left a fractional prefix.
+    uint64:low = w.bits;
+    if (w.pending < 64i64) { low = low | (v << (w.pending =>! uint64)); }
+    int64:spill = 8i64;
+    if (dst.len - p >= 8i64) {
+        if (!(raw store_le64(dst, p, low))) { pass false; }
+        spill = 64i64;
+    } else {
+        dst[p] = low =>! uint8;
+    }
+    <-pos = p + spill / 8i64;
+    w.bits = v >> ((spill - w.pending) =>! uint64);
+    w.pending = total - spill;
+    pass true;
+};
+
+// Pad the final partial byte with zeros. Retry with a new chunk until true.
+pub func:finish_write = bool(BitWriter->:w, uint8[]:dst, int64->:pos) never fails {
+    if (!(raw flush_bytes(w, dst, pos))) { pass false; }
+    if (w.pending > 0i64) {
+        if (<-pos == dst.len) { pass false; }
+        dst[<-pos] = w.bits =>! uint8;
+        <-pos = <-pos + 1i64;
+        <-w = EMPTY_WRITER;
+    }
+    pass true;
+};
+
+// RFC 8878: a complete bounded stream is read from its last set bit toward
+// the start. No view survives the call. Supply the same slice on each read.
+#[derive(Copy)]
+pub struct:BackwardBitReader = {
+    sealed uint64:bits;
+    sealed int64:available;
+    sealed int64:remaining;
+    sealed CmpStatus:err;
+};
+
+pub func:backward_init = BackwardBitReader(fixed uint8[]:src) never fails {
+    BackwardBitReader:r = BackwardBitReader{ bits: 0u64, available: 0i64, remaining: 0i64,
+                                              err: CmpStatus.ErrCorruptedBackwardBitstream };
+    if (src.len == 0i64) { pass r; }
+    int64:last = src.len -% 1i64;
+    uint64:v = src[last] => uint64;
+    if (v == 0u64) { pass r; }
+    int64:top = 7i64;
+    while ((v >> (top =>! uint64)) == 0u64) decreases top {
+        top = top - 1i64;
+    }
+    r.bits = v & (raw low_mask(top));
+    r.available = top;
+    r.remaining = last * 8i64 + top;
+    r.err = CmpStatus.Ok;
+    pass r;
+};
+
+// The first bit encountered is the high bit of the result. The last
+// partial byte is already in bits, so refills always end on a byte boundary.
+pub func:backward_read = BitValue(BackwardBitReader->:r, fixed uint8[]:src, int64:n) never fails {
+    if (r.err != CmpStatus.Ok) { pass NO_BITS; }
+    if ((n < 0i64) || (n > 64i64) || (n > r.remaining)) {
+        r.err = CmpStatus.ErrCorruptedBackwardBitstream;
+        pass NO_BITS;
+    }
+    if (n <= r.available) {
+        r.available = r.available - n;
+        r.remaining = r.remaining - n;
+        uint64:v = r.bits >> (r.available =>! uint64);
+        r.bits = r.bits & (raw low_mask(r.available));
+        pass BitValue{ ok: true, value: v };
+    }
+
+    int64:end_pos = (r.remaining - r.available) / 8i64;
+    if (end_pos > src.len) {
+        r.err = CmpStatus.ErrCorruptedBackwardBitstream;
+        pass NO_BITS;
+    }
+    int64:count = is (end_pos >= 8i64) : 8i64 : end_pos;
+    uint64:word = raw read_word(src, end_pos - count, count);
+    int64:need = n - r.available;
+    int64:left = count * 8i64 - need;
+    uint64:combined = word >> (left =>! uint64);
+    if (need < 64i64) { combined = combined | (r.bits << (need =>! uint64)); }
+    r.bits = word & (raw low_mask(left));
+    r.available = left;
+    r.remaining = r.remaining - n;
+    pass BitValue{ ok: true, value: combined };
+};
+
+pub func:backward_finish = CmpStatus(BackwardBitReader:r) pure never fails {
+    if (r.remaining != 0i64) { pass CmpStatus.ErrCorruptedBackwardBitstream; }
+    pass r.err;
+};
