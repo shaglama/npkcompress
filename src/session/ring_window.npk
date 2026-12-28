@@ -1,0 +1,166 @@
+mod:ring_window;
+
+use "./bit_io.npk".*;
+use "../contracts/errors.npk".*;
+
+// A window borrows its arena only for the duration of each call. Positions
+// are relative to arena_off. No history is valid until bytes are appended.
+// For a session window (offset zero), the codec records window_have in
+// CmpStream.window_used before returning its borrowed storage. Reset the
+// cursor with the codec state when cmp_reset clears that prefix.
+#[derive(Copy)]
+pub struct:RingWindow = {
+    sealed int64:arena_off;
+    sealed int64:cap_mask;
+    sealed int64:write_pos;
+    sealed int64:window_have;
+};
+
+pub fixed RingWindow:EMPTY_RING = RingWindow{ arena_off: 0i64, cap_mask: -1i64, write_pos: 0i64, window_have: 0i64 };
+
+func:smaller = int64(int64:a, int64:b) pure never fails {
+    pass (is (a < b) : a : b);
+};
+
+func:fits = bool(RingWindow:rw, int64:arena_len) pure never fails {
+    pass ((rw.cap_mask >= 0i64) && (rw.arena_off <= arena_len - (rw.cap_mask + 1i64)));
+};
+
+func:fill_bytes = NIL(uint8[]:dst, uint8:value) never fails {
+    if (dst.len > 0i64) { discard(memset(dst.ptr, value => int64, dst.len)); }
+    pass NIL;
+};
+
+// Initialize a new power-of-two region. An invalid region leaves both the
+// arena and the previous binding untouched. Reuse it with ring_reset.
+pub func:ring_init = CmpStatus(RingWindow->:rw, uint8[]:storage, int64:arena_off, int64:capacity) never fails {
+    if ((capacity <= 0i64) || (capacity > storage.len) || (arena_off < 0i64)) {
+        pass CmpStatus.ErrWindowLimitExceeded;
+    }
+    int64:mask = capacity - 1i64;
+    if (((capacity & mask) != 0i64) || (arena_off > storage.len - capacity)) {
+        pass CmpStatus.ErrWindowLimitExceeded;
+    }
+    drop fill_bytes(storage[arena_off...(arena_off + capacity)], 0u8);
+    <-rw = RingWindow{ arena_off: arena_off, cap_mask: mask, write_pos: 0i64, window_have: 0i64 };
+    pass CmpStatus.Ok;
+};
+
+pub func:ring_reset = CmpStatus(RingWindow->:rw, uint8[]:storage) never fails {
+    if (!(raw fits(<-rw, storage.len))) { pass CmpStatus.ErrWindowLimitExceeded; }
+    // Until the first wrap, all writes form a prefix. Afterwards every
+    // position has been touched and window_have stays at capacity.
+    drop fill_bytes(storage[rw.arena_off...(rw.arena_off + rw.window_have)], 0u8);
+    rw.write_pos = 0i64;
+    rw.window_have = 0i64;
+    pass CmpStatus.Ok;
+};
+
+// One linear run between separate buffers (history, dictionary or output).
+// Callers bound the run at each end before entering the word loop.
+func:transfer = bool(uint8[]:dst, int64:to_pos, fixed uint8[]:src, int64:from_pos, int64:n) never fails {
+    int64:i = 0i64;
+    while (n - i >= 8i64) decreases (n - i) {
+        BitValue:v = raw load_le64(src, from_pos + i);
+        if ((!v.ok) || (!(raw store_le64(dst, to_pos + i, v.value)))) { pass false; }
+        i = i + 8i64;
+    }
+    while (i < n) decreases (n - i) {
+        dst[to_pos + i] = src[from_pos + i];
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// Append literals, a preset dictionary or completed output. If the run
+// spans several revolutions only its final capacity bytes can be observed.
+pub func:ring_append = CmpStatus(RingWindow->:rw, uint8[]:storage, fixed uint8[]:src) never fails {
+    if (!(raw fits(<-rw, storage.len))) { pass CmpStatus.ErrWindowLimitExceeded; }
+    int64:capacity = rw.cap_mask + 1i64;
+    int64:keep = raw smaller(src.len, capacity);
+    int64:skip = src.len - keep;
+    int64:start = (rw.write_pos + skip) & rw.cap_mask;
+    int64:first = raw smaller(keep, capacity - start);
+    if (!(raw transfer(storage, rw.arena_off + start, src, skip, first))) {
+        pass CmpStatus.ErrWindowLimitExceeded;
+    }
+    if ((keep > first) && (!(raw transfer(storage, rw.arena_off, src, skip + first, keep - first)))) {
+        pass CmpStatus.ErrWindowLimitExceeded;
+    }
+    rw.write_pos = (start + keep) & rw.cap_mask;
+    rw.window_have = raw smaller(capacity, rw.window_have + keep);
+    pass CmpStatus.Ok;
+};
+
+// The first period is already final. Copy at most that many bytes each
+// time, so copy_run only sees disjoint ranges, even for short distances.
+func:repeat_match = CmpStatus(uint8[]:dst, int64:base, int64:period, int64:n) never fails {
+    int64:made = period;
+    while (made < n) decreases (n - made) {
+        int64:step = raw smaller(made, n - made);
+        if (!(raw copy_run(dst, base + made, base, step))) { pass CmpStatus.ErrOutputLimitExceeded; }
+        made = made + step;
+    }
+    pass CmpStatus.Ok;
+};
+
+// dst is the available output slice, separate from the session arena.
+// Stage one period in dst before updating history. This also handles a
+// distance equal to capacity, where source and ring destination coincide.
+pub func:ring_copy_match = CmpStatus(RingWindow->:rw, uint8[]:storage, uint8[]:dst,
+                                     int64:dist, int64:copy_len) never fails {
+    if ((dist <= 0i64) || (dist > rw.window_have)) { pass CmpStatus.ErrDistanceBeforeWindowStart; }
+    if ((copy_len < 0i64) || (copy_len > dst.len)) { pass CmpStatus.ErrOutputLimitExceeded; }
+    if (!(raw fits(<-rw, storage.len))) { pass CmpStatus.ErrWindowLimitExceeded; }
+    if (copy_len == 0i64) { pass CmpStatus.Ok; }
+
+    int64:capacity = rw.cap_mask + 1i64;
+    // A power-of-two mask reduces subtraction modulo capacity, even on wrap.
+    int64:start = (rw.write_pos -% dist) & rw.cap_mask;
+    if (dist == 1i64) {
+        drop fill_bytes(dst[0i64...copy_len], storage[rw.arena_off +% start]);
+    } else {
+        int64:seed = raw smaller(dist, copy_len);
+        int64:first = raw smaller(seed, capacity - start);
+        if (!(raw transfer(dst, 0i64, storage, rw.arena_off + start, first))) {
+            pass CmpStatus.ErrWindowLimitExceeded;
+        }
+        if ((seed > first) && (!(raw transfer(dst, first, storage, rw.arena_off, seed - first)))) {
+            pass CmpStatus.ErrWindowLimitExceeded;
+        }
+        CmpStatus:err = raw repeat_match(dst, 0i64, seed, copy_len);
+        if (err != CmpStatus.Ok) { pass err; }
+    }
+    pass (raw ring_append(rw, storage, dst[0i64...copy_len]));
+};
+
+// For one-shot decoding the history is the logical concatenation of the
+// preset dictionary and dst[0...pos]. No window allocation is required.
+pub func:contiguous_copy_match = CmpStatus(uint8[]:dst, int64:pos, fixed uint8[]:dict,
+                                           int64:dist, int64:copy_len) never fails {
+    if ((pos < 0i64) || (pos > dst.len)) { pass CmpStatus.ErrOutputLimitExceeded; }
+    if ((dist <= 0i64) || (dist > pos + dict.len)) { pass CmpStatus.ErrDistanceBeforeWindowStart; }
+    if ((copy_len < 0i64) || (copy_len > dst.len - pos)) { pass CmpStatus.ErrOutputLimitExceeded; }
+    if (copy_len == 0i64) { pass CmpStatus.Ok; }
+
+    if (dist == 1i64) {
+        // The distance check guarantees a byte in one of these two views.
+        uint8:b = is (pos > 0i64) : dst[pos -% 1i64] : dict[dict.len -% 1i64];
+        drop fill_bytes(dst[pos...(pos + copy_len)], b);
+        pass CmpStatus.Ok;
+    }
+    int64:seed = raw smaller(dist, copy_len);
+    int64:from_dict = 0i64;
+    if (dist > pos) {
+        int64:back = dist - pos;
+        from_dict = raw smaller(back, seed);
+        if (!(raw transfer(dst, pos, dict, dict.len - back, from_dict))) {
+            pass CmpStatus.ErrOutputLimitExceeded;
+        }
+    }
+    if (seed > from_dict) {
+        int64:at = pos + from_dict;
+        if (!(raw copy_run(dst, at, at - dist, seed - from_dict))) { pass CmpStatus.ErrOutputLimitExceeded; }
+    }
+    pass (raw repeat_match(dst, pos, seed, copy_len));
+};

@@ -1,0 +1,266 @@
+mod:wp03_ring_window;
+
+use "../src/session/ring_window.npk".*;
+use "../src/session/bit_io.npk".*;
+use "../src/session/cmp_session.npk".*;
+
+fixed int64:BIG = 9223372036854775807i64;
+
+// Exercise both first-match guards, then the exact valid boundary.
+pub func:nikos_proof_harness = int32() never fails {
+    uint8[4]:storage = [11u8, 22u8, 33u8, 44u8];
+    uint8[4]:out = [90u8, 91u8, 92u8, 93u8];
+    RingWindow:rw = EMPTY_RING;
+    CmpStatus:err = raw ring_init(@rw, storage[0i64...4i64], 0i64, 4i64);
+    if ((err != CmpStatus.Ok) || (storage[3i64] != 0u8)) { pass 1i32; }
+    err = raw ring_copy_match(@rw, storage[0i64...4i64], out[0i64...4i64], 1i64, 3i64);
+    if ((err != CmpStatus.ErrDistanceBeforeWindowStart) || (rw.window_have != 0i64)) { pass 2i32; }
+    err = raw contiguous_copy_match(out[0i64...4i64], 0i64, storage[0i64...0i64], 1i64, 3i64);
+    if ((err != CmpStatus.ErrDistanceBeforeWindowStart) || (out[0i64] != 90u8)) { pass 3i32; }
+    err = raw ring_append(@rw, storage[0i64...4i64], out[0i64...1i64]);
+    if ((err != CmpStatus.Ok) || (rw.window_have != 1i64)) { pass 4i32; }
+    err = raw ring_copy_match(@rw, storage[0i64...4i64], out[1i64...4i64], 2i64, 3i64);
+    if ((err != CmpStatus.ErrDistanceBeforeWindowStart) || (out[1i64] != 91u8)) { pass 5i32; }
+    err = raw contiguous_copy_match(out[0i64...4i64], 1i64, storage[0i64...0i64], 1i64, 3i64);
+    if ((err != CmpStatus.Ok) || (out[3i64] != 90u8)) { pass 6i32; }
+    err = raw ring_copy_match(@rw, storage[0i64...4i64], out[1i64...4i64], 1i64, 3i64);
+    if ((err != CmpStatus.Ok) || (rw.window_have != 4i64) || (storage[3i64] != 90u8)) { pass 7i32; }
+    err = raw ring_copy_match(@rw, storage[0i64...4i64], out[0i64...4i64], 2i64, 4i64);
+    if ((err != CmpStatus.Ok) || (out[3i64] != 90u8)) { pass 8i32; }
+    pass 0i32;
+};
+
+// Byte-at-a-time oracle. The source of a later byte can be a byte that
+// this very match wrote. A nonzero offset leaves guards around the ring.
+func:match_cases = int32() never fails {
+    buffer:expected = buffer_new(364i64);
+    buffer:linear = buffer_new(364i64);
+    buffer:out = buffer_new(301i64);
+    buffer:storage = buffer_new(34i64);
+    storage[0i64] = 101u8;
+    storage[33i64] = 102u8;
+    RingWindow:rw = EMPTY_RING;
+    CmpStatus:err = raw ring_init(@rw, storage[0i64...34i64], 1i64, 32i64);
+    if (err != CmpStatus.Ok) { pass 10i32; }
+    int64:dist = 1i64;
+    while (dist <= 32i64) decreases (33i64 - dist) {
+        int64:n = 1i64;
+        while (n <= 300i64) decreases (301i64 - n) {
+            // Sweep all 32 physical cursors, including wraps within a seed.
+            int64:prefix = 32i64 + n % 32i64;
+            int64:i = 0i64;
+            while (i < prefix) decreases (prefix - i) {
+                expected[i] = (i * 157i64 + 41i64) =>! uint8;
+                linear[i] = expected[i];
+                i = i + 1i64;
+            }
+            while (i < prefix + n) decreases (prefix + n - i) {
+                expected[i] = expected[i - dist];
+                i = i + 1i64;
+            }
+            linear[prefix + n] = 99u8;
+            out[n] = 98u8;
+            err = raw contiguous_copy_match(linear[0i64...364i64], prefix, expected[0i64...0i64], dist, n);
+            if (err != CmpStatus.Ok) { pass 11i32; }
+            err = raw ring_reset(@rw, storage[0i64...34i64]);
+            if (err != CmpStatus.Ok) { pass 12i32; }
+            err = raw ring_append(@rw, storage[0i64...34i64], expected[0i64...prefix]);
+            if (err != CmpStatus.Ok) { pass 13i32; }
+            err = raw ring_copy_match(@rw, storage[0i64...34i64], out[0i64...301i64], dist, n);
+            if ((err != CmpStatus.Ok) || (rw.window_have != 32i64)) { pass 14i32; }
+            if (rw.write_pos != (prefix + n) % 32i64) { pass 15i32; }
+            if ((out[n] != 98u8) || (linear[prefix + n] != 99u8)) { pass 16i32; }
+            if ((storage[0i64] != 101u8) || (storage[33i64] != 102u8)) { pass 17i32; }
+            i = 0i64;
+            while (i < n) decreases (n - i) {
+                if ((linear[prefix + i] != expected[prefix + i]) || (out[i] != expected[prefix + i])) { pass 18i32; }
+                i = i + 1i64;
+            }
+            // Include unchanged history, not just the newly produced bytes.
+            i = prefix + n - 32i64;
+            while (i < prefix + n) decreases (prefix + n - i) {
+                if (storage[1i64 + i % 32i64] != expected[i]) { pass 19i32; }
+                i = i + 1i64;
+            }
+            // Re-run with the first period starting in a dictionary and
+            // ending in output. Poison the old answer before the second run.
+            int64:cut = prefix - n % dist;
+            i = 0i64;
+            while (i < n) decreases (n - i) {
+                linear[prefix + i] = expected[prefix + i] ^ 255u8;
+                i = i + 1i64;
+            }
+            err = raw contiguous_copy_match(linear[cut...364i64], prefix - cut, expected[0i64...cut], dist, n);
+            if (err != CmpStatus.Ok) { pass 20i32; }
+            i = 0i64;
+            while (i < n) decreases (n - i) {
+                if (linear[prefix + i] != expected[prefix + i]) { pass 21i32; }
+                i = i + 1i64;
+            }
+            n = n + 1i64;
+        }
+        dist = dist + 1i64;
+    }
+    pass 0i32;
+};
+
+// Test-only match record: a 16-bit distance followed by a 16-bit length.
+// Its first byte sits at the end of the first 4 KiB chunk. The preceding
+// header bytes contribute no output. Feed the same record at three sizes.
+func:first_match = int32(fixed uint8[]:src, int64:chunk) never fails {
+    BitReader:r = EMPTY_READER;
+    int64:base = 0i64;
+    while (base < src.len) decreases (src.len - base) {
+        int64:end_pos = base + chunk;
+        if (end_pos > src.len) { end_pos = src.len; }
+        if (end_pos > 4095i64) {
+            int64:p = is (base < 4095i64) : (4095i64 - base) : 0i64;
+            BitValue:v = raw read_bits(@r, src[base...end_pos], @p, 32i64);
+            if (v.ok) {
+                int64:dist = (v.value & 65535u64) =>! int64;
+                int64:n = (v.value >> 16u64) =>! int64;
+                if ((dist != 1i64) || (n != 3i64)) { pass 30i32; }
+                uint8[4]:out = [1u8, 2u8, 3u8, 4u8];
+                buffer:storage = buffer_new(8i64);
+                RingWindow:rw = EMPTY_RING;
+                CmpStatus:err = raw ring_init(@rw, storage[0i64...8i64], 0i64, 8i64);
+                if (err != CmpStatus.Ok) { pass 31i32; }
+                err = raw ring_copy_match(@rw, storage[0i64...8i64], out[0i64...4i64], dist, n);
+                if ((err != CmpStatus.ErrDistanceBeforeWindowStart) || (rw.write_pos != 0i64) || (rw.window_have != 0i64)) { pass 32i32; }
+                err = raw contiguous_copy_match(out[0i64...4i64], 0i64, src[0i64...0i64], dist, n);
+                if (err != CmpStatus.ErrDistanceBeforeWindowStart) { pass 33i32; }
+                if ((out[0i64] != 1u8) || (out[1i64] != 2u8) || (out[2i64] != 3u8) || (out[3i64] != 4u8)) { pass 34i32; }
+                pass 0i32;
+            }
+            if (base + p != end_pos) { pass 35i32; }
+        }
+        base = end_pos;
+    }
+    pass 36i32;
+};
+
+func:edge_cases = int32() never fails {
+    uint8[6]:store = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8];
+    uint8[5]:out = [77u8, 78u8, 79u8, 80u8, 81u8];
+    RingWindow:rw = EMPTY_RING;
+    if ((raw ring_reset(@rw, store[0i64...6i64])) != CmpStatus.ErrWindowLimitExceeded) { pass 40i32; }
+    if ((raw ring_init(@rw, store[0i64...6i64], 1i64, 0i64)) == CmpStatus.Ok) { pass 41i32; }
+    if ((raw ring_init(@rw, store[0i64...6i64], 0i64, 3i64)) == CmpStatus.Ok) { pass 42i32; }
+    if ((raw ring_init(@rw, store[0i64...6i64], BIG, 2i64)) == CmpStatus.Ok) { pass 43i32; }
+    if ((raw ring_init(@rw, store[0i64...6i64], 1i64, 4i64)) != CmpStatus.Ok) { pass 44i32; }
+    if ((store[0i64] != 1u8) || (store[1i64] != 0u8) || (store[4i64] != 0u8) || (store[5i64] != 6u8)) { pass 45i32; }
+    if ((raw ring_append(@rw, store[0i64...6i64], out[0i64...2i64])) != CmpStatus.Ok) { pass 46i32; }
+    if ((raw ring_copy_match(@rw, store[0i64...6i64], out[0i64...5i64], 2i64, BIG)) != CmpStatus.ErrOutputLimitExceeded) { pass 47i32; }
+    if ((raw ring_copy_match(@rw, store[0i64...4i64], out[0i64...5i64], 2i64, 1i64)) != CmpStatus.ErrWindowLimitExceeded) { pass 48i32; }
+    if ((raw contiguous_copy_match(out[0i64...5i64], 2i64, store[0i64...0i64], 2i64, 4i64)) != CmpStatus.ErrOutputLimitExceeded) { pass 49i32; }
+    int64[4]:bad = [-1i64, 0i64, 3i64, BIG];
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        CmpStatus:err = raw ring_copy_match(@rw, store[0i64...6i64], out[0i64...5i64], bad[i], 3i64);
+        if (err != CmpStatus.ErrDistanceBeforeWindowStart) { pass 50i32; }
+        err = raw contiguous_copy_match(out[0i64...5i64], 1i64, store[0i64...1i64], bad[i], 3i64);
+        if (err != CmpStatus.ErrDistanceBeforeWindowStart) { pass 51i32; }
+        i = i + 1i64;
+    }
+    if ((rw.write_pos != 2i64) || (rw.window_have != 2i64) || (store[1i64] != 77u8) || (out[2i64] != 79u8)) { pass 52i32; }
+    store[3i64] = 123u8; // Outside the high-water mark: reset must not touch it.
+    if ((raw ring_reset(@rw, store[0i64...6i64])) != CmpStatus.Ok) { pass 53i32; }
+    if ((rw.write_pos != 0i64) || (rw.window_have != 0i64) || (store[1i64] != 0u8) || (store[2i64] != 0u8) || (store[3i64] != 123u8)) { pass 54i32; }
+    if ((raw ring_copy_match(@rw, store[0i64...6i64], out[0i64...5i64], 1i64, 1i64)) != CmpStatus.ErrDistanceBeforeWindowStart) { pass 55i32; }
+    if ((raw ring_init(@rw, store[0i64...6i64], 5i64, 1i64)) != CmpStatus.Ok) { pass 56i32; }
+    if ((raw ring_append(@rw, store[0i64...6i64], out[0i64...5i64])) != CmpStatus.Ok) { pass 57i32; }
+    if ((raw ring_copy_match(@rw, store[0i64...6i64], out[0i64...5i64], 1i64, 5i64)) != CmpStatus.Ok) { pass 58i32; }
+    if ((out[0i64] != 81u8) || (rw.write_pos != 0i64) || (rw.window_have != 1i64)) { pass 59i32; }
+    pass 0i32;
+};
+
+// Use actual session storage. Resume a three-byte period across short
+// output views, with a fresh work budget for every step.
+func:session_test = int32(int64:chunk) never fails {
+    CompressLimits:lim = CompressLimits{ max_output_bytes: 4101i64, max_window_bytes: 32i64,
+        max_expansion_ratio: 0i64, max_members: 1i64, max_header_bytes: 0i64, max_ticks: chunk };
+    CompressSession:s = raw cmp_session_new(lim);
+    StreamId:id = raw cmp_open_decoder(@s, CodecKind.DeflateRaw, NO_DICT);
+    int64:i = raw cmp_stream_index(@s, id);
+    if (i < 0i64) { pass 60i32; }
+    if ((raw cmp_reserve_window(@s, id, 32i64)).i == NO_RING.i) { pass 61i32; }
+    RingWindow:rw = EMPTY_RING;
+    CmpStatus:err = raw ring_init(@rw, s.windows[i][0i64...32i64], 0i64, 32i64);
+    if (err != CmpStatus.Ok) { pass 62i32; }
+    uint8[3]:pattern = [19u8, 211u8, 7u8];
+    err = raw ring_append(@rw, s.windows[i][0i64...32i64], pattern[0i64...3i64]);
+    if (err != CmpStatus.Ok) { pass 63i32; }
+    s.streams[i].window_used = rw.window_have;
+    buffer:out = buffer_new(chunk);
+    int64:produced = 0i64;
+    while (produced < lim.max_output_bytes) decreases (lim.max_output_bytes - produced) {
+        int64:n = lim.max_output_bytes - produced;
+        if (n > chunk) { n = chunk; }
+        TickBudget:t = raw cmp_tick_budget(s.lim);
+        err = raw cmp_advance(@s.streams[i], s.lim, @t, 0i64, n, 0i64);
+        if (err != CmpStatus.Ok) { pass 64i32; }
+        err = raw ring_copy_match(@rw, s.windows[i][0i64...32i64], out[0i64...n], 3i64, n);
+        if (err != CmpStatus.Ok) { pass 65i32; }
+        s.streams[i].window_used = rw.window_have;
+        int64:j = 0i64;
+        while (j < n) decreases (n - j) {
+            if (out[j] != pattern[(produced + j) % 3i64]) { pass 66i32; }
+            j = j + 1i64;
+        }
+        produced = produced + n;
+    }
+    if ((s.streams[i].total_out != produced) || (s.streams[i].window_used != 32i64)) { pass 67i32; }
+    drop cmp_reset(@s, id);
+    if ((s.streams[i].window_used != 0i64) || (s.reserved_bytes != 32i64)) { pass 68i32; }
+    int64:k = 0i64;
+    while (k < 32i64) decreases (32i64 - k) {
+        if (s.windows[i][k] != 0u8) { pass 69i32; }
+        k = k + 1i64;
+    }
+    drop cmp_close(@s, id);
+    if (s.reserved_bytes != 0i64) { pass 70i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 90i32; }
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { exit rc; }
+    rc = raw edge_cases();
+    if (rc != 0i32) { exit rc; }
+    buffer:src = buffer_new(4099i64);
+    src[4095i64] = 1u8;
+    src[4097i64] = 3u8;
+    rc = raw first_match(src[0i64...src.len], src.len);
+    if (rc != 0i32) { exit rc; }
+    rc = raw first_match(src[0i64...src.len], 1i64);
+    if (rc != 0i32) { exit rc; }
+    rc = raw first_match(src[0i64...src.len], 4096i64);
+    if (rc != 0i32) { exit rc; }
+    rc = raw session_test(1i64);
+    if (rc != 0i32) { exit rc; }
+    rc = raw session_test(4096i64);
+    if (rc != 0i32) { exit rc; }
+    exit (raw match_cases());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
