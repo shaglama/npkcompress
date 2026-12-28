@@ -24,6 +24,9 @@ fixed uint32:SYM_MATCH_BIT = 1u32 << 31u32;
 fixed int64:MIN_MATCH      = 3i64;
 fixed int64:MAX_MATCH      = 258i64;
 fixed int64:STORED_MAX_LEN = 65535i64;
+fixed int64:LAZY_TOO_FAR   = 4096i64;
+fixed int64:SPLIT_SYM_STEP = 16384i64;
+fixed int64:SPLIT_MIN_TAIL = 4096i64;
 
 #[derive(Copy)]
 pub enum:DeflateStrategy = {
@@ -175,9 +178,9 @@ pub func:deflate_encode_bound = int64(int64:src_len) pure never fails {
     pass (src_len + blocks * 5i64);
 };
 
-// WP-08 supports levels 0..3 plus FastPng (levels 4..9 land in WP-09).
+// PORT-CMP-05 supports levels 0..9 plus FastPng.
 pub func:deflate_enc_init_mode = DeflateEncState(int32:level, DeflateStrategy:strategy) pure never fails {
-    bool:ok = (level >= 0i32) && (level <= 3i32);
+    bool:ok = (level >= 0i32) && (level <= 9i32);
     pass DeflateEncState{
         phase: is (ok) : DeflateEncPhase.Active : DeflateEncPhase.Failed,
         last_err: is (ok) : CmpStatus.Ok : CmpStatus.ErrUnsupportedCodec,
@@ -240,7 +243,7 @@ func:dist_to_slot = int64(int64:dist) pure never fails {
     pass (DIST_SLOT_HI[(d >> 7i64) & 255i64] => int64);
 };
 
-// 4-byte multiplicative hash `((u32_le *% 0x1E35A7BD) >> 17)` in `0..32767`.
+// 4-byte multiplicative hash `((u32_le *% 0x1E35A7BD) >> 17)` in `0..32767` (Levels 1..3 & FastPng).
 func:hash4_at = int64(fixed uint8[]:buf, int64:pos) never fails {
     BitValue:w = raw load_le64(buf, pos);
     if (w.ok) {
@@ -253,6 +256,20 @@ func:hash4_at = int64(fixed uint8[]:buf, int64:pos) never fails {
     uint32:b3 = buf[pos + 3i64] => uint32;
     uint32:u4 = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32);
     pass (((u4 *% HASH_MUL32) >> 17u32) => int64);
+};
+
+// 3-byte multiplicative hash `(((u24_le) *% 0x1E35A7BD) >> 17)` in `0..32767` (Levels 4..9 lazy matcher).
+func:hash3_at = int64(fixed uint8[]:buf, int64:pos) never fails {
+    BitValue:w = raw load_le64(buf, pos);
+    if (w.ok) {
+        uint32:u = (w.value =>! uint32) & 0FFFFFFhexu32;
+        pass (((u *% HASH_MUL32) >> 17u32) => int64);
+    }
+    uint32:b0 = buf[pos] => uint32;
+    uint32:b1 = buf[pos + 1i64] => uint32;
+    uint32:b2 = buf[pos + 2i64] => uint32;
+    uint32:u3 = b0 | (b1 << 8u32) | (b2 << 16u32);
+    pass (((u3 *% HASH_MUL32) >> 17u32) => int64);
 };
 
 // Compare `buf[cur...]` and `buf[cand...]` up to `max_len` (<= 258) 8 bytes at a time.
@@ -300,7 +317,17 @@ func:seed_dictionary = NIL(DeflateEncState->:st, uint8[]:hist_buf,
     }
     st.block_start = seed;
     st.write_end = seed;
-    if ((st.level >= 1i32) && (seed >= 4i64)) {
+    if ((st.level >= 4i32) && (seed >= 3i64)) {
+        int64:p = 0i64;
+        while (p <= seed - 3i64) decreases (seed - p) {
+            int64:h = raw hash3_at(hist_buf[0i64...seed], p);
+            int64:gpos = st.base_gpos + p;
+            int64:prev_g = hash_buf[h];
+            hash_buf[DEFLATE_ENC_HASH_SIZE + (gpos & 32767i64)] = prev_g;
+            hash_buf[h] = gpos;
+            p = p + 1i64;
+        }
+    } else if ((st.level >= 1i32) && (seed >= 4i64)) {
         int64:p = 0i64;
         while (p <= seed - 4i64) decreases (seed - p) {
             int64:h = raw hash4_at(hist_buf[0i64...seed], p);
@@ -443,8 +470,12 @@ func:tokenize_greedy_chain = int64(DeflateEncState->:st, fixed uint8[]:hist_buf,
             int64:h = raw hash4_at(hist_buf, pos);
             int64:cur_g = st.base_gpos + pos;
             int64:cand_g = hash_buf[h];
-            hash_buf[DEFLATE_ENC_HASH_SIZE + (cur_g & 32767i64)] = cand_g;
-            hash_buf[h] = cur_g;
+            if (cand_g < cur_g) {
+                hash_buf[DEFLATE_ENC_HASH_SIZE + (cur_g & 32767i64)] = cand_g;
+                hash_buf[h] = cur_g;
+            } else {
+                cand_g = hash_buf[DEFLATE_ENC_HASH_SIZE + (cur_g & 32767i64)];
+            }
 
             int64:max_l = is (rem < MAX_MATCH) : rem : MAX_MATCH;
             int64:target_nice = is (nice_len < max_l) : nice_len : max_l;
@@ -501,6 +532,243 @@ func:tokenize_greedy_chain = int64(DeflateEncState->:st, fixed uint8[]:hist_buf,
             }
         }
     }
+    <-consumed_out = pos - bstart;
+    pass scount;
+};
+
+// Tuning table for Levels 4..9 lazy matching (`good_len`, `max_lazy`, `nice_len`, `max_chain`).
+func:lazy_level_params = NIL(int32:level, int64->:good_out, int64->:lazy_out,
+                             int64->:nice_out, int64->:chain_out) never fails {
+    if (level <= 4i32) {
+        <-good_out = 8i64;
+        <-lazy_out = 6i64;
+        <-nice_out = 64i64;
+        <-chain_out = 24i64;
+    } else if (level == 5i32) {
+        <-good_out = 12i64;
+        <-lazy_out = 16i64;
+        <-nice_out = 128i64;
+        <-chain_out = 48i64;
+    } else if (level == 6i32) {
+        <-good_out = 16i64;
+        <-lazy_out = 32i64;
+        <-nice_out = 160i64;
+        <-chain_out = 128i64;
+    } else if (level == 7i32) {
+        <-good_out = 24i64;
+        <-lazy_out = 64i64;
+        <-nice_out = 200i64;
+        <-chain_out = 256i64;
+    } else if (level == 8i32) {
+        <-good_out = 32i64;
+        <-lazy_out = 128i64;
+        <-nice_out = 258i64;
+        <-chain_out = 512i64;
+    } else {
+        <-good_out = 32i64;
+        <-lazy_out = 258i64;
+        <-nice_out = 258i64;
+        <-chain_out = 1024i64;
+    }
+    pass NIL;
+};
+
+func:insert_hash3_range = NIL(DeflateEncState->:st, fixed uint8[]:hist_buf,
+                              int64:start_pos, int64:count, int64:bend,
+                              int64[]:hash_buf) never fails {
+    int64:k = 0i64;
+    while (k < count) decreases (count - k) {
+        int64:ip = start_pos + k;
+        if (ip > bend - 3i64) {
+            break;
+        }
+        int64:ih = raw hash3_at(hist_buf, ip);
+        int64:ig = st.base_gpos + ip;
+        if (hash_buf[ih] < ig) {
+            hash_buf[DEFLATE_ENC_HASH_SIZE + (ig & 32767i64)] = hash_buf[ih];
+            hash_buf[ih] = ig;
+        }
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+
+// Insert `pos` into the 3-byte hash chain and search up to `chain_limit` candidates
+// for a match strictly longer than `prev_len` (filtering `ml == 3 && dist > 4096`).
+func:find_lazy_match = int64(DeflateEncState->:st, fixed uint8[]:hist_buf,
+                             int64:pos, int64:bend, int64[]:hash_buf,
+                             int64:prev_len, int64:chain_limit, int64:nice_len,
+                             int64->:best_dist_out) never fails {
+    <-best_dist_out = 0i64;
+    int64:rem = bend - pos;
+    if (rem < MIN_MATCH) {
+        pass 0i64;
+    }
+    int64:h = raw hash3_at(hist_buf, pos);
+    int64:cur_g = st.base_gpos + pos;
+    int64:cand_g = hash_buf[h];
+    if (cand_g < cur_g) {
+        hash_buf[DEFLATE_ENC_HASH_SIZE + (cur_g & 32767i64)] = cand_g;
+        hash_buf[h] = cur_g;
+    } else {
+        cand_g = hash_buf[DEFLATE_ENC_HASH_SIZE + (cur_g & 32767i64)];
+    }
+
+    int64:max_l = is (rem < MAX_MATCH) : rem : MAX_MATCH;
+    int64:best_len = is (prev_len >= 2i64) : prev_len : 2i64;
+    if (best_len >= max_l) {
+        pass 0i64;
+    }
+    int64:target_nice = is (nice_len < max_l) : nice_len : max_l;
+    int64:best_dist = 0i64;
+
+    int64:steps = 0i64;
+    while ((steps < chain_limit) && (cand_g >= st.base_gpos)) decreases (chain_limit - steps) {
+        int64:dist = cur_g - cand_g;
+        if ((dist < 1i64) || (dist > DEFLATE_ENC_WINDOW_BYTES)) {
+            break;
+        }
+        int64:cand = cand_g - st.base_gpos;
+        int64:guard_idx = is (best_len < max_l) : best_len : (max_l - 1i64);
+        if ((hist_buf[cand + guard_idx] == hist_buf[pos + guard_idx])
+            && (hist_buf[cand] == hist_buf[pos])) {
+            int64:ml = raw match_len_at(hist_buf, cand, pos, max_l);
+            if ((ml > best_len) && (!((ml == 3i64) && (dist > LAZY_TOO_FAR)))) {
+                best_len = ml;
+                best_dist = dist;
+                if (best_len >= target_nice) {
+                    break;
+                }
+            }
+        }
+        if (dist == DEFLATE_ENC_WINDOW_BYTES) {
+            break;
+        }
+        cand_g = hash_buf[DEFLATE_ENC_HASH_SIZE + (cand_g & 32767i64)];
+        steps = steps + 1i64;
+    }
+
+    if (best_dist == 0i64) {
+        pass 0i64;
+    }
+    <-best_dist_out = best_dist;
+    pass best_len;
+};
+
+// 32K hash-chain lazy matcher for Levels 4..9 (`PORT-CMP-05`, `WP-09`).
+func:tokenize_lazy_chain = int64(DeflateEncState->:st, fixed uint8[]:hist_buf,
+                                 int64:bstart, int64:bend, int64[]:hash_buf,
+                                 uint32[]:sym_buf, int64->:consumed_out) never fails {
+    int64:good_len = 16i64;
+    int64:max_lazy = 32i64;
+    int64:nice_len = 160i64;
+    int64:max_chain = 128i64;
+    drop lazy_level_params(st.level, @good_len, @max_lazy, @nice_len, @max_chain);
+    int64:ins_limit = is (st.level <= 5i32) : 64i64 : MAX_MATCH;
+
+    int64:pos = bstart;
+    int64:scount = 0i64;
+    bool:have_prev = false;
+    int64:prev_len = 0i64;
+    int64:prev_dist = 0i64;
+    uint8:prev_lit = 0u8;
+
+    while ((pos < bend) && (scount < sym_buf.len)) decreases (bend - pos) {
+        if (!have_prev) {
+            int64:rem = bend - pos;
+            if (rem < MIN_MATCH) {
+                sym_buf[scount] = raw pack_lit_token(hist_buf[pos]);
+                scount = scount + 1i64;
+                pos = pos + 1i64;
+            } else {
+                int64:mdist = 0i64;
+                int64:mlen = raw find_lazy_match(
+                    st, hist_buf, pos, bend, hash_buf, 2i64, max_chain, nice_len, @mdist
+                );
+                if (mlen >= MIN_MATCH) {
+                    bool:can_defer = (mlen < max_lazy)
+                        && (pos + 1i64 <= bend - MIN_MATCH)
+                        && (scount + 2i64 <= sym_buf.len);
+                    if (can_defer) {
+                        have_prev = true;
+                        prev_len = mlen;
+                        prev_dist = mdist;
+                        prev_lit = hist_buf[pos];
+                        pos = pos + 1i64;
+                    } else {
+                        sym_buf[scount] = raw pack_match_token(mlen, mdist);
+                        scount = scount + 1i64;
+                        int64:ins_n = is ((mlen - 1i64) < ins_limit) : (mlen - 1i64) : ins_limit;
+                        drop insert_hash3_range(st, hist_buf, pos + 1i64, ins_n, bend, hash_buf);
+                        pos = pos + mlen;
+                    }
+                } else {
+                    sym_buf[scount] = raw pack_lit_token(hist_buf[pos]);
+                    scount = scount + 1i64;
+                    pos = pos + 1i64;
+                }
+            }
+        } else {
+            // `have_prev`: previous match `(prev_len >= 3, prev_dist)` starts at `pos - 1`.
+            int64:chain_now = is (prev_len >= good_len) : (max_chain >> 2i64) : max_chain;
+            if (chain_now < 1i64) { chain_now = 1i64; }
+            int64:ndist = 0i64;
+            int64:nlen = raw find_lazy_match(
+                st, hist_buf, pos, bend, hash_buf, prev_len, chain_now, nice_len, @ndist
+            );
+
+            bool:next_better = false;
+            if (nlen > prev_len) {
+                // +1 length match is unprofitable if distance jumps by > 128x (~7 extra distance bits).
+                if ((nlen == prev_len + 1i64) && (ndist > (prev_dist << 7i64))) {
+                    next_better = false;
+                } else {
+                    next_better = true;
+                }
+            }
+
+            if (next_better) {
+                // Abandon match at `pos - 1`, emit `prev_lit`, and adopt `(nlen, ndist)` at `pos`.
+                sym_buf[scount] = raw pack_lit_token(prev_lit);
+                scount = scount + 1i64;
+                bool:can_defer2 = (nlen < max_lazy)
+                    && (pos + 1i64 <= bend - MIN_MATCH)
+                    && (scount + 2i64 <= sym_buf.len);
+                if (can_defer2) {
+                    prev_len = nlen;
+                    prev_dist = ndist;
+                    prev_lit = hist_buf[pos];
+                    pos = pos + 1i64;
+                } else {
+                    sym_buf[scount] = raw pack_match_token(nlen, ndist);
+                    scount = scount + 1i64;
+                    int64:ins_n2 = is ((nlen - 1i64) < ins_limit) : (nlen - 1i64) : ins_limit;
+                    drop insert_hash3_range(st, hist_buf, pos + 1i64, ins_n2, bend, hash_buf);
+                    have_prev = false;
+                    pos = pos + nlen;
+                }
+            } else {
+                // Commit previous match at `pos - 1`. Both `pos - 1` and `pos` are already hashed;
+                // insert remaining interior bytes `(pos + 1) ... (pos - 1 + prev_len - 1)`.
+                sym_buf[scount] = raw pack_match_token(prev_len, prev_dist);
+                scount = scount + 1i64;
+                int64:rem_ins = prev_len - 2i64;
+                if (rem_ins > 0i64) {
+                    int64:cap_ins = is (rem_ins < ins_limit) : rem_ins : ins_limit;
+                    drop insert_hash3_range(st, hist_buf, pos + 1i64, cap_ins, bend, hash_buf);
+                }
+                have_prev = false;
+                pos = pos + (prev_len - 1i64);
+            }
+        }
+    }
+
+    if (have_prev && (scount < sym_buf.len)) {
+        sym_buf[scount] = raw pack_match_token(prev_len, prev_dist);
+        scount = scount + 1i64;
+        pos = pos + (prev_len - 1i64);
+    }
+
     <-consumed_out = pos - bstart;
     pass scount;
 };
@@ -922,6 +1190,234 @@ func:emit_best_block = CmpStatus(DeflateEncState->:st, uint8[]:bit_out, int64->:
     pass CmpStatus.Ok;
 };
 
+// Uncompressed byte span covered by `sym_slice`.
+func:tokens_raw_span = int64(fixed uint32[]:sym_slice) pure never fails {
+    int64:sum = 0i64;
+    int64:i = 0i64;
+    while (i < sym_slice.len) decreases (sym_slice.len - i) {
+        uint32:tok = sym_slice[i];
+        if ((tok & SYM_MATCH_BIT) == 0u32) {
+            sum = sum + 1i64;
+        } else {
+            sum = sum + (((tok >> 16u32) & 255u32) => int64) + 3i64;
+        }
+        i = i + 1i64;
+    }
+    pass sum;
+};
+
+// Exact integer bit-cost estimator (`min(stored_bits, fixed_bits, dyn_bits)`) used by
+// the 16,384-symbol dynamic block-splitting pass for Levels 4..9 (`0` floating-point ops).
+func:estimate_segment_bits = int64(int64:raw_len, fixed uint32[]:sym_slice) never fails {
+    int64:num_stored = is (raw_len == 0i64) : 1i64 : (((raw_len - 1i64) / STORED_MAX_LEN) + 1i64);
+    int64:stored_bits = 39i64 + (num_stored - 1i64) * 40i64 + raw_len * 8i64;
+
+    int64[286]:lit_freq = [];
+    int64[30]:dist_freq = [];
+    lit_freq[256i64] = 1i64;
+
+    int64:i = 0i64;
+    while (i < sym_slice.len) decreases (sym_slice.len - i) {
+        uint32:tok = sym_slice[i];
+        if ((tok & SYM_MATCH_BIT) == 0u32) {
+            int64:lit = (tok & 255u32) => int64;
+            lit_freq[lit] = lit_freq[lit] + 1i64;
+        } else {
+            int64:mlen = (((tok >> 16u32) & 255u32) => int64) + 3i64;
+            int64:mdist = ((tok & 32767u32) => int64) + 1i64;
+            int64:lslot = LEN_SLOT_LUT[mlen - 3i64] => int64;
+            int64:dslot = raw dist_to_slot(mdist);
+            lit_freq[257i64 + lslot] = lit_freq[257i64 + lslot] + 1i64;
+            dist_freq[dslot] = dist_freq[dslot] + 1i64;
+        }
+        i = i + 1i64;
+    }
+
+    uint8[286]:dyn_lit_lens = [];
+    uint8[30]:dyn_dist_lens = [];
+    if ((raw package_merge_lengths(lit_freq[0i64...286i64], 15i64, dyn_lit_lens[0i64...286i64])) != CmpStatus.Ok) {
+        pass stored_bits;
+    }
+    if ((raw package_merge_lengths(dist_freq[0i64...30i64], 15i64, dyn_dist_lens[0i64...30i64])) != CmpStatus.Ok) {
+        pass stored_bits;
+    }
+
+    int64:hlit = 286i64;
+    while ((hlit > 257i64) && (dyn_lit_lens[hlit - 1i64] == 0u8)) decreases hlit {
+        hlit = hlit - 1i64;
+    }
+    int64:hdist = 30i64;
+    while ((hdist > 1i64) && (dyn_dist_lens[hdist - 1i64] == 0u8)) decreases hdist {
+        hdist = hdist - 1i64;
+    }
+
+    uint8[316]:combined_lens = [];
+    int64:cidx = 0i64;
+    while (cidx < hlit) decreases (hlit - cidx) {
+        combined_lens[cidx] = dyn_lit_lens[cidx];
+        cidx = cidx + 1i64;
+    }
+    int64:didx = 0i64;
+    while (didx < hdist) decreases (hdist - didx) {
+        combined_lens[hlit + didx] = dyn_dist_lens[didx];
+        didx = didx + 1i64;
+    }
+
+    uint8[316]:cl_syms = [];
+    uint8[316]:cl_ex_val = [];
+    uint8[316]:cl_ex_bits = [];
+    int64[19]:cl_freq = [];
+    int64:cl_count = raw encode_codelen_rle(
+        combined_lens[0i64...(hlit + hdist)],
+        hlit + hdist,
+        cl_syms[0i64...316i64],
+        cl_ex_val[0i64...316i64],
+        cl_ex_bits[0i64...316i64],
+        cl_freq[0i64...19i64]
+    );
+
+    uint8[19]:cl_lens = [];
+    if ((raw package_merge_lengths(cl_freq[0i64...19i64], 7i64, cl_lens[0i64...19i64])) != CmpStatus.Ok) {
+        pass stored_bits;
+    }
+
+    int64:hclen = 19i64;
+    while (hclen > 4i64) decreases hclen {
+        int64:ord_sym = DEFLATE_CODELEN_ORDER[hclen - 1i64] => int64;
+        if (cl_lens[ord_sym] != 0u8) {
+            break;
+        }
+        hclen = hclen - 1i64;
+    }
+
+    int64:fixed_bits = 3i64;
+    int64:dyn_bits = 17i64 + 3i64 * hclen;
+    int64:ci = 0i64;
+    while (ci < cl_count) decreases (cl_count - ci) {
+        int64:cs = cl_syms[ci] => int64;
+        dyn_bits = dyn_bits + (cl_lens[cs] => int64) + (cl_ex_bits[ci] => int64);
+        ci = ci + 1i64;
+    }
+
+    int64:s = 0i64;
+    while (s < 286i64) decreases (286i64 - s) {
+        int64:f = lit_freq[s];
+        if (f > 0i64) {
+            int64:ex = is (s >= 257i64) : (DEFLATE_LEN_EXTRA[s - 257i64] => int64) : 0i64;
+            fixed_bits = fixed_bits + f * ((raw fixed_lit_bits(s)) + ex);
+            dyn_bits = dyn_bits + f * ((dyn_lit_lens[s] => int64) + ex);
+        }
+        s = s + 1i64;
+    }
+
+    int64:d = 0i64;
+    while (d < 30i64) decreases (30i64 - d) {
+        int64:df = dist_freq[d];
+        if (df > 0i64) {
+            int64:dex = DEFLATE_DIST_EXTRA[d] => int64;
+            fixed_bits = fixed_bits + df * (5i64 + dex);
+            dyn_bits = dyn_bits + df * ((dyn_dist_lens[d] => int64) + dex);
+        }
+        d = d + 1i64;
+    }
+
+    int64:best = is (fixed_bits < dyn_bits) : fixed_bits : dyn_bits;
+    pass (is (stored_bits < best) : stored_bits : best);
+};
+
+// Emit `raw_slice` / `sym_buf[0...sym_count]` directly for Levels 0..3, or evaluate
+// exact-cost dynamic block-splitting checkpoints every `16,384` symbols for Levels 4..9.
+func:emit_blocks_with_splitting = CmpStatus(DeflateEncState->:st, uint8[]:bit_out, int64->:bit_pos,
+                                            fixed uint8[]:raw_slice, fixed uint32[]:sym_buf,
+                                            int64:sym_count, bool:bfinal,
+                                            int64->:entries_total) never fails {
+    <-entries_total = 0i64;
+    if ((st.level < 4i32) || (sym_count <= (SPLIT_SYM_STEP + SPLIT_MIN_TAIL))) {
+        pass (raw emit_best_block(
+            st, bit_out, bit_pos, raw_slice, sym_buf, sym_count, bfinal, entries_total
+        ));
+    }
+
+    int64:saved_bit_pos = <-bit_pos;
+    BitWriter:saved_bw = st.bw;
+    int64:pending_mod8 = saved_bw.pending % 8i64;
+    int64:pad0 = (8i64 - ((pending_mod8 + 3i64) % 8i64)) % 8i64;
+    int64:num_stored = is (raw_slice.len == 0i64) : 1i64 : (((raw_slice.len - 1i64) / STORED_MAX_LEN) + 1i64);
+    int64:whole_stored_bits = (3i64 + pad0 + 32i64) + (num_stored - 1i64) * 40i64 + raw_slice.len * 8i64;
+    int64:whole_stored_end_bytes = (pending_mod8 + whole_stored_bits + 7i64) / 8i64;
+
+    int64:seg_sym_start = 0i64;
+    int64:seg_raw_start = 0i64;
+    int64:cand_split = SPLIT_SYM_STEP;
+    int64:cand_raw_end = raw tokens_raw_span(sym_buf[0i64...cand_split]);
+    int64:accum_entries = 0i64;
+
+    while ((cand_split < sym_count) && ((sym_count - cand_split) >= SPLIT_MIN_TAIL)) decreases (sym_count - cand_split) {
+        int64:next_rem = sym_count - cand_split;
+        int64:right_end = is (next_rem > (SPLIT_SYM_STEP + SPLIT_MIN_TAIL))
+            : (cand_split + SPLIT_SYM_STEP)
+            : sym_count;
+        int64:right_raw_span = raw tokens_raw_span(sym_buf[cand_split...right_end]);
+        int64:left_raw_span = cand_raw_end - seg_raw_start;
+
+        int64:bits_left = raw estimate_segment_bits(
+            left_raw_span, sym_buf[seg_sym_start...cand_split]
+        );
+        int64:bits_right = raw estimate_segment_bits(
+            right_raw_span, sym_buf[cand_split...right_end]
+        );
+        int64:bits_merged = raw estimate_segment_bits(
+            left_raw_span + right_raw_span, sym_buf[seg_sym_start...right_end]
+        );
+        accum_entries = accum_entries + 945i64;
+
+        if ((bits_left + bits_right) < bits_merged) {
+            int64:sub_entries = 0i64;
+            int64:sub_count = cand_split - seg_sym_start;
+            CmpStatus:serr = raw emit_best_block(
+                st, bit_out, bit_pos,
+                raw_slice[seg_raw_start...cand_raw_end],
+                sym_buf[seg_sym_start...cand_split],
+                sub_count, false, @sub_entries
+            );
+            if (serr != CmpStatus.Ok) {
+                pass serr;
+            }
+            accum_entries = accum_entries + sub_entries;
+            seg_sym_start = cand_split;
+            seg_raw_start = cand_raw_end;
+        }
+
+        cand_split = right_end;
+        cand_raw_end = cand_raw_end + right_raw_span;
+    }
+
+    int64:tail_entries = 0i64;
+    int64:tail_count = sym_count - seg_sym_start;
+    CmpStatus:terr = raw emit_best_block(
+        st, bit_out, bit_pos,
+        raw_slice[seg_raw_start...raw_slice.len],
+        sym_buf[seg_sym_start...sym_count],
+        tail_count, bfinal, @tail_entries
+    );
+    if (terr != CmpStatus.Ok) {
+        pass terr;
+    }
+
+    int64:split_bits = ((<-bit_pos - saved_bit_pos) * 8i64 + st.bw.pending) - saved_bw.pending;
+    int64:split_end_bytes = (pending_mod8 + split_bits + 7i64) / 8i64;
+    if ((whole_stored_bits <= split_bits) || (whole_stored_end_bytes < split_end_bytes)) {
+        st.bw = saved_bw;
+        <-bit_pos = saved_bit_pos;
+        if (!(raw emit_stored_subblocks(@st.bw, bit_out, bit_pos, raw_slice, bfinal))) {
+            pass CmpStatus.ErrOutputLimitExceeded;
+        }
+    }
+
+    <-entries_total = accum_entries + tail_entries;
+    pass CmpStatus.Ok;
+};
+
 // Compress one buffered chunk from `hist_buf[st.block_start ... st.write_end]` into `bit_out`.
 // Note: if `sym_buf` fills (`65,535` symbols) before `st.write_end`, only the `consumed` prefix
 // is emitted and `st.block_start` advances to `st.block_start + consumed`!
@@ -941,8 +1437,12 @@ func:compress_pending_block = CmpStatus(DeflateEncState->:st, uint8[]:hist_buf,
             sym_count = raw tokenize_fast_l1(
                 st, hist_buf[0i64...bend], bstart, bend, hash_buf, sym_buf, @consumed
             );
-        } else {
+        } else if (st.level <= 3i32) {
             sym_count = raw tokenize_greedy_chain(
+                st, hist_buf[0i64...bend], bstart, bend, hash_buf, sym_buf, @consumed
+            );
+        } else {
+            sym_count = raw tokenize_lazy_chain(
                 st, hist_buf[0i64...bend], bstart, bend, hash_buf, sym_buf, @consumed
             );
         }
@@ -953,13 +1453,31 @@ func:compress_pending_block = CmpStatus(DeflateEncState->:st, uint8[]:hist_buf,
     int64:entries = 0i64;
 
     if ((avail_raw > 0i64) || is_final_now) {
-        CmpStatus:berr = raw emit_best_block(
+        int64:saved_out = bit_pos;
+        BitWriter:saved_bw = st.bw;
+        CmpStatus:berr = raw emit_blocks_with_splitting(
             st, bit_out, @bit_pos,
             hist_buf[bstart...(bstart + consumed)],
             sym_buf, sym_count, is_final_now, @entries
         );
         if (berr != CmpStatus.Ok) {
             pass berr;
+        }
+        if ((!is_final_now) && (consumed >= STORED_MAX_LEN)) {
+            int64:quanta = consumed / STORED_MAX_LEN;
+            int64:emitted_bits = ((bit_pos - saved_out) * 8i64 + st.bw.pending) - saved_bw.pending;
+            int64:emitted_end_bytes = ((saved_bw.pending % 8i64) + emitted_bits + 7i64) / 8i64;
+            if (emitted_end_bytes > (consumed + quanta * 5i64)) {
+                st.bw = saved_bw;
+                bit_pos = saved_out;
+                consumed = quanta * STORED_MAX_LEN;
+                if (!(raw emit_stored_subblocks(
+                    @st.bw, bit_out, @bit_pos,
+                    hist_buf[bstart...(bstart + consumed)], false
+                ))) {
+                    pass CmpStatus.ErrOutputLimitExceeded;
+                }
+            }
         }
         st.emitted_any_block = true;
     }
