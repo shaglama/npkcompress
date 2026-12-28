@@ -22,6 +22,18 @@ reports as "unreachable", which looks like a pass:
    `prepare` puts an assertion that always holds on the harness's `pass 0i32`,
    and `judge` fails unless every domain reached it.
 
+Two more hide what npkc's own checks guarantee, so `prepare` states it:
+
+- The sum in the result of an overflow intrinsic is unknown to NIKOS, so a
+  checked `i + 1` lost its range and with it every loop index. The sum becomes
+  a plain `add nsw` at the start of the block that npkc enters only without
+  overflow, where that is its exact value. LLVM's verifier refuses the IR if
+  anything that this block does not dominate uses the sum.
+- npkc guards an index with an unsigned comparison, from which NIKOS learns
+  nothing about a signed value. `i < n` unsigned means `0 <= i < n` signed
+  unless n is negative as a signed number, and the block behind the guard starts
+  by branching on exactly that. The path for a negative n learns nothing.
+
 The record counts unproven places per function. A place is one instruction and
 one kind of check, however many calling contexts reach it.
 """
@@ -36,6 +48,21 @@ from pathlib import Path
 OK, WARNING, ERROR, UNREACHABLE = 0, 1, 2, 3  # checks.status
 ASSERT = 3  # checks.kind (CheckKind::Assert)
 MARK = "__ikos_assert"
+
+CHECKED = re.compile(
+    r"(?P<call>  (?P<pair>%\S+) = call \{ i\d+, i1 \} @llvm\.(?P<sign>[su])(?P<op>add|sub|mul)\.with\.overflow"
+    r"\.(?P<type>i\d+)\(i\d+ (?P<a>\S+), i\d+ (?P<b>\S+)\)\n)"
+    r"  (?P<value>%\S+) = extractvalue \{ i\d+, i1 \} (?P=pair), 0\n"
+    r"(?P<branch>  (?P<flag>%\S+) = extractvalue \{ i\d+, i1 \} (?P=pair), 1\n"
+    r"  br i1 (?P=flag), label %\S+, label %(?P<ok>\S+)\n)")
+
+INDEX = re.compile(
+    r"(?P<test>  (?P<flag>%\S+) = icmp ult i64 (?P<low>\S+), (?P<len>\S+)\n)"
+    r"  br i1 (?P=flag), label %(?P<ok>idx\.ok\d*), label %(?P<trap>\S+)\n")
+RANGE = re.compile(
+    r"(?P<test>  (?P<x>%\S+) = icmp ule i64 (?P<low>\S+), (?P<high>\S+)\n"
+    r"  (?P<y>%\S+) = icmp ule i64 (?P=high), (?P<len>\S+)\n  (?P<flag>%\S+) = and i1 (?P=x), (?P=y)\n)"
+    r"  br i1 (?P=flag), label %(?P<ok>rng\.ok\d*), label %(?P<trap>\S+)\n")
 
 HEAP = """
 declare ptr @malloc(i64)
@@ -95,6 +122,56 @@ def die(message: str) -> None:
     sys.exit(f"[verify_nikos] FAIL: {message}")
 
 
+def expose_sums(text: str) -> str:
+    """Defines the value of each checked +, - and * in its no-overflow block."""
+    def rewrite(match: re.Match) -> str:
+        function, sums = match[0], {}
+
+        def take(m: re.Match) -> str:
+            sums[m["ok"]] = f"  {m['value']} = {m['op']} n{m['sign']}w {m['type']} {m['a']}, {m['b']}\n"
+            return m["call"] + m["branch"]
+
+        moved = CHECKED.sub(take, function)
+        entries = collections.Counter(re.findall(r"label %([\w.]+)", moved))
+        placed = 0
+
+        def put(m: re.Match) -> str:
+            nonlocal placed
+            if m[1] not in sums:
+                return m[0]
+            placed += entries[m[1]] == 1
+            return m[0] + sums[m[1]]
+
+        moved = re.sub(r"^([\w.]+):.*\n", put, moved, flags=re.M)
+        if placed != len(re.findall(r" = call [^\n]*\.with\.overflow\.", function)):
+            die("an overflow check is not in the form nikos_gate.py knows")
+        return moved
+
+    return re.sub(r"^define .*?^}$", rewrite, text, flags=re.M | re.S)
+
+
+def state_signed(text: str) -> str:
+    """Puts what a passed bounds guard means for signed numbers behind it."""
+    def state(m: re.Match, *facts: tuple[str, str, str]) -> str:
+        ok, facts = m["ok"], [f for f in facts if "%" in f[0] + f[2]]
+        if not facts:
+            return m[0]
+        lines = [f"  br i1 {m['flag']}, label %{ok}.len, label %{m['trap']}", f"{ok}.len:",
+                 f"  %{ok}.neg = icmp slt i64 {m['len']}, 0", f"  br i1 %{ok}.neg, label %{ok}, label %{ok}.0"]
+        for i, (a, relation, b) in enumerate(facts):
+            after = f"{ok}.{i + 1}" if i + 1 < len(facts) else ok
+            # llvm.sideeffect does nothing, but LLVM does not move it, so it cannot
+            # join this branch with the one before into an `or`, from which NIKOS
+            # learns nothing (it then leaves 19 more places in WP-14 unproven).
+            lines += [f"{ok}.{i}:", "  call void @llvm.sideeffect()", f"  %{ok}.true{i} = icmp {relation} i64 {a}, {b}",
+                      f"  br i1 %{ok}.true{i}, label %{after}, label %{m['trap']}"]
+        return m["test"] + "\n".join(lines) + "\n"
+
+    text = INDEX.sub(lambda m: state(m, ("0", "sle", m["low"]), (m["low"], "slt", m["len"])), text)
+    return RANGE.sub(lambda m: state(m, ("0", "sle", m["low"]), (m["low"], "sle", m["high"]),
+                                     (m["high"], "sle", m["len"])), text)
+
+
 def prepare(source: Path, target: Path, entry: str) -> None:
     modelled = set(re.findall(r"^define (?!internal)[^@]*@([\w.]+)\(", HEAP, re.M))
     text = source.read_text()
@@ -119,12 +196,12 @@ def prepare(source: Path, target: Path, entry: str) -> None:
             out.append(f"  call void @{MARK}(i32 1)\n")
     if marks != 1:
         die(f"{entry} needs exactly one `pass 0i32` (its last statement), found {marks}")
-    out += ["\n", *unknown, f"declare void @{MARK}(i32)\n"]
+    out += ["\n", *unknown, f"declare void @{MARK}(i32)\n", "declare void @llvm.sideeffect()\n"]
     if heap:
         out.append(HEAP)
         if not re.search(r"^declare [^@]*@llvm\.memset\.p0\.i64\(", text, re.M):
             out.append("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n")
-    target.write_text("".join(out))
+    target.write_text(state_signed(expose_sums("".join(out))))
 
 
 def defined(ir: Path) -> None:
