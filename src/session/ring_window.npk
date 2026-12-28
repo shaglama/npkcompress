@@ -56,9 +56,9 @@ pub func:ring_reset = CmpStatus(RingWindow->:rw, uint8[]:storage) never fails {
     pass CmpStatus.Ok;
 };
 
-// One linear run between separate buffers (history, dictionary or output).
+// One linear run between separate buffers (history, dictionary, input or output).
 // Callers bound the run at each end before entering the word loop.
-func:transfer = bool(uint8[]:dst, int64:to_pos, fixed uint8[]:src, int64:from_pos, int64:n) never fails {
+pub func:transfer = bool(uint8[]:dst, int64:to_pos, fixed uint8[]:src, int64:from_pos, int64:n) never fails {
     int64:i = 0i64;
     while (n - i >= 8i64) decreases (n - i) {
         BitValue:v = raw load_le64(src, from_pos + i);
