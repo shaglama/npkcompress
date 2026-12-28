@@ -1,0 +1,246 @@
+mod:wp13_static_dict;
+
+use "../src/brotli/static_dict.npk".*;
+use "../src/checksum/adler_crc32.npk".*;
+use "../../nitpick/lib/nhash.npk".*;
+
+// NIKOS static-analysis harness exercising static dictionary lookups, boundary
+// rejections, and all RFC 7932 §8 / Appendix B elementary transform branches
+// (Identity, FermentFirst, FermentAll across 1/2/3-byte and truncated UTF-8,
+// OmitFirst1..9, OmitLast1..9, and 38-byte output bounds).
+pub func:nikos_proof_harness = int32() never fails {
+    if ((BROTLI_STATIC_DICT.len != 122784i64) || (BROTLI_TRANSFORMS_SERIAL.len != 648i64)) {
+        pass 1i32;
+    }
+
+    // Partition counts and offset guards.
+    if ((raw brotli_dict_word_count(3i64) != 0i64)
+        || (raw brotli_dict_word_count(4i64) != 1024i64)
+        || (raw brotli_dict_word_count(6i64) != 2048i64)
+        || (raw brotli_dict_word_count(24i64) != 32i64)
+        || (raw brotli_dict_word_count(25i64) != 0i64)) {
+        pass 2i32;
+    }
+    if ((raw brotli_dict_word_offset(3i64, 0i64) != -1i64)
+        || (raw brotli_dict_word_offset(25i64, 0i64) != -1i64)
+        || (raw brotli_dict_word_offset(4i64, -1i64) != -1i64)
+        || (raw brotli_dict_word_offset(4i64, 1024i64) != -1i64)
+        || (raw brotli_dict_word_offset(24i64, 31i64) != 122760i64)) {
+        pass 3i32;
+    }
+
+    uint8[38]:out = [];
+
+    // 1. Word (len=4, idx=0) == "time": FermentFirst (tid=9) -> "Time", FermentAll (tid=44) -> "TIME".
+    int64:n = raw brotli_transform_dict_word(4i64, 0i64, 9i64, out[0i64...38i64]);
+    if ((n != 4i64) || (out[0i64] != 84u8) || (out[1i64] != 105u8)
+        || (out[2i64] != 109u8) || (out[3i64] != 101u8)) {
+        pass 4i32;
+    }
+    n = raw brotli_transform_dict_word(4i64, 0i64, 44i64, out[0i64...38i64]);
+    if ((n != 4i64) || (out[0i64] != 84u8) || (out[1i64] != 73u8)
+        || (out[2i64] != 77u8) || (out[3i64] != 69u8)) {
+        pass 5i32;
+    }
+
+    // 2. Maximum 37-byte transformed length: 24-byte word (idx=31, 3-byte UTF-8 Devanagari)
+    //    with tid=73 (" the " + Identity + " of the ", +13 bytes -> 37 bytes).
+    n = raw brotli_transform_dict_word(24i64, 31i64, 73i64, out[0i64...38i64]);
+    if ((n != 37i64) || (out[0i64] != 32u8) || (out[36i64] != 32u8)) {
+        pass 6i32;
+    }
+    // Buffer 1 byte too small (36 < 37) rejected cleanly with -1 and 0 writes.
+    out[0i64] = 251u8;
+    if ((raw brotli_transform_dict_word(24i64, 31i64, 73i64, out[0i64...36i64]) != -1i64)
+        || (out[0i64] != 251u8)) {
+        pass 7i32;
+    }
+
+    // 3. 3-byte UTF-8 Devanagari FermentFirst (tid=9) XORs byte[2] by 5 (184 ^ 5 = 189).
+    n = raw brotli_transform_dict_word(24i64, 31i64, 9i64, out[0i64...38i64]);
+    if ((n != 24i64) || (out[0i64] != 224u8) || (out[2i64] != 189u8)) {
+        pass 8i32;
+    }
+
+    // 4. 2-byte UTF-8 + truncated multi-byte tails under FermentAll (tid=44).
+    uint8[5]:utf_mix = [208u8, 180u8, 97u8, 224u8, 164u8];
+    n = raw brotli_apply_transform(utf_mix[0i64...5i64], 44i64, out[0i64...38i64]);
+    if ((n != 5i64) || (out[0i64] != 208u8) || (out[1i64] != (180u8 ^ 32u8))
+        || (out[2i64] != 65u8) || (out[3i64] != 224u8) || (out[4i64] != 164u8)) {
+        pass 9i32;
+    }
+
+    // 5. OmitFirst9 (tid=54) and OmitLast9 (tid=64) when word.len < 9 -> empty 0-byte output!
+    if ((raw brotli_transform_dict_word(4i64, 0i64, 54i64, out[0i64...38i64]) != 0i64)
+        || (raw brotli_transform_dict_word(4i64, 0i64, 64i64, out[0i64...38i64]) != 0i64)) {
+        pass 10i32;
+    }
+
+    // 6. OmitLast1 + "ing " (tid=49) on "time" -> "timing " (7 bytes).
+    n = raw brotli_transform_dict_word(4i64, 0i64, 49i64, out[0i64...38i64]);
+    if ((n != 7i64) || (out[0i64] != 116u8) || (out[3i64] != 105u8) || (out[6i64] != 32u8)) {
+        pass 11i32;
+    }
+
+    // 7. RFC 7932 §8 `<copy_len, word_id>` decoder guard checks.
+    if ((raw brotli_resolve_static_dict_ref(3i64, 0i64, out[0i64...38i64]) != -1i64)
+        || (raw brotli_resolve_static_dict_ref(25i64, 0i64, out[0i64...38i64]) != -1i64)
+        || (raw brotli_resolve_static_dict_ref(4i64, -1i64, out[0i64...38i64]) != -1i64)
+        || (raw brotli_resolve_static_dict_ref(4i64, 121i64 << 10i64, out[0i64...38i64]) != -1i64)
+        || (raw brotli_apply_transform(utf_mix[0i64...4i64], -1i64, out[0i64...38i64]) != -1i64)
+        || (raw brotli_apply_transform(utf_mix[0i64...4i64], 121i64, out[0i64...38i64]) != -1i64)) {
+        pass 12i32;
+    }
+    // Valid word_id = (9 << 10) | 0 for copy_len=4 -> "Time".
+    n = raw brotli_resolve_static_dict_ref(4i64, 9i64 << 10i64, out[0i64...38i64]);
+    if ((n != 4i64) || (out[0i64] != 84u8) || (out[3i64] != 101u8)) {
+        pass 13i32;
+    }
+
+    pass 0i32;
+};
+
+// Full runtime normative check: IEEE CRC-32 (`0x5136CB04` and `0x3D965F81`)
+// plus SHA-256 via Nitpick's own `lib/nhash.npk`.
+func:runtime_integrity_tests = int32() never fails {
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { pass rc; }
+
+    fixed uint8[]:dict_view = BROTLI_STATIC_DICT[0i64...BROTLI_STATIC_DICT_BYTES];
+    uint32:dict_crc = raw crc32_update(0u32, dict_view);
+    if (dict_crc != BROTLI_STATIC_DICT_CRC32) {
+        pass 20i32;
+    }
+
+    fixed uint8[]:tr_view = BROTLI_TRANSFORMS_SERIAL[0i64...BROTLI_TRANSFORMS_SERIAL_BYTES];
+    uint32:tr_crc = raw crc32_update(0u32, tr_view);
+    if (tr_crc != BROTLI_TRANSFORMS_SERIAL_CRC32) {
+        pass 21i32;
+    }
+
+    string:sha = raw sha256_hex(string_from_bytes(dict_view.ptr, dict_view.len));
+    string:exp_sha = "20e42eb1b511c21806d4d227d07e5dd06877d8ce7b3a817f378f313653f35c70";
+    if (sha.len != exp_sha.len) {
+        pass 22i32;
+    }
+    int64:si = 0i64;
+    while (si < exp_sha.len) decreases (exp_sha.len - si) {
+        if (sha.ptr[si] != exp_sha.ptr[si]) {
+            pass 22i32;
+        }
+        si = si + 1i64;
+    }
+
+    pass 0i32;
+};
+
+func:read_u16_le = int64(fixed uint8[]:buf, int64:pos) pure never fails {
+    if ((pos < 0i64) || (pos > buf.len - 2i64)) { pass -1i64; }
+    pass ((buf[pos] => int64) | ((buf[pos + 1i64] => int64) << 8i64));
+};
+
+// Apply all 121 Appendix B transforms to every sampled `(word_len, word_idx)`
+// pair in `in_path` and write `[len_u8, bytes...]` records to `out_path`.
+func:run_sampled_transforms = int32(cstring:in_path, cstring:out_path) never fails {
+    Result<string>:rd = read_file(in_path);
+    if (rd.is_error) { pass 31i32; }
+    int64:flen = rd.value.len;
+    if ((flen < 4i64) || (((flen - 4i64) % 4i64) != 0i64)) { pass 32i32; }
+
+    buffer:in_buf = buffer_new(flen);
+    int64:bi = 0i64;
+    while (bi < flen) decreases (flen - bi) {
+        in_buf[bi] = rd.value.ptr[bi];
+        bi = bi + 1i64;
+    }
+    fixed uint8[]:blob = in_buf[0i64...flen];
+    int64:num_words = (raw read_u16_le(blob, 0i64)) | ((raw read_u16_le(blob, 2i64)) << 16i64);
+    if (num_words * 4i64 != flen - 4i64) { pass 33i32; }
+
+    // Worst-case output per (word, transform) is 1 length byte + 37 payload bytes = 38 bytes.
+    int64:out_cap = num_words * BROTLI_NUM_TRANSFORMS * 38i64 + 16i64;
+    buffer:out_buf = buffer_new(out_cap);
+    int64:out_cur = 0i64;
+
+    uint8[38]:scratch1 = [];
+    uint8[38]:scratch2 = [];
+
+    int64:wi = 0i64;
+    while (wi < num_words) decreases (num_words - wi) {
+        int64:rec_pos = 4i64 + wi * 4i64;
+        int64:wlen = raw read_u16_le(blob, rec_pos);
+        int64:widx = raw read_u16_le(blob, rec_pos + 2i64);
+        if ((wlen < BROTLI_MIN_DICT_WORD_LEN) || (wlen > BROTLI_MAX_DICT_WORD_LEN)) {
+            pass 34i32;
+        }
+        int64:ndbits = BROTLI_DICT_NDBITS[wlen] => int64;
+
+        int64:tr_id = 0i64;
+        while (tr_id < BROTLI_NUM_TRANSFORMS) decreases (BROTLI_NUM_TRANSFORMS - tr_id) {
+            int64:n1 = raw brotli_transform_dict_word(wlen, widx, tr_id, scratch1[0i64...38i64]);
+            int64:word_id = (tr_id << ndbits) | widx;
+            int64:n2 = raw brotli_resolve_static_dict_ref(wlen, word_id, scratch2[0i64...38i64]);
+            if ((n1 < 0i64) || (n1 > 37i64) || (n1 != n2)) {
+                pass 35i32;
+            }
+            int64:c = 0i64;
+            while (c < n1) decreases (n1 - c) {
+                if (scratch1[c] != scratch2[c]) { pass 36i32; }
+                c = c + 1i64;
+            }
+            if (out_cur > out_buf.len - (1i64 + n1)) { pass 37i32; }
+            out_buf[out_cur] = n1 =>! uint8;
+            out_cur = out_cur + 1i64;
+            int64:m = 0i64;
+            while (m < n1) decreases (n1 - m) {
+                out_buf[out_cur + m] = scratch1[m];
+                m = m + 1i64;
+            }
+            out_cur = out_cur + n1;
+            tr_id = tr_id + 1i64;
+        }
+        wi = wi + 1i64;
+    }
+
+    uint8[]:final_view = out_buf[0i64...out_cur];
+    Result<NIL>:wr = write_file(out_path, string_from_bytes(final_view.ptr, final_view.len));
+    if (wr.is_error) { pass 38i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 90i32; }
+    int32:rc = raw runtime_integrity_tests();
+    if (rc != 0i32) { exit rc; }
+    if (argv.len >= 3i64) {
+        if (argv.len >= 4i64) {
+            fixed uint8[]:dv = BROTLI_STATIC_DICT[0i64...BROTLI_STATIC_DICT_BYTES];
+            Result<NIL>:dwr = write_file(argv[3i64], string_from_bytes(dv.ptr, dv.len));
+            if (dwr.is_error) { exit 30i32; }
+        }
+        rc = raw run_sampled_transforms(argv[1i64], argv[2i64]);
+        if (rc != 0i32) { exit rc; }
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
