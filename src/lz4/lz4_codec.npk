@@ -2,7 +2,9 @@ mod:lz4_codec;
 
 pub use "../contracts/stream_types.npk".*;
 pub use "../session/bit_io.npk".*;
+pub use "../session/cmp_session.npk".*;
 pub use "../session/ring_window.npk".*;
+pub use "../checksum/xxhash.npk".*;
 
 // LZ4 Block format. A block is a run of sequences: a token, literals, a 2-byte
 // little-endian offset and a match. The last sequence stops after its literals.
@@ -48,6 +50,25 @@ func:failed = StepOutcome(CmpStatus:err, int64:n_in, int64:n_out) pure never fai
                       bytes_read: n_in, bytes_written: n_out, total_in: n_in, total_out: n_out };
 };
 
+// The caller has checked `n` against both ends. A run of up to 16 bytes may
+// overwrite the bytes after it, and the last piece of a longer one lies over the
+// piece before.
+func:write_literals = int64(uint8[]:dst, int64:pos, fixed uint8[]:src, int64:from_pos, int64:n) never fails {
+    if (n > 16i64) {
+        int64:i = 0i64;
+        while (i < n - 16i64) decreases (n - i) {
+            drop copy_16(dst, pos + i, src, from_pos + i);
+            i = i + 16i64;
+        }
+        drop copy_16(dst, pos + n - 16i64, src, from_pos + n - 16i64);
+    } else if ((from_pos <= src.len - 16i64) && (pos <= dst.len - 16i64)) {
+        drop copy_16(dst, pos, src, from_pos);
+    } else {
+        discard(raw transfer(dst, pos, src, from_pos, n));
+    }
+    pass (pos + n);
+};
+
 // Each word is stored before the next is read, so any distance of 8 or more
 // works. The last word may lie over the one before it: equal bytes.
 func:copy_match_words = bool(uint8[]:data, int64:pos, int64:dist, int64:n) never fails {
@@ -62,13 +83,46 @@ func:copy_match_words = bool(uint8[]:data, int64:pos, int64:dist, int64:n) never
     pass (last.ok && (raw store_le64(data, stop - 8i64, last.value)));
 };
 
+func:lesser = int64(int64:a, int64:b) pure never fails {
+    pass (is (a < b) : a : b);
+};
+
+// A match whose first bytes may lie before `dst`: `ring` holds the output that
+// precedes dst[0], and is empty for a block that is decoded on its own. A short
+// match may overwrite the bytes after it.
+func:copy_match = bool(uint8[]:dst, int64:pos, int64:dist, int64:n,
+                       RingWindow:ring, fixed uint8[]:window) never fails {
+    int64:at = pos;
+    int64:left = n;
+    if (dist > pos) {
+        int64:back = dist - pos;
+        if (back > ring.window_have) { pass false; }
+        int64:take = raw lesser(back, n);
+        int64:start = (ring.write_pos -% back) & ring.cap_mask;
+        int64:first = raw lesser(take, ring.cap_mask + 1i64 - start);
+        discard(raw write_literals(dst, at, window, ring.arena_off + start, first));
+        discard(raw write_literals(dst, at + first, window, ring.arena_off, take - first));
+        at = at + take;
+        left = left - take;
+        if (left == 0i64) { pass true; }
+    }
+    if ((dist >= 16i64) && (left >= 16i64)) { pass (raw copy_match_16(dst, at, dist, left)); }
+    if ((dist >= 16i64) && (at <= dst.len - 16i64)) {
+        drop copy_16(dst, at, dst, at - dist);
+        pass true;
+    }
+    if ((dist >= 8i64) && (left >= 8i64)) { pass (raw copy_match_words(dst, at, dist, left)); }
+    pass ((raw contiguous_copy_match(dst, at, window[0i64...0i64], dist, left)) == CmpStatus.Ok);
+};
+
 #[derive(Copy)]
 struct:LengthField = { CmpStatus:err; int64:value; int64:next; };
 
-// The length bytes after a token field of 15. The sum stops as soon as it
-// passes `room`, so no chain can grow it further (CVE-2021-3520).
-func:read_length = LengthField(fixed uint8[]:src, int64:pos, int64:room) never fails {
-    int64:value = LONG_LENGTH;
+// The length bytes after a token field of 15, added to `so_far`. The sum stops
+// as soon as it passes `room`, so no chain can grow it further (CVE-2021-3520).
+// After ErrTruncatedInput the sum can be continued with the next input.
+func:read_length = LengthField(fixed uint8[]:src, int64:pos, int64:so_far, int64:room) never fails {
+    int64:value = so_far;
     int64:p = pos;
     while (p < src.len) decreases (src.len - p) {
         if (value > room) { pass LengthField{ err: CmpStatus.ErrOutputLimitExceeded, value: 0i64, next: p }; }
@@ -80,16 +134,18 @@ func:read_length = LengthField(fixed uint8[]:src, int64:pos, int64:room) never f
             pass LengthField{ err: CmpStatus.Ok, value: value, next: p };
         }
     }
-    pass LengthField{ err: CmpStatus.ErrTruncatedInput, value: 0i64, next: p };
+    pass LengthField{ err: CmpStatus.ErrTruncatedInput, value: value, next: p };
 };
 
-// `dst` is the whole output and its length is the output cap. On failure the
-// counts cover the complete sequences before the bad one, and `dst` beyond
-// bytes_written is unspecified. The last-5-literals and 12-byte rules bind
-// encoders and are not checked here.
-pub func:lz4_block_decode = StepOutcome(fixed uint8[]:src, uint8[]:dst) never fails {
+// Decodes complete sequences to dst[start...]. The history is dst[0...start] and
+// before it the ring. `whole` says that `src` reaches the end of the block, so
+// that literals ending there end the block. Otherwise, as at the first sequence
+// that is damaged or does not fit, the counts stop before that sequence.
+// bytes_written counts from dst[0].
+func:decode_sequences = StepOutcome(fixed uint8[]:src, bool:whole, uint8[]:dst, int64:start,
+                                    RingWindow:ring, fixed uint8[]:window) never fails {
     int64:ip = 0i64;
-    int64:op = 0i64;
+    int64:op = start;
     while (ip < src.len) decreases (src.len - ip) {
         int64:token = src[ip] => int64;
         int64:lit = token >> 4i64;
@@ -115,45 +171,45 @@ pub func:lz4_block_decode = StepOutcome(fixed uint8[]:src, uint8[]:dst) never fa
         }
 
         if (lit == LONG_LENGTH) {
-            LengthField:l = raw read_length(src, in_pos, dst.len - op);
+            LengthField:l = raw read_length(src, in_pos, LONG_LENGTH, dst.len - op);
             if (l.err != CmpStatus.Ok) { pass (raw failed(l.err, ip, op)); }
             lit = l.value;
             in_pos = l.next;
         }
         if (lit > dst.len - op) { pass (raw failed(CmpStatus.ErrOutputLimitExceeded, ip, op)); }
         if (lit > src.len - in_pos) { pass (raw failed(CmpStatus.ErrTruncatedInput, ip, op)); }
-        if (!(raw transfer(dst, op, src, in_pos, lit))) { pass (raw failed(CmpStatus.ErrOutputLimitExceeded, ip, op)); }
+        discard(raw write_literals(dst, op, src, in_pos, lit));
         in_pos = in_pos + lit;
         int64:out_pos = op + lit;
-        if (in_pos == src.len) { pass (raw finished(in_pos, out_pos)); }
+        if (whole && (in_pos == src.len)) { pass (raw finished(in_pos, out_pos)); }
 
         if (src.len - in_pos < 2i64) { pass (raw failed(CmpStatus.ErrTruncatedInput, ip, op)); }
         int64:offset = (src[in_pos] => int64) | ((src[in_pos + 1i64] => int64) << 8i64);
         in_pos = in_pos + 2i64;
-        if ((offset == 0i64) || (offset > out_pos)) { pass (raw failed(CmpStatus.ErrInvalidLz4Offset, ip, op)); }
+        if ((offset == 0i64) || (offset > out_pos + ring.window_have)) { pass (raw failed(CmpStatus.ErrInvalidLz4Offset, ip, op)); }
         int64:room = dst.len - out_pos - MIN_MATCH;
         if (mcode == LONG_LENGTH) {
-            LengthField:m = raw read_length(src, in_pos, room);
+            LengthField:m = raw read_length(src, in_pos, LONG_LENGTH, room);
             if (m.err != CmpStatus.Ok) { pass (raw failed(m.err, ip, op)); }
             mcode = m.value;
             in_pos = m.next;
         }
         if (mcode > room) { pass (raw failed(CmpStatus.ErrOutputLimitExceeded, ip, op)); }
         int64:n = mcode + MIN_MATCH;
-        CmpStatus:err = CmpStatus.Ok;
-        if ((offset >= 16i64) && (n >= 16i64)) {
-            if (!(raw copy_match_16(dst, out_pos, offset, n))) { err = CmpStatus.ErrOutputLimitExceeded; }
-        } else if ((offset >= 8i64) && (n >= 8i64)) {
-            if (!(raw copy_match_words(dst, out_pos, offset, n))) { err = CmpStatus.ErrOutputLimitExceeded; }
-        } else {
-            err = raw contiguous_copy_match(dst, out_pos, src[0i64...0i64], offset, n);
-        }
-        if (err != CmpStatus.Ok) { pass (raw failed(err, ip, op)); }
+        if (!(raw copy_match(dst, out_pos, offset, n, ring, window))) { pass (raw failed(CmpStatus.ErrOutputLimitExceeded, ip, op)); }
         ip = in_pos;
         op = out_pos + n;
     }
     // Empty, or cut right after a match: only literals can end a block.
     pass (raw failed(CmpStatus.ErrTruncatedInput, ip, op));
+};
+
+// `dst` is the whole output and its length is the output cap. On failure the
+// counts cover the complete sequences before the bad one, and `dst` beyond
+// bytes_written is unspecified. The last-5-literals and 12-byte rules bind
+// encoders and are not checked here.
+pub func:lz4_block_decode = StepOutcome(fixed uint8[]:src, uint8[]:dst) never fails {
+    pass (raw decode_sequences(src, true, dst, 0i64, EMPTY_RING, src[0i64...0i64]));
 };
 
 // Callers stay at least 8 bytes before the end of `src`.
@@ -230,15 +286,6 @@ func:write_length = int64(uint8[]:dst, int64:pos, int64:length) never fails {
     }
     dst[p] = left =>! uint8;
     pass (p + 1i64);
-};
-
-func:write_literals = int64(uint8[]:dst, int64:pos, fixed uint8[]:src, int64:from_pos, int64:n) never fails {
-    if ((n <= 16i64) && (from_pos <= src.len - 16i64) && (pos <= dst.len - 16i64)) {
-        drop copy_16(dst, pos, src, from_pos);
-    } else {
-        discard(raw transfer(dst, pos, src, from_pos, n));
-    }
-    pass (pos + n);
 };
 
 // The reference's fast search: one candidate per hash, and a step that grows
@@ -324,4 +371,819 @@ func:encode_block = StepOutcome(Lz4HashTable->:ht, fixed uint8[]:src, uint8[]:ds
 pub func:lz4_block_encode = StepOutcome(Lz4HashTable->:ht, fixed uint8[]:src, uint8[]:dst) never fails {
     if (src.len > LZ4_MAX_INPUT) { pass (raw failed(CmpStatus.ErrInputLimitExceeded, 0i64, 0i64)); }
     pass (raw encode_block(ht, src, dst));
+};
+
+// ============================================================================
+// LZ4 Frame format 1.6.x: magic number, descriptor, blocks, end mark, checksum.
+// ============================================================================
+
+pub fixed int64:LZ4_FRAME_MAGIC     = 407708164i64;  // 0x184D2204
+pub fixed int64:LZ4_SKIPPABLE_MAGIC = 407710288i64;  // 0x184D2A50 (low 4 bits free)
+pub fixed int64:LZ4_DEC_WINDOW_BYTES = 65536i64;     // whatever block size a frame declares
+fixed int64:SIZE_MAX                = 9223372036854775807i64;
+fixed int64:NO_CONTENT_SIZE         = -1i64;
+fixed int64:STORED_BIT              = 2147483648i64; // set in the size of an uncompressed block
+fixed int64:FAST_ROOM               = 64i64;
+
+#[derive(Copy)]
+pub enum:Lz4DecPhase = {
+    Magic;
+    SkipSize;
+    SkipBody;
+    Flags;
+    Descriptor;
+    BlockSize;
+    Sequences;          // complete sequences in one go, as far as src and dst allow
+    Token;              // from here to Match: one sequence, in any number of pieces
+    LiteralLength;
+    Literals;           // also the data of an uncompressed block
+    Offset;
+    MatchLength;
+    Match;
+    BlockEnd;
+    BlockChecksum;
+    ContentChecksum;
+    NextFrame;
+    Done;
+    Failed;
+};
+
+// Owns no buffer. The 64 KiB window is borrowed on each call.
+#[derive(Copy)]
+pub struct:Lz4FrameDecState = {
+    sealed Lz4DecPhase:phase;
+    sealed CmpStatus:last_err;
+    sealed uint8[24]:scratch;       // the fixed-size field being collected
+    sealed int64:scratch_have;
+    sealed int64:frames_done;       // skippable frames included
+    sealed int64:skip_left;
+
+    sealed RingWindow:ring;         // output of earlier calls that matches may reach
+    sealed bool:ring_bound;
+
+    sealed bool:linked;
+    sealed bool:block_sums;
+    sealed bool:content_sum;
+    sealed int64:block_max;
+    sealed int64:content_size;
+    sealed int64:frame_out;
+    sealed Xxh32State:content_hash;
+
+    sealed bool:in_block;
+    sealed int64:block_left;        // stored bytes not yet read
+    sealed int64:block_out;
+    sealed Xxh32State:block_hash;
+    sealed int64:run;               // literal or match bytes left, or a length so far
+    sealed int64:match_code;
+    sealed int64:offset;
+};
+
+pub func:lz4_frame_dec_init = Lz4FrameDecState() never fails {
+    uint8[24]:zeros = [];
+    pass Lz4FrameDecState{
+        phase: Lz4DecPhase.Magic, last_err: CmpStatus.Ok,
+        scratch: zeros, scratch_have: 0i64, frames_done: 0i64, skip_left: 0i64,
+        ring: EMPTY_RING, ring_bound: false,
+        linked: false, block_sums: false, content_sum: false,
+        block_max: 0i64, content_size: NO_CONTENT_SIZE, frame_out: 0i64,
+        content_hash: raw xxh32_init(0u32),
+        in_block: false, block_left: 0i64, block_out: 0i64,
+        block_hash: raw xxh32_init(0u32),
+        run: 0i64, match_code: 0i64, offset: 0i64
+    };
+};
+
+// Start a new stream over the same window. Only the bytes the previous stream
+// wrote are cleared.
+pub func:lz4_frame_dec_reset = NIL(Lz4FrameDecState->:st, uint8[]:window) never fails {
+    RingWindow:rw = st.ring;
+    bool:keep = false;
+    if (st.ring_bound) { keep = ((raw ring_reset(@rw, window)) == CmpStatus.Ok); }
+    <-st = raw lz4_frame_dec_init();
+    if (keep) {
+        st.ring = rw;
+        st.ring_bound = true;
+    }
+    pass NIL;
+};
+
+func:fail_frame = NIL(Lz4FrameDecState->:st, CmpStream->:stream, CmpStatus:err) never fails {
+    st.phase = Lz4DecPhase.Failed;
+    st.last_err = err;
+    stream.err = err;
+    pass NIL;
+};
+
+#[derive(Copy)]
+struct:OutputRoom = { int64:n; CmpStatus:err; };
+
+// How many more bytes the block, the frame and the limits allow, and the error
+// for one byte more. It does not depend on the size of dst.
+func:output_room = OutputRoom(Lz4FrameDecState->:st, CmpStream->:stream, CompressLimits:lim) never fails {
+    OutputRoom:r = OutputRoom{ n: st.block_max - st.block_out, err: CmpStatus.ErrBlockSizeExceeded };
+    if ((st.content_size >= 0i64) && (st.content_size - st.frame_out < r.n)) {
+        r = OutputRoom{ n: st.content_size - st.frame_out, err: CmpStatus.ErrContentSizeMismatch };
+    }
+    if (lim.max_output_bytes - stream.total_out < r.n) {
+        r = OutputRoom{ n: lim.max_output_bytes - stream.total_out, err: CmpStatus.ErrOutputLimitExceeded };
+    }
+    pass r;
+};
+
+// Room for sequences that are charged after they are copied. Up to here the
+// ratio guard holds even without counting their input, so it cannot depend on
+// how the input is cut.
+func:unchecked_room = int64(Lz4FrameDecState->:st, CmpStream->:stream, CompressLimits:lim, int64:space) never fails {
+    int64:n = raw lesser(space, (raw output_room(st, stream, lim)).n);
+    int64:ratio = lim.max_expansion_ratio;
+    if ((ratio > 0i64) && (stream.total_in < SIZE_MAX / ratio - 1i64)) {
+        int64:most = (stream.total_in + 1i64) * ratio;
+        if (most < 65535i64) { most = 65535i64; }
+        n = raw lesser(n, most - stream.total_out);
+    }
+    pass n;
+};
+
+// Collect a field of `need` bytes across any chunking. False: more input is
+// needed, or the budget ran out and the stream has failed.
+func:collect = bool(Lz4FrameDecState->:st, CmpStream->:stream, CompressLimits:lim,
+                    TickBudget->:ticks, fixed uint8[]:src, int64->:pos, int64:need) never fails {
+    int64:p = <-pos;
+    int64:have = st.scratch_have;
+    if ((need > 16i64) || (have < 0i64) || (have > need) || (p < 0i64) || (p > src.len)) {
+        drop fail_frame(st, stream, CmpStatus.ErrInvalidHeader);
+        pass false;
+    }
+    int64:n = raw lesser(need - have, src.len - p);
+    CmpStatus:err = raw cmp_advance(stream, lim, ticks, n, 0i64, 0i64);
+    if (err != CmpStatus.Ok) {
+        drop fail_frame(st, stream, err);
+        pass false;
+    }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        st.scratch[have + i] = src[p + i];
+        i = i + 1i64;
+    }
+    <-pos = p + n;
+    st.scratch_have = have + n;
+    pass (st.scratch_have == need);
+};
+
+// The little-endian 32-bit field at scratch[pos], for pos up to 16.
+func:scratch_u32 = int64(Lz4FrameDecState->:st, int64:pos) never fails {
+    pass (((raw load_le64(st.scratch[0i64...24i64], pos)).value & 4294967295u64) =>! int64);
+};
+
+func:is_skippable = bool(int64:magic) pure never fails {
+    pass ((magic - (magic & 15i64)) == LZ4_SKIPPABLE_MAGIC);
+};
+
+// Can the first `n` bytes (1..4) of a frame be `prefix`?
+func:starts_magic = bool(int64:prefix, int64:n) pure never fails {
+    if ((n < 1i64) || (n > 4i64)) { pass false; }
+    int64:mask = (1i64 << (n * 8i64)) - 1i64;
+    pass ((prefix == (LZ4_FRAME_MAGIC & mask))
+        || ((prefix - (prefix & 15i64)) == (LZ4_SKIPPABLE_MAGIC & mask)));
+};
+
+func:open_frame = NIL(Lz4FrameDecState->:st, CmpStream->:stream, CompressLimits:lim, int64:magic) never fails {
+    st.scratch_have = 0i64;
+    if ((!(raw is_skippable(magic))) && (magic != LZ4_FRAME_MAGIC)) {
+        drop fail_frame(st, stream, CmpStatus.ErrInvalidHeader);
+    } else if (st.frames_done >= lim.max_members) {
+        drop fail_frame(st, stream, CmpStatus.ErrMemberLimitExceeded);
+    } else {
+        st.phase = is (raw is_skippable(magic)) : Lz4DecPhase.SkipSize : Lz4DecPhase.Flags;
+    }
+    pass NIL;
+};
+
+// The descriptor without its checksum byte: FLG, BD, content size, dictionary ID.
+func:descriptor_len = int64(uint8:flg) pure never fails {
+    pass (2i64 + ((flg => int64) & 8i64) + ((flg => int64) & 1i64) * 4i64);
+};
+
+// FLG gives the length of the rest, so FLG and BD are checked before it is read.
+func:accept_flags = CmpStatus(Lz4FrameDecState->:st) never fails {
+    int64:flg = st.scratch[0i64] => int64;
+    int64:bd = st.scratch[1i64] => int64;
+    // Version 01 and zero in every reserved bit.
+    if (((flg & 194i64) != 64i64) || ((bd & 143i64) != 0i64)) { pass CmpStatus.ErrInvalidHeader; }
+    int64:code = bd >> 4i64;
+    if (code < 4i64) { pass CmpStatus.ErrInvalidHeader; }
+    st.block_max = 1i64 << (code * 2i64 + 8i64);     // 64 KiB, 256 KiB, 1 MiB, 4 MiB
+    st.linked = ((flg & 32i64) == 0i64);
+    st.block_sums = ((flg & 16i64) != 0i64);
+    st.content_sum = ((flg & 4i64) != 0i64);
+    pass CmpStatus.Ok;
+};
+
+func:accept_descriptor = CmpStatus(Lz4FrameDecState->:st, CmpStream->:stream, CompressLimits:lim) never fails {
+    int64:last = raw descriptor_len(st.scratch[0i64]);
+    if ((raw lz4_header_checksum(st.scratch[0i64...last])) != st.scratch[last]) { pass CmpStatus.ErrChecksumMismatch; }
+    int64:flg = st.scratch[0i64] => int64;
+    st.content_size = NO_CONTENT_SIZE;
+    if ((flg & 8i64) != 0i64) {
+        // A size of 2^63 or more cannot be reached, so it saturates.
+        uint64:size = (raw load_le64(st.scratch[0i64...24i64], 2i64)).value;
+        st.content_size = is ((size >> 63u64) != 0u64) : SIZE_MAX : (size =>! int64);
+        if (st.content_size > lim.max_output_bytes - stream.total_out) { pass CmpStatus.ErrOutputLimitExceeded; }
+    }
+    if (((flg & 1i64) != 0i64) && ((raw scratch_u32(st, last - 4i64)) != 0i64)) { pass CmpStatus.ErrDictionaryRequired; }
+    st.frame_out = 0i64;
+    st.content_hash = raw xxh32_init(0u32);
+    pass CmpStatus.Ok;
+};
+
+// The next bytes are `st.run` literals. The checks come before the first one.
+func:begin_literals = CmpStatus(Lz4FrameDecState->:st, CmpStream->:stream, CompressLimits:lim) never fails {
+    OutputRoom:room = raw output_room(st, stream, lim);
+    if (st.run > room.n) { pass room.err; }
+    if (st.run > st.block_left) { pass CmpStatus.ErrInvalidHeader; }
+    st.phase = Lz4DecPhase.Literals;
+    pass CmpStatus.Ok;
+};
+
+func:begin_match = CmpStatus(Lz4FrameDecState->:st, CmpStream->:stream, CompressLimits:lim, int64:code) never fails {
+    OutputRoom:room = raw output_room(st, stream, lim);
+    if (code > room.n - MIN_MATCH) { pass room.err; }
+    st.run = code + MIN_MATCH;
+    st.phase = Lz4DecPhase.Match;
+    pass CmpStatus.Ok;
+};
+
+// The four bytes in scratch are the size of a block, or the end mark.
+func:begin_block = CmpStatus(Lz4FrameDecState->:st, CmpStream->:stream, CompressLimits:lim) never fails {
+    int64:word = raw scratch_u32(st, 0i64);
+    st.scratch_have = 0i64;
+    if (word == 0i64) {
+        if ((st.content_size >= 0i64) && (st.frame_out != st.content_size)) { pass CmpStatus.ErrContentSizeMismatch; }
+        if (st.content_sum) {
+            st.phase = Lz4DecPhase.ContentChecksum;
+        } else {
+            st.frames_done = st.frames_done + 1i64;
+            st.phase = Lz4DecPhase.NextFrame;
+        }
+        pass CmpStatus.Ok;
+    }
+    int64:size = word & (STORED_BIT - 1i64);
+    if (size > st.block_max) { pass CmpStatus.ErrBlockSizeExceeded; }
+    st.in_block = true;
+    st.block_left = size;
+    st.block_out = 0i64;
+    if (st.block_sums) { st.block_hash = raw xxh32_init(0u32); }
+    if (word >= STORED_BIT) {
+        st.run = size;
+        pass (raw begin_literals(st, stream, lim));
+    }
+    st.phase = Lz4DecPhase.Sequences;
+    pass CmpStatus.Ok;
+};
+
+func:frame_outcome = StepOutcome(CmpStream->:stream, StepStatus:status, int64:n_in, int64:n_out) never fails {
+    pass StepOutcome{ status: status, err: stream.err, bytes_read: n_in, bytes_written: n_out,
+                      total_in: stream.total_in, total_out: stream.total_out };
+};
+
+func:frame_dec_core = StepOutcome(Lz4FrameDecState->:st, CmpStream->:stream, CompressLimits:lim,
+                                  TickBudget->:ticks, fixed uint8[]:src, uint8[]:window, uint8[]:dst,
+                                  FlushMode:flush, bool:contiguous) never fails {
+    if (stream.err == CmpStatus.Ok) {
+        if (st.phase == Lz4DecPhase.Failed) {
+            drop fail_frame(st, stream, st.last_err);
+        } else if (flush == FlushMode.SyncFlush) {
+            drop fail_frame(st, stream, CmpStatus.ErrInvalidFlush);
+        } else if ((!contiguous) && ((window.len < LZ4_DEC_WINDOW_BYTES)
+                   || ((lim.max_window_bytes > 0i64) && (lim.max_window_bytes < LZ4_DEC_WINDOW_BYTES)))) {
+            // As in the other codecs, 0 turns the window cap off.
+            drop fail_frame(st, stream, CmpStatus.ErrWindowLimitExceeded);
+        } else if ((!contiguous) && (!st.ring_bound)) {
+            discard(raw ring_init(@st.ring, window, 0i64, LZ4_DEC_WINDOW_BYTES));
+            st.ring_bound = true;
+        }
+    }
+    if (stream.err != CmpStatus.Ok) { pass (raw frame_outcome(stream, StepStatus.ErrFailed, 0i64, 0i64)); }
+    if (st.phase == Lz4DecPhase.Done) { pass (raw frame_outcome(stream, StepStatus.StreamDone, 0i64, 0i64)); }
+
+    int64:in_pos = 0i64;
+    int64:out_pos = 0i64;
+    int64:summed_in = 0i64;         // src[0...summed_in] is in the block checksum, or belongs to no block
+    int64:summed_out = 0i64;        // dst[0...summed_out] is in the content checksum
+    int64:history = 0i64;           // matches reach back to dst[history], then into the ring
+    StepStatus:stop = StepStatus.NeedsMoreInput;
+    CmpStatus:err = CmpStatus.Ok;
+
+    // Every pass consumes input, produces output or moves to the next phase,
+    // and no cycle of phases takes more than two passes for each input byte.
+    int64:max_passes = src.len * 2i64 + 64i64;
+    int64:passes = 0i64;
+
+    fsm: while (passes < max_passes) decreases (max_passes - passes) {
+        passes = passes + 1i64;
+        if (err != CmpStatus.Ok) { break fsm; }
+        pick (st.phase) {
+            (Lz4DecPhase.Magic) {
+                if (!(raw collect(st, stream, lim, ticks, src, @in_pos, 4i64))) { break fsm; }
+                drop open_frame(st, stream, lim, raw scratch_u32(st, 0i64));
+            },
+
+            (Lz4DecPhase.SkipSize) {
+                if (!(raw collect(st, stream, lim, ticks, src, @in_pos, 4i64))) { break fsm; }
+                st.skip_left = raw scratch_u32(st, 0i64);
+                st.scratch_have = 0i64;
+                st.phase = Lz4DecPhase.SkipBody;
+            },
+
+            (Lz4DecPhase.SkipBody) {
+                int64:n = raw lesser(st.skip_left, src.len - in_pos);
+                err = raw cmp_advance(stream, lim, ticks, n, 0i64, 0i64);
+                if (err != CmpStatus.Ok) { break fsm; }
+                in_pos = in_pos + n;
+                st.skip_left = st.skip_left - n;
+                if (st.skip_left > 0i64) { break fsm; }
+                st.frames_done = st.frames_done + 1i64;
+                st.phase = Lz4DecPhase.NextFrame;
+            },
+
+            (Lz4DecPhase.Flags) {
+                if (!(raw collect(st, stream, lim, ticks, src, @in_pos, 2i64))) { break fsm; }
+                err = raw accept_flags(st);
+                st.phase = Lz4DecPhase.Descriptor;
+            },
+
+            (Lz4DecPhase.Descriptor) {
+                if (!(raw collect(st, stream, lim, ticks, src, @in_pos,
+                                 (raw descriptor_len(st.scratch[0i64])) + 1i64))) { break fsm; }
+                err = raw accept_descriptor(st, stream, lim);
+                st.scratch_have = 0i64;
+                st.phase = Lz4DecPhase.BlockSize;
+            },
+
+            (Lz4DecPhase.BlockSize) {
+                if (!(raw collect(st, stream, lim, ticks, src, @in_pos, 4i64))) { break fsm; }
+                err = raw begin_block(st, stream, lim);
+                summed_in = in_pos;
+            },
+
+            (Lz4DecPhase.Sequences) {
+                int64:avail = raw lesser(st.block_left, src.len - in_pos);
+                int64:room = raw unchecked_room(st, stream, lim, dst.len - out_pos);
+                st.phase = Lz4DecPhase.Token;
+                if ((avail > 0i64) && (room >= FAST_ROOM)) {
+                    int64:start = out_pos - history;
+                    StepOutcome:r = raw decode_sequences(
+                        src[in_pos...(in_pos + avail)], avail == st.block_left,
+                        dst[history...(out_pos + room)], start, st.ring, window);
+                    int64:made = r.bytes_written - start;
+                    err = raw cmp_advance(stream, lim, ticks, r.bytes_read, made, 0i64);
+                    if (err != CmpStatus.Ok) { break fsm; }
+                    in_pos = in_pos + r.bytes_read;
+                    out_pos = out_pos + made;
+                    st.block_left = st.block_left - r.bytes_read;
+                    st.block_out = st.block_out + made;
+                    st.frame_out = st.frame_out + made;
+                    if (r.status == StepStatus.StreamDone) { st.phase = Lz4DecPhase.BlockEnd; }
+                }
+            },
+
+            (Lz4DecPhase.Token) {
+                // A block cannot end after a match.
+                if (st.block_left == 0i64) { err = CmpStatus.ErrInvalidHeader; break fsm; }
+                if (in_pos == src.len) { break fsm; }
+                err = raw cmp_advance(stream, lim, ticks, 1i64, 0i64, 0i64);
+                if (err != CmpStatus.Ok) { break fsm; }
+                int64:token = src[in_pos] => int64;
+                in_pos = in_pos + 1i64;
+                st.block_left = st.block_left - 1i64;
+                st.run = token >> 4i64;
+                st.match_code = token & 15i64;
+                if (st.run == LONG_LENGTH) {
+                    st.phase = Lz4DecPhase.LiteralLength;
+                } else {
+                    err = raw begin_literals(st, stream, lim);
+                }
+            },
+
+            (Lz4DecPhase.LiteralLength) {
+                OutputRoom:room = raw output_room(st, stream, lim);
+                int64:avail = raw lesser(st.block_left, src.len - in_pos);
+                LengthField:l = raw read_length(src[0i64...(in_pos + avail)], in_pos, st.run, room.n);
+                int64:used = l.next - in_pos;
+                err = raw cmp_advance(stream, lim, ticks, used, 0i64, 0i64);
+                if (err != CmpStatus.Ok) { break fsm; }
+                in_pos = l.next;
+                st.block_left = st.block_left - used;
+                if (l.err == CmpStatus.ErrOutputLimitExceeded) { err = room.err; break fsm; }
+                st.run = l.value;
+                if (l.err == CmpStatus.Ok) {
+                    err = raw begin_literals(st, stream, lim);
+                } else {
+                    if (st.block_left == 0i64) { err = CmpStatus.ErrInvalidHeader; }
+                    break fsm;
+                }
+            },
+
+            (Lz4DecPhase.Literals) {
+                if (st.run > 0i64) {
+                    int64:n = raw lesser(st.run, raw lesser(src.len - in_pos, dst.len - out_pos));
+                    if (n == 0i64) {
+                        if (out_pos == dst.len) { stop = StepStatus.HasMoreOutput; }
+                        break fsm;
+                    }
+                    err = raw cmp_advance(stream, lim, ticks, n, n, 0i64);
+                    if (err != CmpStatus.Ok) { break fsm; }
+                    discard(raw write_literals(dst, out_pos, src, in_pos, n));
+                    in_pos = in_pos + n;
+                    out_pos = out_pos + n;
+                    st.run = st.run - n;
+                    st.block_left = st.block_left - n;
+                    st.block_out = st.block_out + n;
+                    st.frame_out = st.frame_out + n;
+                }
+                if (st.run == 0i64) {
+                    st.phase = is (st.block_left == 0i64) : Lz4DecPhase.BlockEnd : Lz4DecPhase.Offset;
+                }
+            },
+
+            (Lz4DecPhase.Offset) {
+                if (st.block_left + st.scratch_have < 2i64) { err = CmpStatus.ErrInvalidHeader; break fsm; }
+                int64:before = in_pos;
+                bool:whole = raw collect(st, stream, lim, ticks, src, @in_pos, 2i64);
+                st.block_left = st.block_left - (in_pos - before);
+                if (!whole) { break fsm; }
+                st.scratch_have = 0i64;
+                st.offset = (st.scratch[0i64] => int64) | ((st.scratch[1i64] => int64) << 8i64);
+                if ((st.offset == 0i64) || (st.offset > out_pos - history + st.ring.window_have)) {
+                    err = CmpStatus.ErrInvalidLz4Offset;
+                } else if (st.match_code == LONG_LENGTH) {
+                    st.run = LONG_LENGTH;
+                    st.phase = Lz4DecPhase.MatchLength;
+                } else {
+                    err = raw begin_match(st, stream, lim, st.match_code);
+                }
+            },
+
+            (Lz4DecPhase.MatchLength) {
+                OutputRoom:room = raw output_room(st, stream, lim);
+                int64:avail = raw lesser(st.block_left, src.len - in_pos);
+                LengthField:l = raw read_length(src[0i64...(in_pos + avail)], in_pos, st.run, room.n - MIN_MATCH);
+                int64:used = l.next - in_pos;
+                err = raw cmp_advance(stream, lim, ticks, used, 0i64, 0i64);
+                if (err != CmpStatus.Ok) { break fsm; }
+                in_pos = l.next;
+                st.block_left = st.block_left - used;
+                if (l.err == CmpStatus.ErrOutputLimitExceeded) { err = room.err; break fsm; }
+                st.run = l.value;
+                if (l.err == CmpStatus.Ok) {
+                    err = raw begin_match(st, stream, lim, l.value);
+                } else {
+                    if (st.block_left == 0i64) { err = CmpStatus.ErrInvalidHeader; }
+                    break fsm;
+                }
+            },
+
+            (Lz4DecPhase.Match) {
+                int64:n = raw lesser(st.run, dst.len - out_pos);
+                if (n == 0i64) { stop = StepStatus.HasMoreOutput; break fsm; }
+                err = raw cmp_advance(stream, lim, ticks, 0i64, n, 0i64);
+                if (err != CmpStatus.Ok) { break fsm; }
+                if (!(raw copy_match(dst[history...dst.len], out_pos - history, st.offset, n, st.ring, window))) {
+                    err = CmpStatus.ErrInvalidLz4Offset;
+                    break fsm;
+                }
+                out_pos = out_pos + n;
+                st.run = st.run - n;
+                st.block_out = st.block_out + n;
+                st.frame_out = st.frame_out + n;
+                if (st.run == 0i64) { st.phase = Lz4DecPhase.Sequences; }
+            },
+
+            (Lz4DecPhase.BlockEnd) {
+                st.in_block = false;
+                if (st.content_sum) { drop xxh32_update(@st.content_hash, dst[summed_out...out_pos]); }
+                summed_out = out_pos;
+                if (st.block_sums) { drop xxh32_update(@st.block_hash, src[summed_in...in_pos]); }
+                if (!st.linked) {
+                    // The next block must not reach this one.
+                    history = out_pos;
+                    if (st.ring.window_have > 0i64) {
+                        err = raw ring_reset(@st.ring, window);
+                        stream.window_used = 0i64;
+                    }
+                }
+                st.phase = is (st.block_sums) : Lz4DecPhase.BlockChecksum : Lz4DecPhase.BlockSize;
+            },
+
+            (Lz4DecPhase.BlockChecksum) {
+                if (!(raw collect(st, stream, lim, ticks, src, @in_pos, 4i64))) { break fsm; }
+                st.scratch_have = 0i64;
+                if (((raw xxh32_digest(@st.block_hash)) => int64) != (raw scratch_u32(st, 0i64))) {
+                    err = CmpStatus.ErrChecksumMismatch;
+                }
+                st.phase = Lz4DecPhase.BlockSize;
+            },
+
+            (Lz4DecPhase.ContentChecksum) {
+                if (!(raw collect(st, stream, lim, ticks, src, @in_pos, 4i64))) { break fsm; }
+                st.scratch_have = 0i64;
+                if (((raw xxh32_digest(@st.content_hash)) => int64) != (raw scratch_u32(st, 0i64))) {
+                    err = CmpStatus.ErrChecksumMismatch;
+                }
+                st.frames_done = st.frames_done + 1i64;
+                st.phase = Lz4DecPhase.NextFrame;
+            },
+
+            (Lz4DecPhase.NextFrame) {
+                // The next frame must not reach the one before it.
+                history = out_pos;
+                summed_out = out_pos;
+                if (st.ring.window_have > 0i64) {
+                    err = raw ring_reset(@st.ring, window);
+                    if (err != CmpStatus.Ok) { break fsm; }
+                    stream.window_used = 0i64;
+                }
+                // As for gzip members: anything but another magic number ends the
+                // stream and stays unread. A magic number split across calls is held
+                // in scratch and reaches total_in only once it is complete.
+                int64:p = in_pos;
+                int64:have = st.scratch_have;
+                bool:possible = true;
+                while (possible && (have < 4i64) && (p < src.len)) decreases (4i64 - have) {
+                    st.scratch[have] = src[p];
+                    have = have + 1i64;
+                    p = p + 1i64;
+                    possible = raw starts_magic((raw scratch_u32(st, 0i64)) & ((1i64 << (have * 8i64)) - 1i64), have);
+                }
+                if ((!possible) || ((have < 4i64) && (flush == FlushMode.Finish))) {
+                    st.phase = Lz4DecPhase.Done;
+                    break fsm;
+                }
+                if (have < 4i64) {
+                    in_pos = p;
+                    st.scratch_have = have;
+                    break fsm;
+                }
+                drop open_frame(st, stream, lim, raw scratch_u32(st, 0i64));
+                if (st.phase != Lz4DecPhase.Failed) {
+                    err = raw cmp_advance(stream, lim, ticks, 4i64, 0i64, 0i64);
+                    if (err == CmpStatus.Ok) { in_pos = p; }
+                }
+            },
+
+            (*) {
+                break fsm;
+            }
+        }
+    }
+
+    if (err != CmpStatus.Ok) { drop fail_frame(st, stream, err); }
+    if ((st.phase != Lz4DecPhase.Failed) && (st.phase != Lz4DecPhase.Done)) {
+        if (st.in_block) {
+            if (st.block_sums) { drop xxh32_update(@st.block_hash, src[summed_in...in_pos]); }
+            if (st.content_sum) { drop xxh32_update(@st.content_hash, dst[summed_out...out_pos]); }
+        }
+        if ((!contiguous) && (out_pos > history)) {
+            err = raw ring_append(@st.ring, window, dst[history...out_pos]);
+            if (err != CmpStatus.Ok) { drop fail_frame(st, stream, err); }
+            stream.window_used = st.ring.window_have;
+        }
+        // Finish says that src was the last input (blueprint section 3.3).
+        if ((stop == StepStatus.NeedsMoreInput) && (flush == FlushMode.Finish)) {
+            drop fail_frame(st, stream, CmpStatus.ErrTruncatedInput);
+        }
+    }
+    if (st.phase == Lz4DecPhase.Failed) { stop = StepStatus.ErrFailed; }
+    if (st.phase == Lz4DecPhase.Done) { stop = StepStatus.StreamDone; }
+    pass (raw frame_outcome(stream, stop, in_pos, out_pos));
+};
+
+// Sans-I/O streaming decoder step for concatenated and skippable frames. The
+// caller passes the same window of LZ4_DEC_WINDOW_BYTES on every call of one
+// stream. `dst` beyond bytes_written is unspecified. A block checksum is
+// checked once its block is read, when its bytes may already be delivered.
+pub func:lz4_frame_dec_step = StepOutcome(Lz4FrameDecState->:st, CmpStream->:stream, CompressLimits:lim,
+                                          TickBudget->:ticks, fixed uint8[]:src, uint8[]:window,
+                                          uint8[]:dst, FlushMode:flush) never fails {
+    pass (raw frame_dec_core(st, stream, lim, ticks, src, window, dst, flush, false));
+};
+
+func:one_shot_stream = CmpStream(int32:level) pure never fails {
+    pass CmpStream{
+        id: StreamId{ i: 1i64 }, active: true, kind: CodecKind.Lz4Frame, level: level, dict: NO_DICT,
+        err: CmpStatus.Ok, total_in: 0i64, total_out: 0i64, window_used: 0i64
+    };
+};
+
+// One-shot decoder. dst is the whole output and its own history, so no window
+// is allocated.
+pub func:lz4_frame_decode_all = StepOutcome(CompressLimits:lim, fixed uint8[]:src, uint8[]:dst) never fails {
+    uint8[1]:none = [0u8];
+    CompressLimits:eff = lim;
+    eff.max_output_bytes = raw lesser(lim.max_output_bytes, dst.len);
+    Lz4FrameDecState:st = raw lz4_frame_dec_init();
+    CmpStream:cs = raw one_shot_stream(-1i32);
+    TickBudget:tb = raw cmp_tick_budget(eff);
+    // Input and output are both complete, and each run is checked against
+    // dst.len before it is written, so one step ends the stream.
+    pass (raw frame_dec_core(@st, @cs, eff, @tb, src, none[0i64...0i64], dst, FlushMode.Finish, true));
+};
+
+// ----------------------------------------------------------------------------
+// Frame encoder: independent blocks of 256 KiB and a content checksum. The
+// output is what LZ4F_compressFrame writes with those settings.
+// ----------------------------------------------------------------------------
+
+pub fixed int64:LZ4_ENC_BLOCK_BYTES = 262144i64;
+pub fixed int64:LZ4_ENC_STAGE_BYTES = 262156i64;  // a block with its size, then the frame's footer
+fixed int64:FOOTER_BYTES            = 8i64;
+
+func:put_u32 = NIL(uint8[]:dst, int64:pos, int64:value) never fails {
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        dst[pos + i] = (value >> (i * 8i64)) =>! uint8;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// 7 bytes, or 15 with a content size. Returns the position after the header.
+func:write_frame_header = int64(uint8[]:dst, int64:block_code, int64:content_size) never fails {
+    drop put_u32(dst, 0i64, LZ4_FRAME_MAGIC);
+    int64:flg = 100i64;                              // version 01, independent blocks, content checksum
+    int64:at = 6i64;
+    if (content_size > 0i64) {
+        flg = flg | 8i64;
+        drop put_u32(dst, 6i64, content_size);
+        drop put_u32(dst, 10i64, content_size >> 32i64);
+        at = 14i64;
+    }
+    dst[4i64] = flg =>! uint8;
+    dst[5i64] = (block_code << 4i64) =>! uint8;
+    dst[at] = raw lz4_header_checksum(dst[4i64...at]);
+    pass (at + 1i64);
+};
+
+func:write_frame_footer = int64(uint8[]:dst, int64:pos, uint32:content_hash) never fails {
+    drop put_u32(dst, pos, 0i64);
+    drop put_u32(dst, pos + 4i64, content_hash => int64);
+    pass (pos + FOOTER_BYTES);
+};
+
+// One block of 1 byte or more, stored as it is unless compression makes it
+// smaller. Returns the position after it, or -1 when it does not fit.
+func:write_frame_block = int64(Lz4HashTable->:ht, fixed uint8[]:src, uint8[]:dst, int64:pos) never fails {
+    int64:data = pos + 4i64;
+    int64:room = dst.len - data;
+    if (room <= 0i64) { pass -1i64; }
+    StepOutcome:r = raw encode_block(ht, src, dst[data...(data + (raw lesser(src.len - 1i64, room)))]);
+    if (r.status == StepStatus.StreamDone) {
+        drop put_u32(dst, pos, r.bytes_written);
+        pass (data + r.bytes_written);
+    }
+    if (src.len > room) { pass -1i64; }
+    drop put_u32(dst, pos, src.len + STORED_BIT);
+    discard(raw transfer(dst, data, src, 0i64, src.len));
+    pass (data + src.len);
+};
+
+// A `dst` this long always suffices for lz4_frame_encode_all.
+pub func:lz4_frame_encode_bound = int64(int64:src_len) pure never fails {
+    if ((src_len < 0i64) || (src_len > SIZE_MAX / 2i64)) { pass 0i64; }
+    pass (src_len + (src_len / LZ4_ENC_BLOCK_BYTES + 1i64) * 4i64 + 15i64 + FOOTER_BYTES);
+};
+
+// One-shot encoder. It states the content size, and input of at most 64 KiB
+// declares the smaller block size. On failure the counts cover whole blocks.
+pub func:lz4_frame_encode_all = StepOutcome(CompressLimits:lim, Lz4HashTable->:ht,
+                                            fixed uint8[]:src, uint8[]:dst) never fails {
+    CmpStream:cs = raw one_shot_stream(0i32);
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    int64:header = is (src.len > 0i64) : 15i64 : 7i64;
+    int64:cap = raw lesser(dst.len, lim.max_output_bytes);
+    if (cap < header) { pass (raw failed(CmpStatus.ErrOutputLimitExceeded, 0i64, 0i64)); }
+    int64:op = raw write_frame_header(dst, is (src.len <= 65536i64) : 4i64 : 5i64, src.len);
+    CmpStatus:err = raw cmp_advance(@cs, lim, @tb, 0i64, op, 0i64);
+
+    int64:ip = 0i64;
+    while ((ip < src.len) && (err == CmpStatus.Ok)) decreases (src.len - ip) {
+        int64:n = raw lesser(src.len - ip, LZ4_ENC_BLOCK_BYTES);
+        int64:next = raw write_frame_block(ht, src[ip...(ip + n)], dst[0i64...cap], op);
+        if (next < 0i64) { pass (raw failed(CmpStatus.ErrOutputLimitExceeded, ip, op)); }
+        err = raw cmp_advance(@cs, lim, @tb, n, next - op, 0i64);
+        if (err == CmpStatus.Ok) {
+            op = next;
+            ip = ip + n;
+        }
+    }
+    if ((err == CmpStatus.Ok) && (cap - op < FOOTER_BYTES)) { err = CmpStatus.ErrOutputLimitExceeded; }
+    if (err == CmpStatus.Ok) { err = raw cmp_advance(@cs, lim, @tb, 0i64, FOOTER_BYTES, 0i64); }
+    if (err != CmpStatus.Ok) { pass (raw failed(err, cs.total_in, cs.total_out)); }
+    pass (raw finished(ip, raw write_frame_footer(dst, op, raw xxh32(src, 0u32))));
+};
+
+#[derive(Copy)]
+pub enum:Lz4EncPhase = { Header; Fill; Drain; Done; Failed; };
+
+// Owns no buffer. The hash table and both block buffers are borrowed on each call.
+#[derive(Copy)]
+pub struct:Lz4FrameEncState = {
+    sealed Lz4EncPhase:phase;
+    sealed CmpStatus:last_err;
+    sealed int64:block_have;        // input collected for the next block
+    sealed int64:stage_pos;
+    sealed int64:stage_len;
+    sealed bool:ending;             // the stage ends with the frame's footer
+    sealed Xxh32State:content_hash;
+};
+
+// Also starts a new stream in a used state: nothing in the buffers is read again.
+pub func:lz4_frame_enc_init = Lz4FrameEncState() never fails {
+    pass Lz4FrameEncState{
+        phase: Lz4EncPhase.Header, last_err: CmpStatus.Ok, block_have: 0i64,
+        stage_pos: 0i64, stage_len: 0i64, ending: false, content_hash: raw xxh32_init(0u32)
+    };
+};
+
+// Sans-I/O streaming encoder step. block_buf holds LZ4_ENC_BLOCK_BYTES and
+// stage_buf LZ4_ENC_STAGE_BYTES, the same ones on every call of one stream.
+// SyncFlush ends the current block early. It is complete once the step returns
+// NeedsMoreInput.
+pub func:lz4_frame_enc_step = StepOutcome(Lz4FrameEncState->:st, CmpStream->:stream, CompressLimits:lim,
+                                          TickBudget->:ticks, Lz4HashTable->:ht, fixed uint8[]:src,
+                                          uint8[]:block_buf, uint8[]:stage_buf, uint8[]:dst,
+                                          FlushMode:flush) never fails {
+    CmpStatus:err = is (stream.err != CmpStatus.Ok) : stream.err : st.last_err;
+    if ((err == CmpStatus.Ok)
+        && ((block_buf.len < LZ4_ENC_BLOCK_BYTES) || (stage_buf.len < LZ4_ENC_STAGE_BYTES))) {
+        err = CmpStatus.ErrWindowLimitExceeded;
+    }
+    int64:in_pos = 0i64;
+    int64:out_pos = 0i64;
+    StepStatus:stop = StepStatus.HasMoreOutput;
+
+    // At most one block for each 256 KiB of input, and three passes for each.
+    int64:max_passes = src.len / 65536i64 + 16i64;
+    int64:passes = 0i64;
+    fsm: while ((passes < max_passes) && (err == CmpStatus.Ok)) decreases (max_passes - passes) {
+        passes = passes + 1i64;
+        pick (st.phase) {
+            (Lz4EncPhase.Header) {
+                st.stage_len = raw write_frame_header(stage_buf, 5i64, 0i64);
+                st.stage_pos = 0i64;
+                st.phase = Lz4EncPhase.Drain;
+            },
+
+            (Lz4EncPhase.Fill) {
+                int64:n = raw lesser(LZ4_ENC_BLOCK_BYTES - st.block_have, src.len - in_pos);
+                err = raw cmp_advance(stream, lim, ticks, n, 0i64, 0i64);
+                if (err != CmpStatus.Ok) { break fsm; }
+                discard(raw transfer(block_buf, st.block_have, src, in_pos, n));
+                drop xxh32_update(@st.content_hash, src[in_pos...(in_pos + n)]);
+                in_pos = in_pos + n;
+                st.block_have = st.block_have + n;
+
+                bool:full = (st.block_have == LZ4_ENC_BLOCK_BYTES);
+                if ((!full) && ((flush == FlushMode.NoFlush)
+                                || ((flush == FlushMode.SyncFlush) && (st.block_have == 0i64)))) {
+                    stop = StepStatus.NeedsMoreInput;
+                    break fsm;
+                }
+                st.stage_pos = 0i64;
+                st.stage_len = 0i64;
+                if (st.block_have > 0i64) {
+                    st.stage_len = raw write_frame_block(ht, block_buf[0i64...st.block_have], stage_buf, 0i64);
+                }
+                if ((flush == FlushMode.Finish) && (in_pos == src.len)) {
+                    st.stage_len = raw write_frame_footer(stage_buf, st.stage_len, raw xxh32_digest(@st.content_hash));
+                    st.ending = true;
+                }
+                st.block_have = 0i64;
+                st.phase = Lz4EncPhase.Drain;
+            },
+
+            (Lz4EncPhase.Drain) {
+                int64:n = raw lesser(st.stage_len - st.stage_pos, dst.len - out_pos);
+                err = raw cmp_advance(stream, lim, ticks, 0i64, n, 0i64);
+                if (err != CmpStatus.Ok) { break fsm; }
+                discard(raw transfer(dst, out_pos, stage_buf, st.stage_pos, n));
+                out_pos = out_pos + n;
+                st.stage_pos = st.stage_pos + n;
+                if (st.stage_pos < st.stage_len) { break fsm; }
+                st.phase = is (st.ending) : Lz4EncPhase.Done : Lz4EncPhase.Fill;
+            },
+
+            (*) {
+                stop = StepStatus.StreamDone;
+                break fsm;
+            }
+        }
+    }
+    if (err != CmpStatus.Ok) {
+        st.phase = Lz4EncPhase.Failed;
+        st.last_err = err;
+        stream.err = err;
+        stop = StepStatus.ErrFailed;
+    }
+    pass (raw frame_outcome(stream, stop, in_pos, out_pos));
 };

@@ -318,7 +318,7 @@ def bench(prefix: str, folder: Path, lz4: Lz4, count: int) -> dict[str, tuple[fl
     pages = terminal_pages(count)
     size, total = len(pages[0]), len(pages) * len(pages[0])
     file = folder / "bench"
-    rounds = max(1, 200_000_000 // total)
+    rounds = max(5, 600_000_000 // total)   # enough to outweigh loading the pages
     results = {}
 
     def timed(mode: int, rounds: int) -> float:

@@ -1,0 +1,492 @@
+mod:wp23_lz4_frame;
+
+use "../src/lz4/lz4_codec.npk".*;
+
+// Case record: 9 little-endian uint32 words (kind, flags, output cap, window
+// cap, ratio, members, ticks, sync period, input length), then the input.
+// Result record: status, error, checks held, 0, total_in, total_out, output.
+fixed int64:CASE_BYTES   = 36i64;
+fixed int64:RESULT_BYTES = 12i64;
+fixed int64:WHOLE        = 1073741824i64;
+
+func:read_u32_le = int64(fixed uint8[]:b, int64:off) never fails {
+    pass ((b[off] => int64) | ((b[off + 1i64] => int64) << 8i64)
+        | ((b[off + 2i64] => int64) << 16i64) | ((b[off + 3i64] => int64) << 24i64));
+};
+
+func:write_u32_le = NIL(uint8[]:b, int64:off, int64:v) never fails {
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        b[off + i] = ((v >> (i * 8i64)) & 255i64) =>! uint8;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:classify_err = uint8(CmpStatus:err) pure never fails {
+    if (err == CmpStatus.Ok)                         { pass 0u8; }
+    if (err == CmpStatus.ErrTruncatedInput)          { pass 1u8; }
+    if (err == CmpStatus.ErrOutputLimitExceeded)     { pass 2u8; }
+    if (err == CmpStatus.ErrInvalidLz4Offset)        { pass 3u8; }
+    if (err == CmpStatus.ErrInvalidHeader)           { pass 4u8; }
+    if (err == CmpStatus.ErrBlockSizeExceeded)       { pass 5u8; }
+    if (err == CmpStatus.ErrContentSizeMismatch)     { pass 6u8; }
+    if (err == CmpStatus.ErrChecksumMismatch)        { pass 7u8; }
+    if (err == CmpStatus.ErrDictionaryRequired)      { pass 8u8; }
+    if (err == CmpStatus.ErrMemberLimitExceeded)     { pass 9u8; }
+    if (err == CmpStatus.ErrWindowLimitExceeded)     { pass 10u8; }
+    if (err == CmpStatus.ErrTickBudgetExceeded)      { pass 11u8; }
+    if (err == CmpStatus.ErrCompressionBombDetected) { pass 12u8; }
+    if (err == CmpStatus.ErrInvalidFlush)            { pass 13u8; }
+    pass 99u8;
+};
+
+func:lesser_of = int64(int64:a, int64:b) pure never fails {
+    pass (is (a < b) : a : b);
+};
+
+func:same_bytes = bool(fixed uint8[]:a, fixed uint8[]:b) never fails {
+    if (a.len != b.len) { pass false; }
+    int64:i = 0i64;
+    while (i < a.len) decreases (a.len - i) {
+        if (a[i] != b[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:make_limits = CompressLimits(int64:max_out, int64:max_win, int64:ratio, int64:members,
+                                  int64:ticks) pure never fails {
+    pass CompressLimits{ max_output_bytes: max_out, max_window_bytes: max_win, max_expansion_ratio: ratio,
+                         max_members: members, max_header_bytes: 0i64, max_ticks: ticks };
+};
+
+func:fresh_stream = CmpStream(int32:level) pure never fails {
+    pass CmpStream{ id: StreamId{ i: 1i64 }, active: true, kind: CodecKind.Lz4Frame, level: level, dict: NO_DICT,
+                    err: CmpStatus.Ok, total_in: 0i64, total_out: 0i64, window_used: 0i64 };
+};
+
+func:ended = bool(StepOutcome:r, StepStatus:status, CmpStatus:err, int64:n_in, int64:n_out) pure never fails {
+    pass ((r.status == status) && (r.err == err) && (r.total_in == n_in) && (r.total_out == n_out));
+};
+
+// NIKOS entry point: a linked frame with every header field, whole, in pieces
+// and in one shot, the errors around it, and the one-shot encoder.
+pub func:nikos_proof_harness = int32() never fails {
+    // "abcd" stored, then "e", a match of 8 at distance 5 and "vwxyz".
+    uint8[53]:frame = [
+        4u8, 34u8, 77u8, 24u8, 92u8, 64u8, 18u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 179u8,
+        4u8, 0u8, 0u8, 128u8, 97u8, 98u8, 99u8, 100u8, 5u8, 55u8, 100u8, 163u8,
+        10u8, 0u8, 0u8, 0u8, 20u8, 101u8, 5u8, 0u8, 80u8, 118u8, 119u8, 120u8, 121u8, 122u8, 243u8, 2u8, 172u8, 42u8,
+        0u8, 0u8, 0u8, 0u8, 1u8, 246u8, 245u8, 30u8
+    ];
+    fixed uint8[18]:text = [
+        97u8, 98u8, 99u8, 100u8, 101u8, 97u8, 98u8, 99u8, 100u8, 101u8, 97u8, 98u8, 99u8,
+        118u8, 119u8, 120u8, 121u8, 122u8
+    ];
+    uint8[32]:out = [];
+    CompressLimits:lim = raw make_limits(32i64, 65536i64, 0i64, 2i64, 0i64);
+    StepOutcome:r = raw lz4_frame_decode_all(lim, frame[0i64...53i64], out[0i64...18i64]);
+    if ((!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 53i64, 18i64)))
+        || (!(raw same_bytes(out[0i64...18i64], text[0i64...18i64])))) {
+        pass 1i32;
+    }
+    r = raw lz4_frame_decode_all(lim, frame[0i64...53i64], out[0i64...17i64]);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrOutputLimitExceeded, 15i64, 0i64))) { pass 2i32; }
+    r = raw lz4_frame_decode_all(lim, frame[0i64...52i64], out[0i64...32i64]);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrTruncatedInput, 52i64, 18i64))) { pass 3i32; }
+
+    // The first call ends inside the match, so the second reads the ring.
+    buffer:window = buffer_new(LZ4_DEC_WINDOW_BYTES);
+    Lz4FrameDecState:st = raw lz4_frame_dec_init();
+    CmpStream:cs = raw fresh_stream(-1i32);
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    r = raw lz4_frame_dec_step(@st, @cs, lim, @tb, frame[0i64...40i64], window[0i64...LZ4_DEC_WINDOW_BYTES],
+                               out[0i64...7i64], FlushMode.NoFlush);
+    if (!(raw ended(r, StepStatus.HasMoreOutput, CmpStatus.Ok, 35i64, 7i64))) { pass 4i32; }
+    r = raw lz4_frame_dec_step(@st, @cs, lim, @tb, frame[35i64...53i64], window[0i64...LZ4_DEC_WINDOW_BYTES],
+                               out[7i64...32i64], FlushMode.Finish);
+    if ((!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 53i64, 18i64)))
+        || (!(raw same_bytes(out[0i64...18i64], text[0i64...18i64])))) {
+        pass 5i32;
+    }
+
+    // The same blocks declared independent: the match reaches out of its block.
+    frame[4i64] = 124u8;
+    frame[14i64] = 206u8;
+    r = raw lz4_frame_decode_all(lim, frame[0i64...53i64], out[0i64...32i64]);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrInvalidLz4Offset, 35i64, 5i64))) { pass 6i32; }
+    // A wrong block checksum, then a wrong descriptor checksum.
+    frame[23i64] = 6u8;
+    r = raw lz4_frame_decode_all(lim, frame[0i64...53i64], out[0i64...32i64]);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrChecksumMismatch, 27i64, 4i64))) { pass 7i32; }
+    frame[14i64] = 205u8;
+    r = raw lz4_frame_decode_all(lim, frame[0i64...53i64], out[0i64...32i64]);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrChecksumMismatch, 15i64, 0i64))) { pass 8i32; }
+
+    // 60 bytes with period 5, into exactly the room they need.
+    uint8[60]:src = [];
+    uint8[60]:back = [];
+    uint8[64]:packed = [];
+    int64:i = 0i64;
+    while (i < 60i64) decreases (60i64 - i) {
+        src[i] = (i % 5i64) =>! uint8;
+        i = i + 1i64;
+    }
+    lim = raw make_limits(64i64, 0i64, 0i64, 1i64, 0i64);
+    Lz4HashTable:ht = raw lz4_hash_table();
+    if (((raw lz4_frame_encode_bound(60i64)) != 87i64) || ((raw lz4_frame_encode_bound(-1i64)) != 0i64)) { pass 9i32; }
+    r = raw lz4_frame_encode_all(lim, @ht, src[0i64...60i64], packed[0i64...42i64]);
+    if (!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 60i64, 42i64))) { pass 10i32; }
+    r = raw lz4_frame_decode_all(lim, packed[0i64...42i64], back[0i64...60i64]);
+    if ((!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 42i64, 60i64)))
+        || (!(raw same_bytes(src[0i64...60i64], back[0i64...60i64])))) {
+        pass 11i32;
+    }
+    r = raw lz4_frame_encode_all(lim, @ht, src[0i64...60i64], packed[0i64...41i64]);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrOutputLimitExceeded, 60i64, 34i64))) { pass 12i32; }
+
+    // The streaming encoder: SyncFlush ends a block, Finish the frame.
+    buffer:block = buffer_new(LZ4_ENC_BLOCK_BYTES);
+    buffer:stage = buffer_new(LZ4_ENC_STAGE_BYTES);
+    Lz4FrameEncState:es = raw lz4_frame_enc_init();
+    cs = raw fresh_stream(0i32);
+    r = raw lz4_frame_enc_step(@es, @cs, lim, @tb, @ht, src[0i64...3i64], block[0i64...LZ4_ENC_BLOCK_BYTES],
+                               stage[0i64...LZ4_ENC_STAGE_BYTES], packed[0i64...64i64], FlushMode.SyncFlush);
+    if (!(raw ended(r, StepStatus.NeedsMoreInput, CmpStatus.Ok, 3i64, 14i64))) { pass 13i32; }
+    r = raw lz4_frame_enc_step(@es, @cs, lim, @tb, @ht, src[3i64...4i64], block[0i64...LZ4_ENC_BLOCK_BYTES],
+                               stage[0i64...LZ4_ENC_STAGE_BYTES], packed[14i64...64i64], FlushMode.Finish);
+    if (!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 4i64, 27i64))) { pass 14i32; }
+    r = raw lz4_frame_decode_all(lim, packed[0i64...27i64], back[0i64...60i64]);
+    if ((!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 27i64, 4i64))) || (back[3i64] != 3u8)) { pass 15i32; }
+    pass 0i32;
+};
+
+// Calls that a batch case cannot express.
+func:self_unit_tests = int32() never fails {
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { pass rc; }
+
+    // Two frames: "AAAA", stored, and one that matches 4 bytes back at once.
+    uint8[46]:pair = [
+        4u8, 34u8, 77u8, 24u8, 64u8, 64u8, 192u8, 4u8, 0u8, 0u8, 128u8, 65u8, 65u8, 65u8, 65u8, 0u8, 0u8, 0u8, 0u8,
+        4u8, 34u8, 77u8, 24u8, 64u8, 64u8, 192u8, 9u8, 0u8, 0u8, 0u8, 0u8, 4u8, 0u8, 80u8, 1u8, 2u8, 3u8, 4u8, 5u8,
+        0u8, 0u8, 0u8, 0u8, 9u8, 9u8, 9u8
+    ];
+    buffer:window = buffer_new(LZ4_DEC_WINDOW_BYTES);
+    uint8[32]:out = [];
+    CompressLimits:lim = raw make_limits(32i64, 0i64, 0i64, 9i64, 0i64);
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    Lz4FrameDecState:st = raw lz4_frame_dec_init();
+    CmpStream:cs = raw fresh_stream(-1i32);
+    uint8[]:w = window[0i64...LZ4_DEC_WINDOW_BYTES];
+    StepOutcome:r = raw lz4_frame_dec_step(@st, @cs, lim, @tb, pair[0i64...17i64], w, out[0i64...32i64], FlushMode.NoFlush);
+    if ((!(raw ended(r, StepStatus.NeedsMoreInput, CmpStatus.Ok, 17i64, 4i64)))
+        || (cs.window_used != 4i64) || (window[3i64] != 65u8)) {
+        pass 20i32;
+    }
+    // The next frame starts with an empty history and a zeroed window.
+    r = raw lz4_frame_dec_step(@st, @cs, lim, @tb, pair[17i64...46i64], w, out[4i64...32i64], FlushMode.Finish);
+    if ((!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrInvalidLz4Offset, 33i64, 4i64)))
+        || (cs.window_used != 0i64) || (window[3i64] != 0u8)) {
+        pass 21i32;
+    }
+    // Reset keeps the ring, and clears what the previous stream left in it.
+    drop lz4_frame_dec_reset(@st, w);
+    cs = raw fresh_stream(-1i32);
+    r = raw lz4_frame_dec_step(@st, @cs, lim, @tb, pair[0i64...14i64], w, out[0i64...32i64], FlushMode.NoFlush);
+    if ((r.total_out != 3i64) || (window[2i64] != 65u8)) { pass 22i32; }
+    drop lz4_frame_dec_reset(@st, w);
+    if (window[2i64] != 0u8) { pass 23i32; }
+    // After the last frame, bytes that start no frame stay unread.
+    cs = raw fresh_stream(-1i32);
+    r = raw lz4_frame_dec_step(@st, @cs, lim, @tb, pair[0i64...19i64], w, out[0i64...32i64], FlushMode.NoFlush);
+    if (r.status != StepStatus.NeedsMoreInput) { pass 24i32; }
+    r = raw lz4_frame_dec_step(@st, @cs, lim, @tb, pair[43i64...46i64], w, out[0i64...32i64], FlushMode.NoFlush);
+    if ((!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 19i64, 4i64))) || (r.bytes_read != 0i64)) { pass 25i32; }
+
+    // A window that is too short or above the cap, and SyncFlush.
+    st = raw lz4_frame_dec_init();
+    cs = raw fresh_stream(-1i32);
+    r = raw lz4_frame_dec_step(@st, @cs, lim, @tb, pair[0i64...19i64], w[0i64...65535i64], out[0i64...32i64], FlushMode.Finish);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrWindowLimitExceeded, 0i64, 0i64))) { pass 26i32; }
+    // Also on a later call, when a match would read the ring.
+    st = raw lz4_frame_dec_init();
+    cs = raw fresh_stream(-1i32);
+    r = raw lz4_frame_dec_step(@st, @cs, lim, @tb, pair[0i64...17i64], w, out[0i64...32i64], FlushMode.NoFlush);
+    r = raw lz4_frame_dec_step(@st, @cs, lim, @tb, pair[17i64...19i64], w[0i64...9i64], out[4i64...32i64], FlushMode.Finish);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrWindowLimitExceeded, 17i64, 4i64))) { pass 30i32; }
+    st = raw lz4_frame_dec_init();
+    cs = raw fresh_stream(-1i32);
+    r = raw lz4_frame_dec_step(@st, @cs, lim, @tb, pair[0i64...19i64], w, out[0i64...32i64], FlushMode.SyncFlush);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrInvalidFlush, 0i64, 0i64))) { pass 27i32; }
+
+    // Encoder buffers that are too short are refused, and the refusal stays.
+    Lz4HashTable:ht = raw lz4_hash_table();
+    buffer:block = buffer_new(LZ4_ENC_BLOCK_BYTES);
+    buffer:stage = buffer_new(LZ4_ENC_STAGE_BYTES);
+    Lz4FrameEncState:es = raw lz4_frame_enc_init();
+    cs = raw fresh_stream(0i32);
+    r = raw lz4_frame_enc_step(@es, @cs, lim, @tb, @ht, pair[0i64...9i64], block[0i64...LZ4_ENC_BLOCK_BYTES],
+                               stage[0i64...(LZ4_ENC_STAGE_BYTES - 1i64)], out[0i64...32i64], FlushMode.Finish);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrWindowLimitExceeded, 0i64, 0i64))) { pass 28i32; }
+    r = raw lz4_frame_enc_step(@es, @cs, lim, @tb, @ht, pair[0i64...9i64], block[0i64...LZ4_ENC_BLOCK_BYTES],
+                               stage[0i64...LZ4_ENC_STAGE_BYTES], out[0i64...32i64], FlushMode.Finish);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrWindowLimitExceeded, 0i64, 0i64))) { pass 29i32; }
+    pass 0i32;
+};
+
+#[derive(Copy)]
+struct:Run = { StepStatus:status; CmpStatus:err; int64:total_in; int64:total_out; bool:ok; };
+
+func:run_of = Run(StepOutcome:r, bool:ok) pure never fails {
+    pass Run{ status: r.status, err: r.err, total_in: r.total_in, total_out: r.total_out, ok: ok };
+};
+
+// Drive the decoder in fixed chunks. `ok` says that every call kept the rules
+// for counts, progress, the window mark and sticky errors.
+func:decode_chunked = Run(CompressLimits:lim, fixed uint8[]:src, uint8[]:window, uint8[]:dst,
+                          int64:in_chunk, int64:out_chunk, bool:finish) never fails {
+    Lz4FrameDecState:st = raw lz4_frame_dec_init();
+    CmpStream:cs = raw fresh_stream(-1i32);
+    int64:in_off = 0i64;
+    int64:out_off = 0i64;
+    bool:ok = true;
+    int64:max_steps = (src.len + dst.len) * 2i64 + 64i64;
+    int64:steps = 0i64;
+    while (steps < max_steps) decreases (max_steps - steps) {
+        steps = steps + 1i64;
+        TickBudget:tb = raw cmp_tick_budget(lim);
+        int64:take_in = raw lesser_of(src.len - in_off, in_chunk);
+        int64:take_out = raw lesser_of(dst.len - out_off, out_chunk);
+        bool:eof = (in_off + take_in == src.len);
+        StepOutcome:r = raw lz4_frame_dec_step(
+            @st, @cs, lim, @tb, src[in_off...(in_off + take_in)], window, dst[out_off...(out_off + take_out)],
+            is (finish && eof) : FlushMode.Finish : FlushMode.NoFlush);
+        in_off = in_off + r.bytes_read;
+        out_off = out_off + r.bytes_written;
+        bool:stuck = ((r.bytes_read == 0i64) && (r.bytes_written == 0i64));
+        if ((r.total_out != out_off) || (r.total_in > in_off) || (cs.window_used > LZ4_DEC_WINDOW_BYTES)) { ok = false; }
+        if (r.status == StepStatus.ErrFailed) {
+            StepOutcome:again = raw lz4_frame_dec_step(@st, @cs, lim, @tb, src, window, dst, FlushMode.NoFlush);
+            if ((again.status != StepStatus.ErrFailed) || (again.err != r.err)
+                || (again.bytes_read != 0i64) || (again.bytes_written != 0i64)) {
+                ok = false;
+            }
+            pass (raw run_of(r, ok));
+        }
+        if ((r.status == StepStatus.StreamDone) || ((r.status == StepStatus.NeedsMoreInput) && eof)
+            || ((r.status == StepStatus.HasMoreOutput) && (out_off == dst.len) && stuck)) {
+            // Finish must never end in NeedsMoreInput.
+            pass (raw run_of(r, ok && (!(finish && (r.status == StepStatus.NeedsMoreInput)))));
+        }
+        if (stuck) { break; }
+    }
+    pass Run{ status: StepStatus.ErrFailed, err: CmpStatus.ErrInvalidStream, total_in: in_off, total_out: out_off, ok: false };
+};
+
+// Drive the encoder in fixed chunks, with a SyncFlush after every `sync` bytes.
+func:encode_chunked = Run(CompressLimits:lim, Lz4HashTable->:ht, fixed uint8[]:src, uint8[]:block, uint8[]:stage,
+                          uint8[]:dst, int64:in_chunk, int64:out_chunk, int64:sync) never fails {
+    Lz4FrameEncState:st = raw lz4_frame_enc_init();
+    CmpStream:cs = raw fresh_stream(0i32);
+    int64:in_off = 0i64;
+    int64:out_off = 0i64;
+    int64:goal = is (sync > 0i64) : (raw lesser_of(sync, src.len)) : src.len;
+    int64:max_steps = (src.len + dst.len) * 2i64 + 64i64;
+    int64:steps = 0i64;
+    while (steps < max_steps) decreases (max_steps - steps) {
+        steps = steps + 1i64;
+        TickBudget:tb = raw cmp_tick_budget(lim);
+        int64:take_in = raw lesser_of(goal - in_off, in_chunk);
+        int64:take_out = raw lesser_of(dst.len - out_off, out_chunk);
+        bool:at_goal = (in_off + take_in == goal);
+        bool:last = (at_goal && (goal == src.len));
+        StepOutcome:r = raw lz4_frame_enc_step(
+            @st, @cs, lim, @tb, ht, src[in_off...(in_off + take_in)], block, stage, dst[out_off...(out_off + take_out)],
+            is (last) : FlushMode.Finish : (is (at_goal) : FlushMode.SyncFlush : FlushMode.NoFlush));
+        in_off = in_off + r.bytes_read;
+        out_off = out_off + r.bytes_written;
+        bool:ok = ((r.total_in == in_off) && (r.total_out == out_off));
+        if ((r.status == StepStatus.StreamDone) || (r.status == StepStatus.ErrFailed)) { pass (raw run_of(r, ok)); }
+        if ((!ok) || ((r.bytes_read == 0i64) && (r.bytes_written == 0i64) && (!at_goal))) { pass (raw run_of(r, false)); }
+        if ((r.status == StepStatus.NeedsMoreInput) && (in_off == goal)) {
+            if (last) { pass (raw run_of(r, false)); }
+            goal = raw lesser_of(goal + sync, src.len);
+        }
+    }
+    pass Run{ status: StepStatus.ErrFailed, err: CmpStatus.ErrInvalidStream, total_in: in_off, total_out: out_off, ok: false };
+};
+
+// The same status, error, counts and bytes, also after a failure.
+func:same_run = bool(Run:a, fixed uint8[]:da, Run:b, fixed uint8[]:db) never fails {
+    if ((a.status != b.status) || (a.err != b.err) || (!b.ok)) { pass false; }
+    if ((a.total_in != b.total_in) || (a.total_out != b.total_out)) { pass false; }
+    pass (raw same_bytes(da[0i64...a.total_out], db[0i64...a.total_out]));
+};
+
+// Empty when the file cannot be read; every caller needs at least a header.
+func:load_file = buffer(cstring:path) never fails {
+    Result<string>:rd = read_file(path);
+    if (rd.is_error) { pass buffer_new(0i64); }
+    int64:n = rd.value.len;
+    buffer:b = buffer_new(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        b[i] = rd.value.ptr[i];
+        i = i + 1i64;
+    }
+    pass b;
+};
+
+func:run_cases = int32(cstring:in_path, cstring:out_path) never fails {
+    buffer:file = raw load_file(in_path);
+    if (file.len < 4i64) { pass 80i32; }
+    fixed uint8[]:blob = file[0i64...file.len];
+    int64:count = raw read_u32_le(blob, 0i64);
+    int64:at = 4i64;
+    int64:total = 0i64;
+    int64:largest = 1i64;
+    int64:c = 0i64;
+    while (c < count) decreases (count - c) {
+        int64:cap = raw read_u32_le(blob, at + 8i64);
+        total = total + RESULT_BYTES + cap;
+        if (cap > largest) { largest = cap; }
+        at = at + CASE_BYTES + (raw read_u32_le(blob, at + 32i64));
+        c = c + 1i64;
+    }
+    if (at != blob.len) { pass 81i32; }
+
+    buffer:results = buffer_new(total);
+    buffer:other = buffer_new(largest);
+    buffer:window = buffer_new(LZ4_DEC_WINDOW_BYTES);
+    buffer:block = buffer_new(LZ4_ENC_BLOCK_BYTES);
+    buffer:stage = buffer_new(LZ4_ENC_STAGE_BYTES);
+    Lz4HashTable:ht = raw lz4_hash_table();
+    fixed int64[5]:ins = [1i64, 7i64, 4096i64, 65536i64, 333i64];
+    fixed int64[5]:outs = [1i64, 5i64, 1000i64, 65536i64, WHOLE];
+    int64:w = 0i64;
+    at = 4i64;
+    c = 0i64;
+    while (c < count) decreases (count - c) {
+        int64:kind = raw read_u32_le(blob, at);
+        int64:flags = raw read_u32_le(blob, at + 4i64);
+        int64:cap = raw read_u32_le(blob, at + 8i64);
+        CompressLimits:lim = raw make_limits(cap, raw read_u32_le(blob, at + 12i64), raw read_u32_le(blob, at + 16i64),
+                                             raw read_u32_le(blob, at + 20i64), raw read_u32_le(blob, at + 24i64));
+        int64:sync = raw read_u32_le(blob, at + 28i64);
+        int64:n = raw read_u32_le(blob, at + 32i64);
+        int64:data = at + CASE_BYTES;
+        fixed uint8[]:src = blob[data...(data + n)];
+        int64:body = w + RESULT_BYTES;
+        bool:finish = ((flags & 1i64) != 0i64);
+        uint8[]:win = window[0i64...LZ4_DEC_WINDOW_BYTES];
+        uint8[]:d1 = other[0i64...cap];
+        uint8:held = 1u8;
+
+        Run:r = Run{ status: StepStatus.ErrFailed, err: CmpStatus.Ok, total_in: 0i64, total_out: 0i64, ok: false };
+        if (kind == 0i64) {
+            r = raw decode_chunked(lim, src, win, results[body...(body + cap)], WHOLE, WHOLE, finish);
+        } else if (kind == 1i64) {
+            StepOutcome:e = raw lz4_frame_encode_all(lim, @ht, src, results[body...(body + cap)]);
+            r = raw run_of(e, (e.bytes_read == e.total_in) && (e.bytes_written == e.total_out));
+        } else {
+            r = raw encode_chunked(lim, @ht, src, block[0i64...LZ4_ENC_BLOCK_BYTES], stage[0i64...LZ4_ENC_STAGE_BYTES],
+                                   results[body...(body + cap)], WHOLE, WHOLE, sync);
+        }
+        if (!r.ok) { held = 0u8; }
+
+        // Chunk shapes 1/1, 7/5, 4096/1000, 65536/65536 and 333/all, then one
+        // shot. Only the last shape runs out of input inside a block.
+        int64:m = 0i64;
+        while (m < 5i64) decreases (5i64 - m) {
+            if ((flags & (2i64 << m)) != 0i64) {
+                Run:o = is (kind == 0i64)
+                    : (raw decode_chunked(lim, src, win, d1, ins[m], outs[m], finish))
+                    : (raw encode_chunked(lim, @ht, src, block[0i64...LZ4_ENC_BLOCK_BYTES],
+                                          stage[0i64...LZ4_ENC_STAGE_BYTES], d1, ins[m], outs[m], sync));
+                if (!(raw same_run(r, results[body...(body + cap)], o, d1))) { held = (2i64 + m) =>! uint8; }
+            }
+            m = m + 1i64;
+        }
+        if ((flags & 64i64) != 0i64) {
+            StepOutcome:e = raw lz4_frame_decode_all(lim, src, d1);
+            Run:o = raw run_of(e, (e.bytes_read == e.total_in) && (e.bytes_written == e.total_out));
+            if (!(raw same_run(r, results[body...(body + cap)], o, d1))) { held = 7u8; }
+        }
+
+        results[w] = is (r.status == StepStatus.StreamDone) : 0u8
+            : (is (r.status == StepStatus.ErrFailed) : 1u8 : (is (r.status == StepStatus.NeedsMoreInput) : 2u8 : 3u8));
+        results[w + 1i64] = raw classify_err(r.err);
+        results[w + 2i64] = held;
+        drop write_u32_le(results[0i64...total], w + 4i64, r.total_in);
+        drop write_u32_le(results[0i64...total], w + 8i64, r.total_out);
+        w = body + r.total_out;
+        at = data + n;
+        c = c + 1i64;
+    }
+    uint8[]:view = results[0i64...w];
+    Result<NIL>:wr = write_file(out_path, string_from_bytes(view.ptr, view.len));
+    if (wr.is_error) { pass 82i32; }
+    pass 0i32;
+};
+
+// The file: 0 encode / 1 decode / 2 decode in 64 KiB steps, rounds, decoded
+// length, then the input. The driver takes the difference of two round counts.
+func:run_bench = int32(cstring:path) never fails {
+    buffer:file = raw load_file(path);
+    if (file.len < 12i64) { pass 83i32; }
+    fixed uint8[]:blob = file[0i64...file.len];
+    int64:mode = raw read_u32_le(blob, 0i64);
+    int64:rounds = raw read_u32_le(blob, 4i64);
+    int64:size = raw read_u32_le(blob, 8i64);
+    fixed uint8[]:src = blob[12i64...blob.len];
+    CompressLimits:lim = raw make_limits(WHOLE, 0i64, 0i64, 1i64, 0i64);
+    int64:room = is (mode == 0i64) : (raw lz4_frame_encode_bound(src.len)) : size;
+    buffer:out = buffer_new(room);
+    buffer:window = buffer_new(LZ4_DEC_WINDOW_BYTES);
+    Lz4HashTable:ht = raw lz4_hash_table();
+    int64:round = 0i64;
+    while (round < rounds) decreases (rounds - round) {
+        if (mode == 2i64) {
+            Run:r = raw decode_chunked(lim, src, window[0i64...LZ4_DEC_WINDOW_BYTES], out[0i64...room], 65536i64, 65536i64, true);
+            if ((r.status != StepStatus.StreamDone) || (r.total_out != size)) { pass 84i32; }
+        } else {
+            StepOutcome:r = is (mode == 0i64)
+                : (raw lz4_frame_encode_all(lim, @ht, src, out[0i64...room]))
+                : (raw lz4_frame_decode_all(lim, src, out[0i64...room]));
+            if ((r.status != StepStatus.StreamDone) || ((mode == 1i64) && (r.total_out != size))) { pass 85i32; }
+        }
+        round = round + 1i64;
+    }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:rc = raw self_unit_tests();
+    if (rc != 0i32) { exit rc; }
+    if (argv.len == 2i64) { exit (raw run_bench(argv[1i64])); }
+    if (argv.len == 3i64) { exit (raw run_cases(argv[1i64], argv[2i64])); }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

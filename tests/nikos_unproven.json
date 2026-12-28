@@ -217,5 +217,28 @@
       "npk.prelude.list_push<uint16>": 1,
       "npk_ralloc": 1
     }
+  },
+  "wp23_lz4_frame": {
+    "domains": [
+      "interval"
+    ],
+    "unproven": {
+      "npk.lz4_codec.clear_table": 1,
+      "npk.lz4_codec.common_length": 2,
+      "npk.lz4_codec.decode_sequences": 5,
+      "npk.lz4_codec.encode_block": 6,
+      "npk.lz4_codec.frame_dec_core": 1,
+      "npk.lz4_codec.read_length": 1,
+      "npk.lz4_codec.table_get": 3,
+      "npk.lz4_codec.table_put": 3,
+      "npk.lz4_codec.write_length": 2,
+      "npk.prelude.list_push<uint16>": 1,
+      "npk.ring_window.contiguous_copy_match": 1,
+      "npk.ring_window.transfer": 2,
+      "npk.xxhash.read_le32": 4,
+      "npk.xxhash.xxh32_finalize": 1,
+      "npk.xxhash.xxh32_update": 3,
+      "npk_ralloc": 1
+    }
   }
 }
