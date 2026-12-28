@@ -1,0 +1,1469 @@
+mod:fse_huf;
+
+pub use "../contracts/errors.npk".*;
+pub use "../session/bit_io.npk".*;
+
+// RFC 8878 §3.1.1.3 & §4 frozen FSE and HUF bounds (`AT-CMP-15`).
+pub fixed int64:ZSTD_FSE_MIN_LOG        = 5i64;
+pub fixed int64:ZSTD_LL_MAX_LOG         = 9i64;    // <= 512 states
+pub fixed int64:ZSTD_OF_MAX_LOG         = 8i64;    // <= 256 states
+pub fixed int64:ZSTD_ML_MAX_LOG         = 9i64;    // <= 512 states
+pub fixed int64:ZSTD_HUF_WEIGHT_MAX_LOG = 6i64;    // <= 64 states
+pub fixed int64:ZSTD_FSE_MAX_TABLE_SIZE = 512i64;  // 1 << 9
+
+pub fixed int64:ZSTD_LL_DEFAULT_LOG     = 6i64;
+pub fixed int64:ZSTD_OF_DEFAULT_LOG     = 5i64;
+pub fixed int64:ZSTD_ML_DEFAULT_LOG     = 6i64;
+
+pub fixed int64:ZSTD_LL_MAX_SYM         = 35i64;   // 36 symbols (0..35)
+pub fixed int64:ZSTD_OF_MAX_SYM         = 31i64;   // up to 32 symbols (0..31; predefined 0..28)
+pub fixed int64:ZSTD_OF_DEFAULT_MAX_SYM = 28i64;
+pub fixed int64:ZSTD_ML_MAX_SYM         = 52i64;   // 53 symbols (0..52)
+pub fixed int64:ZSTD_HUF_WEIGHT_MAX_SYM = 12i64;   // weights > 11 rejected at tree build
+pub fixed int64:ZSTD_FSE_MAX_SYMS       = 53i64;
+
+pub fixed int64:ZSTD_HUF_MAX_BITS       = 11i64;
+pub fixed int64:ZSTD_HUF_TABLE_SIZE     = 2048i64; // 1 << 11
+pub fixed int64:ZSTD_HUF_MAX_SYMS       = 256i64;
+pub fixed int64:ZSTD_MAX_BLOCK_SIZE     = 131072i64;
+
+// RFC 8878 §3.1.1.3.2.2 Predefined FSE distributions.
+pub fixed int16[36]:ZSTD_LL_DEFAULT_NORM = [
+    4i16, 3i16, 2i16, 2i16, 2i16, 2i16, 2i16, 2i16, 2i16, 2i16, 2i16, 2i16,
+    2i16, 1i16, 1i16, 1i16, 2i16, 2i16, 2i16, 2i16, 2i16, 2i16, 2i16, 2i16,
+    2i16, 3i16, 2i16, 1i16, 1i16, 1i16, 1i16, 1i16, -1i16, -1i16, -1i16, -1i16
+];
+
+pub fixed int16[53]:ZSTD_ML_DEFAULT_NORM = [
+    1i16, 4i16, 3i16, 2i16, 2i16, 2i16, 2i16, 2i16, 2i16, 1i16, 1i16, 1i16,
+    1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16,
+    1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16,
+    1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, -1i16, -1i16,
+    -1i16, -1i16, -1i16, -1i16, -1i16
+];
+
+pub fixed int16[29]:ZSTD_OF_DEFAULT_NORM = [
+    1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 2i16, 2i16, 2i16, 1i16, 1i16, 1i16,
+    1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16, 1i16,
+    -1i16, -1i16, -1i16, -1i16, -1i16
+];
+
+// RFC 8878 §3.1.1.3.2.1 Literals_Length_Code (0..35) baselines and extra bits.
+pub fixed uint32[36]:ZSTD_LL_BASE = [
+    0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32,
+    12u32, 13u32, 14u32, 15u32, 16u32, 18u32, 20u32, 22u32, 24u32, 28u32, 32u32, 40u32,
+    48u32, 64u32, 128u32, 256u32, 512u32, 1024u32, 2048u32, 4096u32, 8192u32, 16384u32, 32768u32, 65536u32
+];
+
+pub fixed uint8[36]:ZSTD_LL_EXTRA = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8,
+    4u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8
+];
+
+// RFC 8878 §3.1.1.3.2.1 Match_Length_Code (0..52) baselines and extra bits.
+pub fixed uint32[53]:ZSTD_ML_BASE = [
+    3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32,
+    15u32, 16u32, 17u32, 18u32, 19u32, 20u32, 21u32, 22u32, 23u32, 24u32, 25u32, 26u32,
+    27u32, 28u32, 29u32, 30u32, 31u32, 32u32, 33u32, 34u32, 35u32, 37u32, 39u32, 41u32,
+    43u32, 47u32, 51u32, 59u32, 67u32, 83u32, 99u32, 131u32, 259u32, 515u32, 1027u32, 2051u32,
+    4099u32, 8195u32, 16387u32, 32771u32, 65539u32
+];
+
+pub fixed uint8[53]:ZSTD_ML_EXTRA = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8,
+    2u8, 2u8, 3u8, 3u8, 4u8, 4u8, 5u8, 7u8, 8u8, 9u8, 10u8, 11u8,
+    12u8, 13u8, 14u8, 15u8, 16u8
+];
+
+#[derive(Copy)]
+pub enum:ZstdFseKind = {
+    LitLen;
+    Offset;
+    MatchLen;
+    HufWeight;
+};
+
+#[derive(Copy)]
+pub struct:FseDecodeEntry = {
+    uint16:new_state_base;
+    uint8:symbol;
+    uint8:nb_bits;
+    uint32:seq_base;
+    uint8:seq_extra;
+};
+
+#[derive(Copy)]
+pub struct:FseHeaderMeta = {
+    CmpStatus:status;
+    int64:accuracy_log;
+    int64:max_symbol;
+    int64:bytes_read;
+};
+
+#[derive(Copy)]
+pub struct:FseSymTransform = {
+    int64:delta_nb_bits;
+    int64:delta_find_state;
+};
+
+#[derive(Copy)]
+pub struct:HufTableMeta = {
+    CmpStatus:status;
+    int64:max_bits;
+    int64:header_bytes;
+};
+
+pub func:fse_kind_max_log = int64(ZstdFseKind:kind) pure never fails {
+    pick (kind) {
+        (ZstdFseKind.LitLen)   { pass ZSTD_LL_MAX_LOG; },
+        (ZstdFseKind.Offset)   { pass ZSTD_OF_MAX_LOG; },
+        (ZstdFseKind.MatchLen) { pass ZSTD_ML_MAX_LOG; },
+        (*)                    { pass ZSTD_HUF_WEIGHT_MAX_LOG; }
+    }
+};
+
+pub func:fse_kind_max_sym = int64(ZstdFseKind:kind) pure never fails {
+    pick (kind) {
+        (ZstdFseKind.LitLen)   { pass ZSTD_LL_MAX_SYM; },
+        (ZstdFseKind.Offset)   { pass ZSTD_OF_MAX_SYM; },
+        (ZstdFseKind.MatchLen) { pass ZSTD_ML_MAX_SYM; },
+        (*)                    { pass ZSTD_HUF_WEIGHT_MAX_SYM; }
+    }
+};
+
+// `floor(log2(x))` for `x >= 1` (`0` for `x <= 1`).
+func:high_bit_floor = int64(int64:x) pure never fails {
+    if (x <= 1i64) { pass 0i64; }
+    int64:b = 0i64;
+    int64:v = x;
+    while (v > 1i64) decreases v {
+        v = v >> 1i64;
+        b = b + 1i64;
+    }
+    pass b;
+};
+
+func:peek_fwd_bits = int64(fixed uint8[]:src, int64:bit_pos, int64:nb) never fails {
+    if ((nb <= 0i64) || (nb > 24i64) || (bit_pos < 0i64)) { pass 0i64; }
+    int64:byte_idx = bit_pos >> 3i64;
+    int64:bit_off = bit_pos & 7i64;
+    uint64:acc = 0u64;
+    int64:k = 0i64;
+    while ((k < 4i64) && (byte_idx + k < src.len)) decreases (4i64 - k) {
+        acc = acc | ((src[byte_idx + k] => uint64) << ((k * 8i64) =>! uint64));
+        k = k + 1i64;
+    }
+    uint64:shifted = acc >> (bit_off =>! uint64);
+    uint64:mask = (1u64 << (nb =>! uint64)) - 1u64;
+    pass ((shifted & mask) =>! int64);
+};
+
+func:make_fse_entry = FseDecodeEntry(ZstdFseKind:kind, int64:sym,
+                                     int64:nb_bits, int64:base_state) never fails {
+    uint32:sbase = 0u32;
+    uint8:sextra = 0u8;
+    pick (kind) {
+        (ZstdFseKind.LitLen) {
+            if ((sym >= 0i64) && (sym <= ZSTD_LL_MAX_SYM)) {
+                sbase = ZSTD_LL_BASE[sym];
+                sextra = ZSTD_LL_EXTRA[sym];
+            }
+        },
+        (ZstdFseKind.MatchLen) {
+            if ((sym >= 0i64) && (sym <= ZSTD_ML_MAX_SYM)) {
+                sbase = ZSTD_ML_BASE[sym];
+                sextra = ZSTD_ML_EXTRA[sym];
+            }
+        },
+        (ZstdFseKind.Offset) {
+            if ((sym >= 0i64) && (sym <= ZSTD_OF_MAX_SYM)) {
+                sbase = 1u32 << (sym =>! uint32);
+                sextra = sym =>! uint8;
+            }
+        },
+        (*) {
+            sbase = sym =>! uint32;
+            sextra = 0u8;
+        }
+    }
+    pass FseDecodeEntry{
+        new_state_base: base_state =>! uint16,
+        symbol: sym =>! uint8,
+        nb_bits: nb_bits =>! uint8,
+        seq_base: sbase,
+        seq_extra: sextra
+    };
+};
+
+// RFC 8878 §4.1.1 FSE normalized distribution header parser.
+// Enforces `5 <= accuracy_log <= max_accuracy_log`, `sym <= max_symbol_cap`, and exact sum == `1 << accuracy_log`.
+pub func:fse_read_ncount = FseHeaderMeta(fixed uint8[]:src, int64:max_symbol_cap,
+                                         int64:max_accuracy_log, int16[]:norm_out) never fails {
+    FseHeaderMeta:bad = FseHeaderMeta{
+        status: CmpStatus.ErrInvalidFseTable,
+        accuracy_log: 0i64,
+        max_symbol: -1i64,
+        bytes_read: 0i64
+    };
+    if ((src.len <= 0i64) || (max_symbol_cap < 0i64)
+        || (max_accuracy_log < ZSTD_FSE_MIN_LOG) || (max_accuracy_log > 9i64)
+        || (norm_out.len <= max_symbol_cap)) {
+        pass bad;
+    }
+
+    int64:z = 0i64;
+    while (z <= max_symbol_cap) decreases (max_symbol_cap + 1i64 - z) {
+        norm_out[z] = 0i16;
+        z = z + 1i64;
+    }
+
+    int64:total_bits = src.len * 8i64;
+    if (total_bits < 4i64) { pass bad; }
+
+    int64:acc_log = (raw peek_fwd_bits(src, 0i64, 4i64)) + ZSTD_FSE_MIN_LOG;
+    if (acc_log > max_accuracy_log) { pass bad; }
+
+    int64:bit_pos = 4i64;
+    int64:remaining = (1i64 << acc_log) + 1i64;
+    int64:threshold = 1i64 << acc_log;
+    int64:nb_bits = acc_log + 1i64;
+    int64:sym = 0i64;
+    int64:last_nonzero = -1i64;
+    bool:prev_zero = false;
+
+    while ((remaining > 1i64) && (sym <= max_symbol_cap))
+        decreases ((max_symbol_cap + 2i64 - sym) + remaining) {
+        if (prev_zero) {
+            bool:more_zeros = true;
+            while (more_zeros) decreases (total_bits + 2i64 - bit_pos) {
+                if (bit_pos + 2i64 > total_bits) { pass bad; }
+                int64:rep = raw peek_fwd_bits(src, bit_pos, 2i64);
+                bit_pos = bit_pos + 2i64;
+                sym = sym + rep;
+                if (sym > max_symbol_cap + 1i64) { pass bad; }
+                if (rep < 3i64) { more_zeros = false; }
+            }
+            if (sym > max_symbol_cap) { break; }
+        }
+
+        int64:max_small = (2i64 * threshold - 1i64) - remaining;
+        if (bit_pos + (nb_bits - 1i64) > total_bits) { pass bad; }
+        int64:low = raw peek_fwd_bits(src, bit_pos, nb_bits - 1i64);
+        int64:count = 0i64;
+        if (low < max_small) {
+            count = low;
+            bit_pos = bit_pos + (nb_bits - 1i64);
+        } else {
+            if (bit_pos + nb_bits > total_bits) { pass bad; }
+            int64:full = raw peek_fwd_bits(src, bit_pos, nb_bits);
+            bit_pos = bit_pos + nb_bits;
+            count = is (full >= threshold) : (full - max_small) : full;
+        }
+
+        int64:prob = count - 1i64;
+        int64:used_slots = is (prob == -1i64) : 1i64 : prob;
+        if (used_slots > remaining - 1i64) { pass bad; }
+        remaining = remaining - used_slots;
+
+        if ((sym >= 0i64) && (sym <= max_symbol_cap)) {
+            norm_out[sym] = prob =>! int16;
+        }
+        if (prob != 0i64) { last_nonzero = sym; }
+        sym = sym + 1i64;
+        prev_zero = (prob == 0i64);
+
+        while ((remaining < threshold) && (threshold > 1i64)) decreases threshold {
+            nb_bits = nb_bits - 1i64;
+            threshold = threshold >> 1i64;
+        }
+    }
+
+    if ((remaining != 1i64) || (bit_pos > total_bits) || (last_nonzero < 0i64)) {
+        pass bad;
+    }
+
+    int64:bytes_used = (bit_pos + 7i64) >> 3i64;
+    if ((bytes_used <= 0i64) || (bytes_used > src.len)) { pass bad; }
+
+    pass FseHeaderMeta{
+        status: CmpStatus.Ok,
+        accuracy_log: acc_log,
+        max_symbol: last_nonzero,
+        bytes_read: bytes_used
+    };
+};
+
+// RFC 8878 §4.1.1 FSE decode table builder (`table_size = 1 << accuracy_log`).
+pub func:fse_build_dtable = CmpStatus(ZstdFseKind:kind, int64:accuracy_log,
+                                      fixed int16[]:norm, FseDecodeEntry[]:dtable) never fails {
+    int64:max_log = raw fse_kind_max_log(kind);
+    int64:max_sym_cap = raw fse_kind_max_sym(kind);
+    if ((accuracy_log < ZSTD_FSE_MIN_LOG) || (accuracy_log > max_log)) {
+        pass CmpStatus.ErrInvalidFseTable;
+    }
+    int64:table_size = 1i64 << accuracy_log;
+    if ((norm.len <= 0i64) || (norm.len > max_sym_cap + 1i64) || (dtable.len < table_size)) {
+        pass CmpStatus.ErrInvalidFseTable;
+    }
+
+    FseDecodeEntry:zero_e = FseDecodeEntry{
+        new_state_base: 0u16,
+        symbol: 0u8,
+        nb_bits: 0u8,
+        seq_base: 0u32,
+        seq_extra: 0u8
+    };
+    int64:z = 0i64;
+    while (z < table_size) decreases (table_size - z) {
+        dtable[z] = zero_e;
+        z = z + 1i64;
+    }
+
+    int64[64]:next_state = [];
+    int64:high_threshold = table_size - 1i64;
+    int64:sum_abs = 0i64;
+
+    int64:s = 0i64;
+    while (s < norm.len) decreases (norm.len - s) {
+        int64:p = norm[s] => int64;
+        if (p < -1i64) { pass CmpStatus.ErrInvalidFseTable; }
+        if (p == -1i64) {
+            if (high_threshold < 0i64) { pass CmpStatus.ErrInvalidFseTable; }
+            dtable[high_threshold].symbol = s =>! uint8;
+            high_threshold = high_threshold - 1i64;
+            next_state[s] = 1i64;
+            sum_abs = sum_abs + 1i64;
+        } else if (p > 0i64) {
+            if (p > table_size - sum_abs) { pass CmpStatus.ErrInvalidFseTable; }
+            next_state[s] = p;
+            sum_abs = sum_abs + p;
+        }
+        s = s + 1i64;
+    }
+
+    if (sum_abs != table_size) { pass CmpStatus.ErrInvalidFseTable; }
+
+    int64:step = (table_size >> 1i64) + (table_size >> 3i64) + 3i64;
+    int64:mask = table_size - 1i64;
+    int64:pos = 0i64;
+
+    s = 0i64;
+    while (s < norm.len) decreases (norm.len - s) {
+        int64:p = norm[s] => int64;
+        if (p > 0i64) {
+            int64:k = 0i64;
+            while (k < p) decreases (p - k) {
+                if ((pos < 0i64) || (pos > high_threshold)) {
+                    pass CmpStatus.ErrInvalidFseTable;
+                }
+                dtable[pos].symbol = s =>! uint8;
+                pos = (pos + step) & mask;
+                int64:skip_guard = 0i64;
+                while ((pos > high_threshold) && (skip_guard < table_size))
+                    decreases (table_size - skip_guard) {
+                    pos = (pos + step) & mask;
+                    skip_guard = skip_guard + 1i64;
+                }
+                k = k + 1i64;
+            }
+        }
+        s = s + 1i64;
+    }
+
+    if ((high_threshold >= 0i64) && (pos != 0i64)) {
+        pass CmpStatus.ErrInvalidFseTable;
+    }
+
+    int64:u = 0i64;
+    while (u < table_size) decreases (table_size - u) {
+        int64:sym = dtable[u].symbol => int64;
+        int64:x = next_state[sym];
+        next_state[sym] = x + 1i64;
+        int64:hb = raw high_bit_floor(x);
+        int64:nb = accuracy_log - hb;
+        int64:base_st = (x << nb) - table_size;
+        if ((nb < 0i64) || (nb > accuracy_log) || (base_st < 0i64) || (base_st >= table_size)) {
+            pass CmpStatus.ErrInvalidFseTable;
+        }
+        dtable[u] = raw make_fse_entry(kind, sym, nb, base_st);
+        u = u + 1i64;
+    }
+
+    pass CmpStatus.Ok;
+};
+
+// RFC 8878 §3.1.1.3.2.1 `RLE_Mode`: 1-state table (`accuracy_log == 0`, consumes 0 bits per step).
+pub func:fse_build_rle_dtable = CmpStatus(ZstdFseKind:kind, uint8:symbol,
+                                          FseDecodeEntry[]:dtable) never fails {
+    int64:sym = symbol => int64;
+    if ((sym > (raw fse_kind_max_sym(kind))) || (dtable.len < 1i64)) {
+        pass CmpStatus.ErrInvalidFseTable;
+    }
+    dtable[0i64] = raw make_fse_entry(kind, sym, 0i64, 0i64);
+    pass CmpStatus.Ok;
+};
+
+// Build RFC 8878 §3.1.1.3.2.2 Predefined FSE decode table (`LL=64`, `OF=32`, `ML=64`).
+pub func:fse_build_predefined_dtable = CmpStatus(ZstdFseKind:kind,
+                                                 FseDecodeEntry[]:dtable) never fails {
+    pick (kind) {
+        (ZstdFseKind.LitLen) {
+            pass (raw fse_build_dtable(kind, ZSTD_LL_DEFAULT_LOG, ZSTD_LL_DEFAULT_NORM[0i64...36i64], dtable));
+        },
+        (ZstdFseKind.Offset) {
+            pass (raw fse_build_dtable(kind, ZSTD_OF_DEFAULT_LOG, ZSTD_OF_DEFAULT_NORM[0i64...29i64], dtable));
+        },
+        (ZstdFseKind.MatchLen) {
+            pass (raw fse_build_dtable(kind, ZSTD_ML_DEFAULT_LOG, ZSTD_ML_DEFAULT_NORM[0i64...53i64], dtable));
+        },
+        (*) {
+            pass CmpStatus.ErrInvalidFseTable;
+        }
+    }
+};
+
+// Combined FSE header parser + decode table builder enforcing `kind`'s RFC 8878 caps.
+pub func:fse_parse_and_build_dtable = FseHeaderMeta(ZstdFseKind:kind, fixed uint8[]:src,
+                                                    int16[]:norm_scratch,
+                                                    FseDecodeEntry[]:dtable) never fails {
+    int64:max_sym = raw fse_kind_max_sym(kind);
+    int64:max_log = raw fse_kind_max_log(kind);
+    FseHeaderMeta:hm = raw fse_read_ncount(src, max_sym, max_log, norm_scratch);
+    if (hm.status != CmpStatus.Ok) { pass hm; }
+    CmpStatus:bst = raw fse_build_dtable(
+        kind, hm.accuracy_log, norm_scratch[0i64...(hm.max_symbol + 1i64)], dtable
+    );
+    if (bst != CmpStatus.Ok) {
+        hm.status = bst;
+    }
+    pass hm;
+};
+
+// Deterministic integer histogram normalization to `1 << accuracy_log` for FSE encoding.
+// When `forbid_single_full` is true (required for 2-state Huffman weight FSE streams),
+// a 100%-concentrated symbol gets `table_size - 1` and a neighbor gets `1` so terminal `nb_bits >= 1`.
+pub func:fse_normalize_counts = int64(fixed int64[]:hist, int64:total_count,
+                                      int64:max_sym, int64:accuracy_log,
+                                      bool:forbid_single_full, int16[]:norm_out) never fails {
+    if ((accuracy_log < ZSTD_FSE_MIN_LOG) || (accuracy_log > 9i64)
+        || (max_sym < 0i64) || (hist.len <= max_sym) || (norm_out.len <= max_sym)
+        || (total_count <= 0i64)) {
+        pass -1i64;
+    }
+    int64:table_size = 1i64 << accuracy_log;
+    int64:rem = table_size;
+    int64:largest_sym = -1i64;
+    int64:largest_cnt = -1i64;
+    int64:active = 0i64;
+
+    int64:s = 0i64;
+    while (s <= max_sym) decreases (max_sym + 1i64 - s) {
+        int64:c = hist[s];
+        if (c < 0i64) { pass -1i64; }
+        if (c == 0i64) {
+            norm_out[s] = 0i16;
+        } else {
+            active = active + 1i64;
+            if (c > largest_cnt) {
+                largest_cnt = c;
+                largest_sym = s;
+            }
+            int64:scaled = (c * table_size) / total_count;
+            if (scaled <= 0i64) {
+                norm_out[s] = -1i16;
+                rem = rem - 1i64;
+            } else {
+                norm_out[s] = scaled =>! int16;
+                rem = rem - scaled;
+            }
+        }
+        s = s + 1i64;
+    }
+
+    if ((largest_sym < 0i64) || (active > table_size)) { pass -1i64; }
+
+    if (rem < 0i64) {
+        // Shave excess slots one at a time from largest positive entries (> 1).
+        while (rem < 0i64) decreases (0i64 - rem) {
+            int64:best_s = -1i64;
+            int64:best_p = 1i64;
+            int64:k = 0i64;
+            while (k <= max_sym) decreases (max_sym + 1i64 - k) {
+                int64:pk = norm_out[k] => int64;
+                if (pk > best_p) {
+                    best_p = pk;
+                    best_s = k;
+                }
+                k = k + 1i64;
+            }
+            if (best_s < 0i64) { pass -1i64; }
+            norm_out[best_s] = (best_p - 1i64) =>! int16;
+            rem = rem + 1i64;
+        }
+    } else if (rem > 0i64) {
+        int64:cur_l = norm_out[largest_sym] => int64;
+        if (cur_l == -1i64) { cur_l = 1i64; }
+        norm_out[largest_sym] = (cur_l + rem) =>! int16;
+    }
+
+    int64:final_max = max_sym;
+    if (forbid_single_full && ((norm_out[largest_sym] => int64) == table_size)) {
+        int64:alt = is (largest_sym == 0i64) : 1i64 : 0i64;
+        if (alt > norm_out.len - 1i64) { pass -1i64; }
+        norm_out[largest_sym] = (table_size - 1i64) =>! int16;
+        norm_out[alt] = 1i16;
+        if (alt > final_max) { final_max = alt; }
+    }
+
+    while ((final_max > 0i64) && (norm_out[final_max] == 0i16)) decreases final_max {
+        final_max = final_max - 1i64;
+    }
+    pass final_max;
+};
+
+// Serialize an RFC 8878 §4.1.1 FSE normalized distribution header into `dst`.
+// Returns header byte length, or `-1` if `dst` is too small or `norm` is invalid.
+pub func:fse_write_ncount = int64(int64:accuracy_log, fixed int16[]:norm,
+                                  int64:max_sym, uint8[]:dst) never fails {
+    if ((accuracy_log < ZSTD_FSE_MIN_LOG) || (accuracy_log > 9i64)
+        || (max_sym < 0i64) || (norm.len <= max_sym)) {
+        pass -1i64;
+    }
+    BitWriter:bw = EMPTY_WRITER;
+    int64:out_pos = 0i64;
+    if (!(raw write_bits(@bw, dst, @out_pos, (accuracy_log - ZSTD_FSE_MIN_LOG) =>! uint64, 4i64))) {
+        pass -1i64;
+    }
+
+    int64:remaining = (1i64 << accuracy_log) + 1i64;
+    int64:threshold = 1i64 << accuracy_log;
+    int64:nb_bits = accuracy_log + 1i64;
+    int64:sym = 0i64;
+    int64:n = max_sym + 1i64;
+    bool:prev_zero = false;
+
+    while ((remaining > 1i64) && (sym < n)) decreases ((n - sym) + remaining) {
+        if (prev_zero) {
+            int64:zrun = 0i64;
+            while ((sym + zrun < n) && (norm[sym + zrun] == 0i16)) decreases (n - (sym + zrun)) {
+                zrun = zrun + 1i64;
+            }
+            sym = sym + zrun;
+            while (zrun >= 3i64) decreases zrun {
+                if (!(raw write_bits(@bw, dst, @out_pos, 3u64, 2i64))) { pass -1i64; }
+                zrun = zrun - 3i64;
+            }
+            if (!(raw write_bits(@bw, dst, @out_pos, zrun =>! uint64, 2i64))) { pass -1i64; }
+            if (sym >= n) { break; }
+        }
+
+        int64:p = norm[sym] => int64;
+        sym = sym + 1i64;
+        if (p < -1i64) { pass -1i64; }
+        int64:count = p + 1i64;
+        int64:max_small = (2i64 * threshold - 1i64) - remaining;
+        if (count < max_small) {
+            if (!(raw write_bits(@bw, dst, @out_pos, count =>! uint64, nb_bits - 1i64))) {
+                pass -1i64;
+            }
+        } else if (count < threshold) {
+            if (!(raw write_bits(@bw, dst, @out_pos, count =>! uint64, nb_bits))) {
+                pass -1i64;
+            }
+        } else {
+            if (!(raw write_bits(@bw, dst, @out_pos, (count + max_small) =>! uint64, nb_bits))) {
+                pass -1i64;
+            }
+        }
+
+        int64:used_slots = is (p == -1i64) : 1i64 : p;
+        if (used_slots > remaining - 1i64) { pass -1i64; }
+        remaining = remaining - used_slots;
+        prev_zero = (p == 0i64);
+
+        while ((remaining < threshold) && (threshold > 1i64)) decreases threshold {
+            nb_bits = nb_bits - 1i64;
+            threshold = threshold >> 1i64;
+        }
+    }
+
+    if (remaining != 1i64) { pass -1i64; }
+    if (!(raw finish_write(@bw, dst, @out_pos))) { pass -1i64; }
+    pass out_pos;
+};
+
+// Build FSE compression table (`state_table` + per-symbol `FseSymTransform`) matching RFC 8878 spread.
+pub func:fse_build_ctable = CmpStatus(int64:accuracy_log, fixed int16[]:norm, int64:max_sym,
+                                      uint16[]:state_table, FseSymTransform[]:sym_tt) never fails {
+    if ((accuracy_log < ZSTD_FSE_MIN_LOG) || (accuracy_log > 9i64)
+        || (max_sym < 0i64) || (max_sym >= ZSTD_FSE_MAX_SYMS)
+        || (norm.len <= max_sym) || (sym_tt.len <= max_sym)) {
+        pass CmpStatus.ErrInvalidFseTable;
+    }
+    int64:table_size = 1i64 << accuracy_log;
+    if (state_table.len < table_size) { pass CmpStatus.ErrInvalidFseTable; }
+
+    int64:z = 0i64;
+    while (z < table_size) decreases (table_size - z) {
+        state_table[z] = 0u16;
+        z = z + 1i64;
+    }
+
+    int64[64]:cumul = [];
+    int64:high_threshold = table_size - 1i64;
+
+    int64:s = 0i64;
+    while (s <= max_sym) decreases (max_sym + 1i64 - s) {
+        int64:p = norm[s] => int64;
+        if (p < -1i64) { pass CmpStatus.ErrInvalidFseTable; }
+        if (p == -1i64) {
+            if (high_threshold < 0i64) { pass CmpStatus.ErrInvalidFseTable; }
+            cumul[s + 1i64] = cumul[s] + 1i64;
+            state_table[high_threshold] = (s =>! uint16) << 10u16;
+            high_threshold = high_threshold - 1i64;
+        } else {
+            cumul[s + 1i64] = cumul[s] + p;
+        }
+        s = s + 1i64;
+    }
+    if (cumul[max_sym + 1i64] != table_size) { pass CmpStatus.ErrInvalidFseTable; }
+
+    int64:step = (table_size >> 1i64) + (table_size >> 3i64) + 3i64;
+    int64:mask = table_size - 1i64;
+    int64:pos = 0i64;
+    s = 0i64;
+    while (s <= max_sym) decreases (max_sym + 1i64 - s) {
+        int64:p = norm[s] => int64;
+        if (p > 0i64) {
+            int64:k = 0i64;
+            while (k < p) decreases (p - k) {
+                state_table[pos] = (s =>! uint16) << 10u16;
+                pos = (pos + step) & mask;
+                int64:skip_g = 0i64;
+                while ((pos > high_threshold) && (skip_g < table_size))
+                    decreases (table_size - skip_g) {
+                    pos = (pos + step) & mask;
+                    skip_g = skip_g + 1i64;
+                }
+                k = k + 1i64;
+            }
+        }
+        s = s + 1i64;
+    }
+
+    int64:u = 0i64;
+    while (u < table_size) decreases (table_size - u) {
+        int64:sym = (state_table[u] >> 10u16) => int64;
+        int64:slot = cumul[sym];
+        if ((slot < 0i64) || (slot >= table_size)) { pass CmpStatus.ErrInvalidFseTable; }
+        uint16:hi_keep = state_table[slot] & 0FC00hexu16;
+        state_table[slot] = hi_keep | (((table_size + u) =>! uint16) & 03FFhexu16);
+        cumul[sym] = slot + 1i64;
+        u = u + 1i64;
+    }
+    u = 0i64;
+    while (u < table_size) decreases (table_size - u) {
+        state_table[u] = state_table[u] & 03FFhexu16;
+        u = u + 1i64;
+    }
+
+    int64:total = 0i64;
+    s = 0i64;
+    while (s <= max_sym) decreases (max_sym + 1i64 - s) {
+        int64:p = norm[s] => int64;
+        if (p == 0i64) {
+            sym_tt[s] = FseSymTransform{ delta_nb_bits: 0i64, delta_find_state: 0i64 };
+        } else if ((p == -1i64) || (p == 1i64)) {
+            sym_tt[s] = FseSymTransform{
+                delta_nb_bits: (accuracy_log << 16i64) - table_size,
+                delta_find_state: total - 1i64
+            };
+            total = total + 1i64;
+        } else {
+            int64:max_bits_out = accuracy_log - (raw high_bit_floor(p));
+            int64:min_state_plus = p << max_bits_out;
+            sym_tt[s] = FseSymTransform{
+                delta_nb_bits: (max_bits_out << 16i64) - min_state_plus,
+                delta_find_state: total - p
+            };
+            total = total + p;
+        }
+        s = s + 1i64;
+    }
+
+    pass CmpStatus.Ok;
+};
+
+pub func:fse_init_cstate = int64(int64:sym, fixed uint16[]:state_table,
+                                 fixed FseSymTransform[]:sym_tt) never fails {
+    if ((sym < 0i64) || (sym >= sym_tt.len)) { pass -1i64; }
+    FseSymTransform:tt = sym_tt[sym];
+    int64:nb_out = (tt.delta_nb_bits + 32768i64) >> 16i64;
+    int64:val = (nb_out << 16i64) - tt.delta_nb_bits;
+    int64:idx = (val >> nb_out) + tt.delta_find_state;
+    if ((idx < 0i64) || (idx >= state_table.len)) { pass -1i64; }
+    pass (state_table[idx] => int64);
+};
+
+pub func:fse_encode_symbol = int64(BitWriter->:bw, uint8[]:dst, int64->:pos,
+                                   int64:cstate, int64:sym,
+                                   fixed uint16[]:state_table,
+                                   fixed FseSymTransform[]:sym_tt) never fails {
+    if ((sym < 0i64) || (sym >= sym_tt.len) || (cstate < 0i64)) { pass -1i64; }
+    FseSymTransform:tt = sym_tt[sym];
+    int64:nb_out = (cstate + tt.delta_nb_bits) >> 16i64;
+    if ((nb_out < 0i64) || (nb_out > 16i64)) { pass -1i64; }
+    if (!(raw write_bits(bw, dst, pos, cstate =>! uint64, nb_out))) { pass -1i64; }
+    int64:idx = (cstate >> nb_out) + tt.delta_find_state;
+    if ((idx < 0i64) || (idx >= state_table.len)) { pass -1i64; }
+    pass (state_table[idx] => int64);
+};
+
+// Build 1-level MSB-indexed HUF decode table (`1 << max_bits <= 2048` entries) from explicit
+// weights `weights[0..num_weights)` (deducing the omitted last weight via RFC 8878 §4.2.1.3).
+pub func:huf_build_dtable_from_weights = int64(fixed uint8[]:explicit_weights,
+                                               int64:num_weights,
+                                               uint16[]:huf_dtable) never fails {
+    if ((num_weights < 1i64) || (num_weights > 255i64)
+        || (explicit_weights.len < num_weights) || (huf_dtable.len < ZSTD_HUF_TABLE_SIZE)) {
+        pass -1i64;
+    }
+
+    uint8[256]:weights = [];
+    int64:wsum = 0i64;
+    int64:i = 0i64;
+    while (i < num_weights) decreases (num_weights - i) {
+        int64:w = explicit_weights[i] => int64;
+        if (w > ZSTD_HUF_MAX_BITS) { pass -1i64; }
+        weights[i] = w =>! uint8;
+        if (w > 0i64) {
+            wsum = wsum + (1i64 << (w - 1i64));
+        }
+        i = i + 1i64;
+    }
+
+    // Must have at least 1 non-zero explicit weight and sum < 2048 so max_bits <= 11!
+    if ((wsum <= 0i64) || (wsum >= ZSTD_HUF_TABLE_SIZE)) { pass -1i64; }
+
+    int64:max_bits = (raw high_bit_floor(wsum)) + 1i64;
+    if ((max_bits < 1i64) || (max_bits > ZSTD_HUF_MAX_BITS)) { pass -1i64; }
+
+    int64:total_power = 1i64 << max_bits;
+    int64:leftover = total_power - wsum;
+    // `leftover` must be a positive power of two: `(leftover & (leftover - 1)) == 0`.
+    if ((leftover <= 0i64) || ((leftover & (leftover - 1i64)) != 0i64)) { pass -1i64; }
+
+    int64:last_w = (raw high_bit_floor(leftover)) + 1i64;
+    if ((last_w < 1i64) || (last_w > max_bits)) { pass -1i64; }
+    weights[num_weights] = last_w =>! uint8;
+    int64:total_syms = num_weights + 1i64;
+
+    int64:slot = 0i64;
+    int64:w = 1i64;
+    while (w <= max_bits) decreases (max_bits + 1i64 - w) {
+        int64:code_len = max_bits + 1i64 - w;
+        int64:span = 1i64 << (w - 1i64);
+        int64:sym = 0i64;
+        while (sym < total_syms) decreases (total_syms - sym) {
+            if ((weights[sym] => int64) == w) {
+                if (slot > total_power - span) { pass -1i64; }
+                uint16:packed = (sym =>! uint16) | ((code_len =>! uint16) << 8u16);
+                int64:k = 0i64;
+                while (k < span) decreases (span - k) {
+                    huf_dtable[slot + k] = packed;
+                    k = k + 1i64;
+                }
+                slot = slot + span;
+            }
+            sym = sym + 1i64;
+        }
+        w = w + 1i64;
+    }
+
+    if (slot != total_power) { pass -1i64; }
+    pass max_bits;
+};
+
+// RFC 8878 §4.2.1 `Huffman_Tree_Description` parser (both FSE-compressed `< 128` and direct `>= 128`).
+pub func:huf_read_tree = HufTableMeta(fixed uint8[]:src, uint16[]:huf_dtable) never fails {
+    HufTableMeta:fail_meta = HufTableMeta{
+        status: CmpStatus.ErrInvalidHeader,
+        max_bits: 0i64,
+        header_bytes: 0i64
+    };
+    if ((src.len < 2i64) || (huf_dtable.len < ZSTD_HUF_TABLE_SIZE)) {
+        pass fail_meta;
+    }
+
+    int64:hbyte = src[0i64] => int64;
+    uint8[256]:weights = [];
+    int64:num_weights = 0i64;
+    int64:hdr_bytes = 0i64;
+
+    if (hbyte >= 128i64) {
+        // Direct 4-bit weights (RFC 8878 §4.2.1.2).
+        num_weights = hbyte - 127i64;
+        int64:wbytes = (num_weights + 1i64) >> 1i64;
+        hdr_bytes = 1i64 + wbytes;
+        if (hdr_bytes > src.len) {
+            fail_meta.status = CmpStatus.ErrTruncatedInput;
+            pass fail_meta;
+        }
+        int64:i = 0i64;
+        while (i < num_weights) decreases (num_weights - i) {
+            uint8:b = src[1i64 + (i >> 1i64)];
+            uint8:wv = is ((i & 1i64) == 0i64) : ((b >> 4u8) & 0Fhexu8) : (b & 0Fhexu8);
+            if ((wv => int64) > ZSTD_HUF_MAX_BITS) {
+                fail_meta.status = CmpStatus.ErrOversubscribedTree;
+                pass fail_meta;
+            }
+            weights[i] = wv;
+            i = i + 1i64;
+        }
+    } else {
+        // FSE-compressed Huffman weights (RFC 8878 §4.2.1.1, `accuracy_log <= 6`).
+        if (hbyte == 0i64) {
+            fail_meta.status = CmpStatus.ErrInvalidFseTable;
+            pass fail_meta;
+        }
+        hdr_bytes = 1i64 + hbyte;
+        if (hdr_bytes > src.len) {
+            fail_meta.status = CmpStatus.ErrTruncatedInput;
+            pass fail_meta;
+        }
+        fixed uint8[]:fse_blob = src[1i64...hdr_bytes];
+        int16[16]:norm_w = [];
+        FseDecodeEntry[64]:w_dtable = [];
+        FseHeaderMeta:fm = raw fse_parse_and_build_dtable(
+            ZstdFseKind.HufWeight, fse_blob, norm_w[0i64...16i64], w_dtable[0i64...64i64]
+        );
+        if (fm.status != CmpStatus.Ok) {
+            fail_meta.status = fm.status;
+            pass fail_meta;
+        }
+        if (fm.bytes_read >= fse_blob.len) {
+            fail_meta.status = CmpStatus.ErrCorruptedBackwardBitstream;
+            pass fail_meta;
+        }
+
+        fixed uint8[]:bs_slice = fse_blob[fm.bytes_read...fse_blob.len];
+        BackwardBitReader:br = raw backward_init(bs_slice);
+        if (!(raw backward_read(@br, bs_slice, 0i64)).ok) {
+            fail_meta.status = CmpStatus.ErrCorruptedBackwardBitstream;
+            pass fail_meta;
+        }
+
+        int64:tsize = 1i64 << fm.accuracy_log;
+        BitValue:s1_init = raw backward_read(@br, bs_slice, fm.accuracy_log);
+        BitValue:s2_init = raw backward_read(@br, bs_slice, fm.accuracy_log);
+        if ((!s1_init.ok) || (!s2_init.ok)) {
+            fail_meta.status = CmpStatus.ErrCorruptedBackwardBitstream;
+            pass fail_meta;
+        }
+
+        int64:st1 = s1_init.value =>! int64;
+        int64:st2 = s2_init.value =>! int64;
+
+        while (num_weights <= 255i64) decreases (256i64 - num_weights) {
+            if ((st1 < 0i64) || (st1 >= tsize) || (st2 < 0i64) || (st2 >= tsize)) {
+                fail_meta.status = CmpStatus.ErrInvalidFseTable;
+                pass fail_meta;
+            }
+            FseDecodeEntry:e1 = w_dtable[st1];
+            if (num_weights >= 255i64) {
+                fail_meta.status = CmpStatus.ErrOversubscribedTree;
+                pass fail_meta;
+            }
+            weights[num_weights] = e1.symbol;
+            num_weights = num_weights + 1i64;
+
+            int64:nb1 = e1.nb_bits => int64;
+            BitValue:b1 = raw backward_read(@br, bs_slice, nb1);
+            if (!b1.ok) {
+                FseDecodeEntry:e2_end = w_dtable[st2];
+                if (num_weights >= 256i64) {
+                    fail_meta.status = CmpStatus.ErrOversubscribedTree;
+                    pass fail_meta;
+                }
+                weights[num_weights] = e2_end.symbol;
+                num_weights = num_weights + 1i64;
+                break;
+            }
+            st1 = (e1.new_state_base => int64) + (b1.value =>! int64);
+
+            FseDecodeEntry:e2 = w_dtable[st2];
+            if (num_weights >= 255i64) {
+                fail_meta.status = CmpStatus.ErrOversubscribedTree;
+                pass fail_meta;
+            }
+            weights[num_weights] = e2.symbol;
+            num_weights = num_weights + 1i64;
+
+            int64:nb2 = e2.nb_bits => int64;
+            BitValue:b2 = raw backward_read(@br, bs_slice, nb2);
+            if (!b2.ok) {
+                if ((st1 < 0i64) || (st1 >= tsize)) {
+                    fail_meta.status = CmpStatus.ErrInvalidFseTable;
+                    pass fail_meta;
+                }
+                FseDecodeEntry:e1_end = w_dtable[st1];
+                if (num_weights >= 256i64) {
+                    fail_meta.status = CmpStatus.ErrOversubscribedTree;
+                    pass fail_meta;
+                }
+                weights[num_weights] = e1_end.symbol;
+                num_weights = num_weights + 1i64;
+                break;
+            }
+            st2 = (e2.new_state_base => int64) + (b2.value =>! int64);
+        }
+
+        if (num_weights > 255i64) {
+            fail_meta.status = CmpStatus.ErrOversubscribedTree;
+            pass fail_meta;
+        }
+    }
+
+    int64:mb = raw huf_build_dtable_from_weights(weights[0i64...num_weights], num_weights, huf_dtable);
+    if (mb < 1i64) {
+        fail_meta.status = CmpStatus.ErrOversubscribedTree;
+        pass fail_meta;
+    }
+
+    pass HufTableMeta{
+        status: CmpStatus.Ok,
+        max_bits: mb,
+        header_bytes: hdr_bytes
+    };
+};
+
+// RFC 8878 §4.2.2 1-stream backward Huffman literal decoder.
+// Rejects `0x00` missing-sentinel bitstreams, bit underflow, and non-zero leftover bits.
+pub func:huf_decode_1stream = CmpStatus(fixed uint8[]:src, int64:max_bits,
+                                        fixed uint16[]:huf_dtable, uint8[]:dst) never fails {
+    if ((max_bits < 1i64) || (max_bits > ZSTD_HUF_MAX_BITS)) {
+        pass CmpStatus.ErrInvalidHeader;
+    }
+    int64:tsize = 1i64 << max_bits;
+    if ((dst.len < 0i64) || (huf_dtable.len < tsize)) {
+        pass CmpStatus.ErrInvalidHeader;
+    }
+    BackwardBitReader:br = raw backward_init(src);
+    if (!(raw backward_read(@br, src, 0i64)).ok) {
+        pass CmpStatus.ErrCorruptedBackwardBitstream;
+    }
+
+    int64:mask = tsize - 1i64;
+    bool:in_tail = false;
+    uint64:tail_bits = 0u64;
+    int64:tail_rem = 0i64;
+    int64:out_pos = 0i64;
+
+    while (out_pos < dst.len) decreases (dst.len - out_pos) {
+        if (!in_tail) {
+            BackwardBitReader:trial = br;
+            BitValue:pv = raw backward_read(@trial, src, max_bits);
+            if (pv.ok) {
+                int64:idx = (pv.value =>! int64) & mask;
+                uint16:entry = huf_dtable[idx];
+                uint8:sym = (entry & 0FFhexu16) =>! uint8;
+                int64:nb = (entry >> 8u16) => int64;
+                if ((nb <= 0i64) || (nb > max_bits)) {
+                    pass CmpStatus.ErrCorruptedBackwardBitstream;
+                }
+                BitValue:cv = raw backward_read(@br, src, nb);
+                if (!cv.ok) { pass CmpStatus.ErrCorruptedBackwardBitstream; }
+                dst[out_pos] = sym;
+                out_pos = out_pos + 1i64;
+            } else {
+                int64:rem = max_bits - 1i64;
+                while (rem > 0i64) decreases rem {
+                    BackwardBitReader:probe = br;
+                    if ((raw backward_read(@probe, src, rem)).ok) { break; }
+                    rem = rem - 1i64;
+                }
+                BitValue:tv = raw backward_read(@br, src, rem);
+                if (!tv.ok) { pass CmpStatus.ErrCorruptedBackwardBitstream; }
+                tail_bits = tv.value;
+                tail_rem = rem;
+                in_tail = true;
+            }
+        }
+
+        if (in_tail && (out_pos < dst.len)) {
+            if (tail_rem <= 0i64) { pass CmpStatus.ErrCorruptedBackwardBitstream; }
+            int64:pad_shift = max_bits - tail_rem;
+            int64:idx = ((tail_bits << (pad_shift =>! uint64)) =>! int64) & mask;
+            uint16:entry = huf_dtable[idx];
+            uint8:sym = (entry & 0FFhexu16) =>! uint8;
+            int64:nb = (entry >> 8u16) => int64;
+            if ((nb <= 0i64) || (nb > tail_rem)) {
+                pass CmpStatus.ErrCorruptedBackwardBitstream;
+            }
+            tail_rem = tail_rem - nb;
+            tail_bits = is (tail_rem == 0i64)
+                : 0u64
+                : (tail_bits & ((1u64 << (tail_rem =>! uint64)) - 1u64));
+            dst[out_pos] = sym;
+            out_pos = out_pos + 1i64;
+        }
+    }
+
+    if (in_tail && (tail_rem != 0i64)) {
+        pass CmpStatus.ErrCorruptedBackwardBitstream;
+    }
+    if ((raw backward_finish(br)) != CmpStatus.Ok) {
+        pass CmpStatus.ErrCorruptedBackwardBitstream;
+    }
+    pass CmpStatus.Ok;
+};
+
+// RFC 8878 §4.2.2 4-stream backward Huffman literal decoder (6-byte jump table + 4 streams).
+pub func:huf_decode_4streams = CmpStatus(fixed uint8[]:src, int64:max_bits,
+                                         fixed uint16[]:huf_dtable, uint8[]:dst) never fails {
+    if (src.len < 10i64) { pass CmpStatus.ErrCorruptedBackwardBitstream; }
+    if (dst.len < 6i64) { pass CmpStatus.ErrInvalidHeader; }
+
+    int64:s1 = (src[0i64] => int64) | ((src[1i64] => int64) << 8i64);
+    int64:s2 = (src[2i64] => int64) | ((src[3i64] => int64) << 8i64);
+    int64:s3 = (src[4i64] => int64) | ((src[5i64] => int64) << 8i64);
+    if ((s1 <= 0i64) || (s2 <= 0i64) || (s3 <= 0i64)) {
+        pass CmpStatus.ErrCorruptedBackwardBitstream;
+    }
+    int64:off1 = 6i64;
+    int64:off2 = off1 + s1;
+    int64:off3 = off2 + s2;
+    int64:off4 = off3 + s3;
+    if (off4 >= src.len) { pass CmpStatus.ErrCorruptedBackwardBitstream; }
+
+    int64:chunk = (dst.len + 3i64) >> 2i64;
+    if (3i64 * chunk > dst.len) { pass CmpStatus.ErrInvalidHeader; }
+
+    CmpStatus:st = raw huf_decode_1stream(src[off1...off2], max_bits, huf_dtable, dst[0i64...chunk]);
+    if (st != CmpStatus.Ok) { pass st; }
+    st = raw huf_decode_1stream(src[off2...off3], max_bits, huf_dtable, dst[chunk...(2i64 * chunk)]);
+    if (st != CmpStatus.Ok) { pass st; }
+    st = raw huf_decode_1stream(src[off3...off4], max_bits, huf_dtable, dst[(2i64 * chunk)...(3i64 * chunk)]);
+    if (st != CmpStatus.Ok) { pass st; }
+    pass (raw huf_decode_1stream(src[off4...src.len], max_bits, huf_dtable, dst[(3i64 * chunk)...dst.len]));
+};
+
+// Unified Zstd Compressed / Treeless literals decoder for WP-19/WP-20.
+pub func:huf_decode_literals = HufTableMeta(fixed uint8[]:src, bool:four_streams,
+                                            bool:treeless, int64:prev_max_bits,
+                                            uint16[]:huf_dtable, uint8[]:dst) never fails {
+    int64:use_bits = prev_max_bits;
+    int64:hdr_sz = 0i64;
+    if (!treeless) {
+        HufTableMeta:tm = raw huf_read_tree(src, huf_dtable);
+        if (tm.status != CmpStatus.Ok) { pass tm; }
+        use_bits = tm.max_bits;
+        hdr_sz = tm.header_bytes;
+    } else {
+        if ((use_bits < 1i64) || (use_bits > ZSTD_HUF_MAX_BITS)) {
+            pass HufTableMeta{
+                status: CmpStatus.ErrInvalidHeader,
+                max_bits: 0i64,
+                header_bytes: 0i64
+            };
+        }
+    }
+    if (hdr_sz >= src.len) {
+        pass HufTableMeta{
+            status: CmpStatus.ErrCorruptedBackwardBitstream,
+            max_bits: use_bits,
+            header_bytes: hdr_sz
+        };
+    }
+    fixed uint8[]:streams = src[hdr_sz...src.len];
+    CmpStatus:dst_st = is (four_streams)
+        : (raw huf_decode_4streams(streams, use_bits, huf_dtable, dst))
+        : (raw huf_decode_1stream(streams, use_bits, huf_dtable, dst));
+    pass HufTableMeta{
+        status: dst_st,
+        max_bits: use_bits,
+        header_bytes: hdr_sz
+    };
+};
+
+// Iterative 11-bit Katajainen / Package-Merge length-limited code-length builder for Zstd HUF.
+pub func:huf_build_code_lengths_11 = int64(fixed int64[]:freqs, uint8[]:out_lens) never fails {
+    if ((freqs.len != ZSTD_HUF_MAX_SYMS) || (out_lens.len < ZSTD_HUF_MAX_SYMS)) {
+        pass -1i64;
+    }
+    int64:m = 0i64;
+    int64:max_f = 0i64;
+    int64:i = 0i64;
+    while (i < ZSTD_HUF_MAX_SYMS) decreases (ZSTD_HUF_MAX_SYMS - i) {
+        out_lens[i] = 0u8;
+        int64:f = freqs[i];
+        if (f < 0i64) { pass -1i64; }
+        if (f > 0i64) {
+            m = m + 1i64;
+            if (f > max_f) { max_f = f; }
+        }
+        i = i + 1i64;
+    }
+    if (m < 2i64) { pass -1i64; }
+
+    uint64:scale_shift = 0u64;
+    uint64:umax = max_f =>! uint64;
+    while ((umax >> scale_shift) > (1u64 << 48u64)) decreases (64i64 - (scale_shift =>! int64)) {
+        scale_shift = scale_shift + 1u64;
+    }
+
+    uint64[256]:leaf_w = [];
+    uint16[256]:leaf_sym = [];
+    int64:fill_i = 0i64;
+    i = 0i64;
+    while (i < ZSTD_HUF_MAX_SYMS) decreases (ZSTD_HUF_MAX_SYMS - i) {
+        int64:f = freqs[i];
+        if ((f > 0i64) && (fill_i < 256i64)) {
+            uint64:w = (f =>! uint64) >> scale_shift;
+            if (w == 0u64) { w = 1u64; }
+            leaf_w[fill_i] = w;
+            leaf_sym[fill_i] = i =>! uint16;
+            fill_i = fill_i + 1i64;
+        }
+        i = i + 1i64;
+    }
+
+    int64:a = 1i64;
+    while (a < m) decreases (m - a) {
+        uint64:kw = leaf_w[a];
+        uint16:ks = leaf_sym[a];
+        int64:pos = a;
+        while (pos > 0i64) decreases pos {
+            uint64:pw = leaf_w[pos - 1i64];
+            uint16:ps = leaf_sym[pos - 1i64];
+            if ((pw < kw) || ((pw == kw) && (ps <= ks))) { break; }
+            leaf_w[pos] = pw;
+            leaf_sym[pos] = ps;
+            pos = pos - 1i64;
+        }
+        leaf_w[pos] = kw;
+        leaf_sym[pos] = ks;
+        a = a + 1i64;
+    }
+
+    int64:max_items = 2i64 * m;
+    uint64[512]:prev_w = [];
+    uint64[512]:curr_w = [];
+    uint16[512]:pkg_mask = [];
+    i = 0i64;
+    while (i < m) decreases (m - i) {
+        prev_w[i] = leaf_w[i];
+        i = i + 1i64;
+    }
+
+    int64:prev_len = m;
+    int64:d = 1i64;
+    while (d < ZSTD_HUF_MAX_BITS) decreases (ZSTD_HUF_MAX_BITS - d) {
+        int64:num_pkgs = prev_len / 2i64;
+        uint16:bit_d = (1u32 << (d =>! uint32)) =>! uint16;
+        int64:li = 0i64;
+        int64:pi = 0i64;
+        int64:idx = 0i64;
+        while ((li < m) && (pi < num_pkgs) && (idx < 512i64))
+            decreases ((m - li) + (num_pkgs - pi)) {
+            uint64:pw = prev_w[2i64 * pi] +% prev_w[2i64 * pi + 1i64];
+            if (leaf_w[li] <= pw) {
+                curr_w[idx] = leaf_w[li];
+                li = li + 1i64;
+            } else {
+                curr_w[idx] = pw;
+                pkg_mask[idx] = pkg_mask[idx] | bit_d;
+                pi = pi + 1i64;
+            }
+            idx = idx + 1i64;
+        }
+        while ((li < m) && (idx < 512i64)) decreases (m - li) {
+            curr_w[idx] = leaf_w[li];
+            li = li + 1i64;
+            idx = idx + 1i64;
+        }
+        while ((pi < num_pkgs) && (idx < 512i64)) decreases (num_pkgs - pi) {
+            uint64:pw = prev_w[2i64 * pi] +% prev_w[2i64 * pi + 1i64];
+            curr_w[idx] = pw;
+            pkg_mask[idx] = pkg_mask[idx] | bit_d;
+            pi = pi + 1i64;
+            idx = idx + 1i64;
+        }
+        int64:k = 0i64;
+        while (k < idx) decreases (idx - k) {
+            prev_w[k] = curr_w[k];
+            k = k + 1i64;
+        }
+        prev_len = idx;
+        d = d + 1i64;
+    }
+
+    int64:need = 2i64 * m - 2i64;
+    int64:level = ZSTD_HUF_MAX_BITS - 1i64;
+    while (level >= 0i64) decreases (level + 1i64) {
+        int64:pkgs = 0i64;
+        uint32:shift = level =>! uint32;
+        int64:k = 0i64;
+        while ((k < need) && (k < max_items) && (k < 512i64)) decreases (need - k) {
+            if ((((pkg_mask[k] => uint32) >> shift) & 1u32) != 0u32) {
+                pkgs = pkgs + 1i64;
+            }
+            k = k + 1i64;
+        }
+        int64:leaves = need - pkgs;
+        if (leaves > m) { leaves = m; }
+        int64:j = 0i64;
+        while (j < leaves) decreases (leaves - j) {
+            int64:sym = leaf_sym[j] => int64;
+            if ((sym >= 0i64) && (sym < ZSTD_HUF_MAX_SYMS)) {
+                out_lens[sym] = out_lens[sym] +% 1u8;
+            }
+            j = j + 1i64;
+        }
+        need = 2i64 * pkgs;
+        level = level - 1i64;
+    }
+
+    int64:actual_max = 0i64;
+    i = 0i64;
+    while (i < ZSTD_HUF_MAX_SYMS) decreases (ZSTD_HUF_MAX_SYMS - i) {
+        int64:l = out_lens[i] => int64;
+        if (l > actual_max) { actual_max = l; }
+        i = i + 1i64;
+    }
+    pass actual_max;
+};
+
+func:fse_compress_huf_weights = int64(fixed uint8[]:weights, int64:num_weights,
+                                      uint8[]:dst) never fails {
+    if ((num_weights < 2i64) || (num_weights > 255i64) || (dst.len < 8i64)) { pass -1i64; }
+    int64[16]:whist = [];
+    int64:max_w = 0i64;
+    int64:i = 0i64;
+    while (i < num_weights) decreases (num_weights - i) {
+        int64:w = weights[i] => int64;
+        if ((w < 0i64) || (w > ZSTD_HUF_MAX_BITS)) { pass -1i64; }
+        whist[w] = whist[w] + 1i64;
+        if (w > max_w) { max_w = w; }
+        i = i + 1i64;
+    }
+    if (max_w == 0i64) { max_w = 1i64; }
+
+    int64:acc_log = 6i64;
+    int16[16]:norm = [];
+    int64:fmax = raw fse_normalize_counts(
+        whist[0i64...16i64], num_weights, max_w, acc_log, true, norm[0i64...16i64]
+    );
+    if (fmax < 0i64) { pass -1i64; }
+
+    int64:hdr_sz = raw fse_write_ncount(acc_log, norm[0i64...16i64], fmax, dst);
+    if ((hdr_sz <= 0i64) || (hdr_sz >= dst.len)) { pass -1i64; }
+
+    uint16[64]:state_tab = [];
+    FseSymTransform[16]:sym_tt = [];
+    if ((raw fse_build_ctable(
+        acc_log, norm[0i64...16i64], fmax, state_tab[0i64...64i64], sym_tt[0i64...16i64]
+    )) != CmpStatus.Ok) {
+        pass -1i64;
+    }
+
+    BitWriter:bw = EMPTY_WRITER;
+    int64:bs_pos = hdr_sz;
+    int64:st1 = 0i64;
+    int64:st2 = 0i64;
+
+    if ((num_weights & 1i64) == 1i64) {
+        st1 = raw fse_init_cstate(weights[num_weights - 1i64] => int64, state_tab[0i64...64i64], sym_tt[0i64...16i64]);
+        st2 = raw fse_init_cstate(weights[num_weights - 2i64] => int64, state_tab[0i64...64i64], sym_tt[0i64...16i64]);
+        if ((st1 < 0i64) || (st2 < 0i64)) { pass -1i64; }
+        int64:idx = num_weights - 3i64;
+        while (idx >= 0i64) decreases (idx + 2i64) {
+            st1 = raw fse_encode_symbol(@bw, dst, @bs_pos, st1, weights[idx] => int64, state_tab[0i64...64i64], sym_tt[0i64...16i64]);
+            if (st1 < 0i64) { pass -1i64; }
+            if (idx - 1i64 >= 0i64) {
+                st2 = raw fse_encode_symbol(@bw, dst, @bs_pos, st2, weights[idx - 1i64] => int64, state_tab[0i64...64i64], sym_tt[0i64...16i64]);
+                if (st2 < 0i64) { pass -1i64; }
+            }
+            idx = idx - 2i64;
+        }
+    } else {
+        st2 = raw fse_init_cstate(weights[num_weights - 1i64] => int64, state_tab[0i64...64i64], sym_tt[0i64...16i64]);
+        st1 = raw fse_init_cstate(weights[num_weights - 2i64] => int64, state_tab[0i64...64i64], sym_tt[0i64...16i64]);
+        if ((st1 < 0i64) || (st2 < 0i64)) { pass -1i64; }
+        int64:idx = num_weights - 3i64;
+        while (idx >= 0i64) decreases (idx + 2i64) {
+            st2 = raw fse_encode_symbol(@bw, dst, @bs_pos, st2, weights[idx] => int64, state_tab[0i64...64i64], sym_tt[0i64...16i64]);
+            if (st2 < 0i64) { pass -1i64; }
+            st1 = raw fse_encode_symbol(@bw, dst, @bs_pos, st1, weights[idx - 1i64] => int64, state_tab[0i64...64i64], sym_tt[0i64...16i64]);
+            if (st1 < 0i64) { pass -1i64; }
+            idx = idx - 2i64;
+        }
+    }
+
+    int64:mask = (1i64 << acc_log) - 1i64;
+    if (!(raw write_bits(@bw, dst, @bs_pos, (st2 & mask) =>! uint64, acc_log))) { pass -1i64; }
+    if (!(raw write_bits(@bw, dst, @bs_pos, (st1 & mask) =>! uint64, acc_log))) { pass -1i64; }
+    if (!(raw write_bits(@bw, dst, @bs_pos, 1u64, 1i64))) { pass -1i64; }
+    if (!(raw finish_write(@bw, dst, @bs_pos))) { pass -1i64; }
+    if (bs_pos >= 128i64) { pass -1i64; }
+    pass bs_pos;
+};
+
+func:huf_encode_stream_slice = int64(fixed uint8[]:src, fixed uint16[]:msb_codes,
+                                     fixed uint8[]:code_lens, uint8[]:dst) never fails {
+    if ((src.len < 0i64) || (dst.len <= 0i64)) { pass -1i64; }
+    BitWriter:bw = EMPTY_WRITER;
+    int64:pos = 0i64;
+    int64:i = src.len - 1i64;
+    while (i >= 0i64) decreases (i + 1i64) {
+        int64:b = src[i] => int64;
+        uint64:c = msb_codes[b] => uint64;
+        int64:l = code_lens[b] => int64;
+        if ((l <= 0i64) || (l > ZSTD_HUF_MAX_BITS)) { pass -1i64; }
+        if (!(raw write_bits(@bw, dst, @pos, c, l))) { pass -1i64; }
+        i = i - 1i64;
+    }
+    // Sentinel `1` bit marking backward stream start for `BackwardBitReader`.
+    if (!(raw write_bits(@bw, dst, @pos, 1u64, 1i64))) { pass -1i64; }
+    if (!(raw finish_write(@bw, dst, @pos))) { pass -1i64; }
+    pass pos;
+};
+
+// Deterministic 11-bit RFC 8878 HUF literal encoder (1-stream or 4-stream + shortest of FSE/Direct weights).
+// Writes `[Huffman_Tree_Description][Jump_Table (if four_streams)][Streams]` into `dst`.
+// Returns encoded payload length (`1 .. src.len - 1`), or `0` if raw/RLE literals are smaller or equal!
+pub func:huf_encode_literals = int64(fixed uint8[]:src, bool:four_streams, uint8[]:dst) never fails {
+    if ((src.len < 6i64) || (src.len > ZSTD_MAX_BLOCK_SIZE)) { pass 0i64; }
+    if ((!four_streams) && (src.len >= 1024i64)) { pass 0i64; }
+    if (four_streams && (src.len < 16i64)) { pass 0i64; }
+
+    int64[256]:freqs = [];
+    int64:distinct = 0i64;
+    int64:i = 0i64;
+    while (i < src.len) decreases (src.len - i) {
+        int64:b = src[i] => int64;
+        if (freqs[b] == 0i64) { distinct = distinct + 1i64; }
+        freqs[b] = freqs[b] + 1i64;
+        i = i + 1i64;
+    }
+    // Distinct <= 1 is an RLE block in Zstd, never a Huffman block.
+    if (distinct < 2i64) { pass 0i64; }
+
+    uint8[256]:lens = [];
+    int64:max_bits = raw huf_build_code_lengths_11(freqs[0i64...256i64], lens[0i64...256i64]);
+    if ((max_bits < 1i64) || (max_bits > ZSTD_HUF_MAX_BITS)) { pass 0i64; }
+
+    uint8[256]:weights = [];
+    int64:last_sym = 0i64;
+    i = 0i64;
+    while (i < ZSTD_HUF_MAX_SYMS) decreases (ZSTD_HUF_MAX_SYMS - i) {
+        int64:l = lens[i] => int64;
+        if (l > 0i64) {
+            weights[i] = (max_bits + 1i64 - l) =>! uint8;
+            last_sym = i;
+        }
+        i = i + 1i64;
+    }
+    if (last_sym < 1i64) { pass 0i64; }
+
+    // Assign canonical Zstd MSB codes in ascending weight order (1..max_bits), ties by symbol.
+    uint16[256]:msb_codes = [];
+    int64:slot = 0i64;
+    int64:w = 1i64;
+    while (w <= max_bits) decreases (max_bits + 1i64 - w) {
+        int64:span = 1i64 << (w - 1i64);
+        int64:s = 0i64;
+        while (s <= last_sym) decreases (last_sym + 1i64 - s) {
+            if ((weights[s] => int64) == w) {
+                msb_codes[s] = (slot >> (w - 1i64)) =>! uint16;
+                slot = slot + span;
+            }
+            s = s + 1i64;
+        }
+        w = w + 1i64;
+    }
+
+    // Write tree header: pick shorter of FSE-compressed weights (< 128 B) and Direct 4-bit weights (if last_sym <= 128).
+    uint8[140]:fse_tree_buf = [];
+    int64:fse_len = raw fse_compress_huf_weights(
+        weights[0i64...last_sym], last_sym, fse_tree_buf[0i64...140i64]
+    );
+    int64:direct_len = is (last_sym <= 128i64) : ((last_sym + 1i64) >> 1i64) : 999999i64;
+
+    int64:out_pos = 0i64;
+    if ((fse_len > 0i64) && (fse_len < 128i64) && (fse_len <= direct_len)) {
+        if (dst.len < 1i64 + fse_len) { pass 0i64; }
+        dst[0i64] = fse_len =>! uint8;
+        int64:k = 0i64;
+        while (k < fse_len) decreases (fse_len - k) {
+            dst[1i64 + k] = fse_tree_buf[k];
+            k = k + 1i64;
+        }
+        out_pos = 1i64 + fse_len;
+    } else if (last_sym <= 128i64) {
+        if (dst.len < 1i64 + direct_len) { pass 0i64; }
+        dst[0i64] = (127i64 + last_sym) =>! uint8;
+        int64:k = 0i64;
+        while (k < direct_len) decreases (direct_len - k) {
+            uint8:hi = weights[2i64 * k] & 0Fhexu8;
+            uint8:lo = is (2i64 * k + 1i64 < last_sym) : (weights[2i64 * k + 1i64] & 0Fhexu8) : 0u8;
+            dst[1i64 + k] = (hi << 4u8) | lo;
+            k = k + 1i64;
+        }
+        out_pos = 1i64 + direct_len;
+    } else {
+        pass 0i64;
+    }
+
+    if (!four_streams) {
+        if (out_pos >= dst.len) { pass 0i64; }
+        int64:s_len = raw huf_encode_stream_slice(
+            src, msb_codes[0i64...256i64], lens[0i64...256i64], dst[out_pos...dst.len]
+        );
+        if (s_len <= 0i64) { pass 0i64; }
+        int64:total = out_pos + s_len;
+        pass (is (total < src.len) : total : 0i64);
+    }
+
+    // 4-stream mode: 6-byte jump table (each stream must fit in <= 65535 bytes).
+    if (out_pos + 6i64 >= dst.len) { pass 0i64; }
+    int64:jump_off = out_pos;
+    int64:cur_off = out_pos + 6i64;
+    int64:chunk = (src.len + 3i64) >> 2i64;
+
+    int64:s1 = raw huf_encode_stream_slice(
+        src[0i64...chunk], msb_codes[0i64...256i64], lens[0i64...256i64], dst[cur_off...dst.len]
+    );
+    if ((s1 <= 0i64) || (s1 > 65535i64) || (cur_off + s1 >= dst.len)) { pass 0i64; }
+    cur_off = cur_off + s1;
+
+    int64:s2 = raw huf_encode_stream_slice(
+        src[chunk...(2i64 * chunk)], msb_codes[0i64...256i64], lens[0i64...256i64], dst[cur_off...dst.len]
+    );
+    if ((s2 <= 0i64) || (s2 > 65535i64) || (cur_off + s2 >= dst.len)) { pass 0i64; }
+    cur_off = cur_off + s2;
+
+    int64:s3 = raw huf_encode_stream_slice(
+        src[(2i64 * chunk)...(3i64 * chunk)], msb_codes[0i64...256i64], lens[0i64...256i64], dst[cur_off...dst.len]
+    );
+    if ((s3 <= 0i64) || (s3 > 65535i64) || (cur_off + s3 >= dst.len)) { pass 0i64; }
+    cur_off = cur_off + s3;
+
+    int64:s4 = raw huf_encode_stream_slice(
+        src[(3i64 * chunk)...src.len], msb_codes[0i64...256i64], lens[0i64...256i64], dst[cur_off...dst.len]
+    );
+    if (s4 <= 0i64) { pass 0i64; }
+    cur_off = cur_off + s4;
+
+    if (cur_off >= src.len) { pass 0i64; }
+    dst[jump_off] = (s1 & 0FFhexi64) =>! uint8;
+    dst[jump_off + 1i64] = ((s1 >> 8i64) & 0FFhexi64) =>! uint8;
+    dst[jump_off + 2i64] = (s2 & 0FFhexi64) =>! uint8;
+    dst[jump_off + 3i64] = ((s2 >> 8i64) & 0FFhexi64) =>! uint8;
+    dst[jump_off + 4i64] = (s3 & 0FFhexi64) =>! uint8;
+    dst[jump_off + 5i64] = ((s3 >> 8i64) & 0FFhexi64) =>! uint8;
+    pass cur_off;
+};

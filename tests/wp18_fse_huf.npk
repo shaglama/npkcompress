@@ -1,0 +1,810 @@
+mod:wp18_fse_huf;
+
+use "../src/zstd/fse_huf.npk".*;
+
+func:alloc_u16_list = List<uint16>(int64:cap) never fails {
+    List<uint16>:lst = raw list_init::<uint16>(cap);
+    int64:i = 0i64;
+    while (i < cap) decreases (cap - i) {
+        drop list_push(@lst, 0u16);
+        i = i + 1i64;
+    }
+    pass lst;
+};
+
+func:alloc_i16_list = List<int16>(int64:cap) never fails {
+    List<int16>:lst = raw list_init::<int16>(cap);
+    int64:i = 0i64;
+    while (i < cap) decreases (cap - i) {
+        drop list_push(@lst, 0i16);
+        i = i + 1i64;
+    }
+    pass lst;
+};
+
+func:alloc_i64_list = List<int64>(int64:cap) never fails {
+    List<int64>:lst = raw list_init::<int64>(cap);
+    int64:i = 0i64;
+    while (i < cap) decreases (cap - i) {
+        drop list_push(@lst, 0i64);
+        i = i + 1i64;
+    }
+    pass lst;
+};
+
+func:alloc_fse_dtable = List<FseDecodeEntry>(int64:cap) never fails {
+    List<FseDecodeEntry>:lst = raw list_init::<FseDecodeEntry>(cap);
+    FseDecodeEntry:zero_e = FseDecodeEntry{
+        new_state_base: 0u16,
+        symbol: 0u8,
+        nb_bits: 0u8,
+        seq_base: 0u32,
+        seq_extra: 0u8
+    };
+    int64:i = 0i64;
+    while (i < cap) decreases (cap - i) {
+        drop list_push(@lst, zero_e);
+        i = i + 1i64;
+    }
+    pass lst;
+};
+
+func:alloc_fse_sym_tt = List<FseSymTransform>(int64:cap) never fails {
+    List<FseSymTransform>:lst = raw list_init::<FseSymTransform>(cap);
+    FseSymTransform:zero_t = FseSymTransform{
+        delta_nb_bits: 0i64,
+        delta_find_state: 0i64
+    };
+    int64:i = 0i64;
+    while (i < cap) decreases (cap - i) {
+        drop list_push(@lst, zero_t);
+        i = i + 1i64;
+    }
+    pass lst;
+};
+
+func:read_u16_le = int64(fixed uint8[]:b, int64:off) never fails {
+    if ((off < 0i64) || (off > b.len - 2i64)) { pass -1i64; }
+    pass ((b[off] => int64) | ((b[off + 1i64] => int64) << 8i64));
+};
+
+func:read_u32_le = int64(fixed uint8[]:b, int64:off) never fails {
+    if ((off < 0i64) || (off > b.len - 4i64)) { pass -1i64; }
+    int64:b0 = b[off] => int64;
+    int64:b1 = b[off + 1i64] => int64;
+    int64:b2 = b[off + 2i64] => int64;
+    int64:b3 = b[off + 3i64] => int64;
+    pass (b0 | (b1 << 8i64) | (b2 << 16i64) | (b3 << 24i64));
+};
+
+func:write_u16_le = bool(uint8[]:b, int64:off, uint16:v) never fails {
+    if ((off < 0i64) || (off > b.len - 2i64)) { pass false; }
+    b[off] = (v & 0FFhexu16) =>! uint8;
+    b[off + 1i64] = ((v >> 8u16) & 0FFhexu16) =>! uint8;
+    pass true;
+};
+
+func:write_u32_le = bool(uint8[]:b, int64:off, uint32:v) never fails {
+    if ((off < 0i64) || (off > b.len - 4i64)) { pass false; }
+    b[off] = (v & 0FFhexu32) =>! uint8;
+    b[off + 1i64] = ((v >> 8u32) & 0FFhexu32) =>! uint8;
+    b[off + 2i64] = ((v >> 16u32) & 0FFhexu32) =>! uint8;
+    b[off + 3i64] = ((v >> 24u32) & 0FFhexu32) =>! uint8;
+    pass true;
+};
+
+func:classify_err = uint8(CmpStatus:err) pure never fails {
+    if (err == CmpStatus.Ok)                            { pass 0u8; }
+    if (err == CmpStatus.ErrInvalidFseTable)            { pass 1u8; }
+    if (err == CmpStatus.ErrCorruptedBackwardBitstream) { pass 2u8; }
+    if (err == CmpStatus.ErrOversubscribedTree)         { pass 3u8; }
+    if (err == CmpStatus.ErrInvalidHeader)              { pass 4u8; }
+    if (err == CmpStatus.ErrTruncatedInput)             { pass 5u8; }
+    pass 9u8;
+};
+
+func:kind_from_id = ZstdFseKind(int64:id) pure never fails {
+    if (id == 0i64) { pass ZstdFseKind.LitLen; }
+    if (id == 1i64) { pass ZstdFseKind.Offset; }
+    if (id == 2i64) { pass ZstdFseKind.MatchLen; }
+    pass ZstdFseKind.HufWeight;
+};
+
+// NIKOS static-analysis proof harness covering FSE accuracy-log caps (9/8/9 & 6),
+// predefined & RLE FSE builders, FSE normalize/serialize/CTable/DTable round-trips,
+// 11-bit HUF caps, 1-stream & 4-stream HUF literal decode/encode, and 0x00 missing-sentinel rejection.
+pub func:nikos_proof_harness = int32() never fails {
+    // Part A: Small stack arrays (<= 64 elements) for fast, deep NIKOS verification.
+    if (((raw fse_kind_max_log(ZstdFseKind.LitLen)) != 9i64)
+        || ((raw fse_kind_max_log(ZstdFseKind.Offset)) != 8i64)
+        || ((raw fse_kind_max_log(ZstdFseKind.MatchLen)) != 9i64)
+        || ((raw fse_kind_max_log(ZstdFseKind.HufWeight)) != 6i64)) {
+        pass 1i32;
+    }
+    if (((raw fse_kind_max_sym(ZstdFseKind.LitLen)) != 35i64)
+        || ((raw fse_kind_max_sym(ZstdFseKind.Offset)) != 31i64)
+        || ((raw fse_kind_max_sym(ZstdFseKind.MatchLen)) != 52i64)
+        || ((raw fse_kind_max_sym(ZstdFseKind.HufWeight)) != 12i64)) {
+        pass 2i32;
+    }
+
+    FseDecodeEntry[1]:rle_tab = [FseDecodeEntry{
+        new_state_base: 0u16, symbol: 0u8, nb_bits: 0u8, seq_base: 0u32, seq_extra: 0u8
+    }];
+    if ((raw fse_build_rle_dtable(ZstdFseKind.LitLen, 35u8, rle_tab[0i64...1i64])) != CmpStatus.Ok) {
+        pass 7i32;
+    }
+    if ((rle_tab[0i64].seq_base != 65536u32) || (rle_tab[0i64].seq_extra != 16u8) || (rle_tab[0i64].nb_bits != 0u8)) {
+        pass 8i32;
+    }
+    if ((raw fse_build_rle_dtable(ZstdFseKind.LitLen, 36u8, rle_tab[0i64...1i64])) != CmpStatus.ErrInvalidFseTable) {
+        pass 9i32;
+    }
+    if ((raw fse_build_rle_dtable(ZstdFseKind.Offset, 32u8, rle_tab[0i64...1i64])) != CmpStatus.ErrInvalidFseTable) {
+        pass 10i32;
+    }
+    if ((raw fse_build_rle_dtable(ZstdFseKind.MatchLen, 53u8, rle_tab[0i64...1i64])) != CmpStatus.ErrInvalidFseTable) {
+        pass 11i32;
+    }
+
+    // AT-CMP-15 accuracy_log cap enforcement: LL > 9, OF > 8, ML > 9, HufWeight > 6 rejected.
+    int16[54]:norm_s = [];
+    uint8[4]:cap_ll_10 = [05hexu8, 0u8, 0u8, 0u8];
+    uint8[4]:cap_of_9  = [04hexu8, 0u8, 0u8, 0u8];
+    uint8[4]:cap_hw_7  = [02hexu8, 0u8, 0u8, 0u8];
+    if ((raw fse_read_ncount(cap_ll_10[0i64...4i64], ZSTD_LL_MAX_SYM, ZSTD_LL_MAX_LOG, norm_s[0i64...54i64])).status != CmpStatus.ErrInvalidFseTable) {
+        pass 12i32;
+    }
+    if ((raw fse_read_ncount(cap_of_9[0i64...4i64], ZSTD_OF_MAX_SYM, ZSTD_OF_MAX_LOG, norm_s[0i64...54i64])).status != CmpStatus.ErrInvalidFseTable) {
+        pass 13i32;
+    }
+    if ((raw fse_read_ncount(cap_ll_10[0i64...4i64], ZSTD_ML_MAX_SYM, ZSTD_ML_MAX_LOG, norm_s[0i64...54i64])).status != CmpStatus.ErrInvalidFseTable) {
+        pass 14i32;
+    }
+    if ((raw fse_read_ncount(cap_hw_7[0i64...4i64], ZSTD_HUF_WEIGHT_MAX_SYM, ZSTD_HUF_WEIGHT_MAX_LOG, norm_s[0i64...54i64])).status != CmpStatus.ErrInvalidFseTable) {
+        pass 15i32;
+    }
+
+    // Stack 32-state (acc_log = 5) FSE normalize + write_ncount + CTable + DTable + backward stream round-trip.
+    int64[4]:hist_small = [20i64, 9i64, 0i64, 1i64];
+    int16[4]:norm_small = [0i16, 0i16, 0i16, 0i16];
+    int64:fmax = raw fse_normalize_counts(hist_small[0i64...4i64], 30i64, 3i64, 5i64, false, norm_small[0i64...4i64]);
+    if (fmax != 3i64) { pass 16i32; }
+
+    uint8[16]:fse_wire = [];
+    int64:h_len = raw fse_write_ncount(5i64, norm_small[0i64...4i64], fmax, fse_wire[0i64...16i64]);
+    if ((h_len <= 0i64) || (h_len >= 12i64)) { pass 17i32; }
+
+    uint16[32]:st_tab = [];
+    FseSymTransform[4]:stt = [];
+    if ((raw fse_build_ctable(5i64, norm_small[0i64...4i64], fmax, st_tab[0i64...32i64], stt[0i64...4i64])) != CmpStatus.Ok) {
+        pass 18i32;
+    }
+
+    uint8[6]:syms_in = [0u8, 1u8, 0u8, 3u8, 0u8, 1u8];
+    BitWriter:bw = EMPTY_WRITER;
+    int64:wpos = h_len;
+    int64:cst = raw fse_init_cstate(syms_in[5i64] => int64, st_tab[0i64...32i64], stt[0i64...4i64]);
+    if (cst < 0i64) { pass 19i32; }
+    int64:si = 4i64;
+    while (si >= 0i64) decreases (si + 1i64) {
+        cst = raw fse_encode_symbol(@bw, fse_wire[0i64...16i64], @wpos, cst, syms_in[si] => int64, st_tab[0i64...32i64], stt[0i64...4i64]);
+        if (cst < 0i64) { pass 20i32; }
+        si = si - 1i64;
+    }
+    if (!(raw write_bits(@bw, fse_wire[0i64...16i64], @wpos, (cst & 31i64) =>! uint64, 5i64))) { pass 21i32; }
+    if (!(raw write_bits(@bw, fse_wire[0i64...16i64], @wpos, 1u64, 1i64))) { pass 22i32; }
+    if (!(raw finish_write(@bw, fse_wire[0i64...16i64], @wpos))) { pass 23i32; }
+
+    FseHeaderMeta:hm32 = raw fse_read_ncount(fse_wire[0i64...wpos], 3i64, 5i64, norm_small[0i64...4i64]);
+    if ((hm32.status != CmpStatus.Ok) || (hm32.bytes_read != h_len) || (hm32.accuracy_log != 5i64)) {
+        pass 24i32;
+    }
+    uint8[2]:zero_bs = [0u8, 0u8];
+    BackwardBitReader:bad_br = raw backward_init(zero_bs[0i64...2i64]);
+    if ((raw backward_read(@bad_br, zero_bs[0i64...2i64], 0i64)).ok) { pass 25i32; }
+
+    // Part B: Heap-backed arenas for FSE predefined/DTable builders & 2048-entry 1-stream/4-stream HUF verification.
+    List<FseDecodeEntry>:pre_tab = raw alloc_fse_dtable(64i64);
+    if ((raw fse_build_predefined_dtable(ZstdFseKind.LitLen, pre_tab[0i64...64i64])) != CmpStatus.Ok) {
+        pass 3i32;
+    }
+    if ((raw fse_build_predefined_dtable(ZstdFseKind.Offset, pre_tab[0i64...32i64])) != CmpStatus.Ok) {
+        pass 4i32;
+    }
+    if ((raw fse_build_predefined_dtable(ZstdFseKind.MatchLen, pre_tab[0i64...64i64])) != CmpStatus.Ok) {
+        pass 5i32;
+    }
+    if ((raw fse_build_predefined_dtable(ZstdFseKind.HufWeight, pre_tab[0i64...64i64])) != CmpStatus.ErrInvalidFseTable) {
+        pass 6i32;
+    }
+
+    FseHeaderMeta:pm = raw fse_parse_and_build_dtable(
+        ZstdFseKind.LitLen, fse_wire[0i64...wpos], norm_s[0i64...54i64], pre_tab[0i64...64i64]
+    );
+    if ((pm.status != CmpStatus.Ok) || (pm.bytes_read != h_len) || (pm.accuracy_log != 5i64)) {
+        pass 26i32;
+    }
+    fixed uint8[]:bs_view = fse_wire[h_len...wpos];
+    BackwardBitReader:br = raw backward_init(bs_view);
+    BitValue:init_bv = raw backward_read(@br, bs_view, 5i64);
+    if (!init_bv.ok) { pass 27i32; }
+    int64:dst_st = init_bv.value =>! int64;
+    int64:di = 0i64;
+    while (di < 6i64) decreases (6i64 - di) {
+        FseDecodeEntry:de = pre_tab[dst_st];
+        if (de.symbol != syms_in[di]) { pass 28i32; }
+        if (di + 1i64 < 6i64) {
+            BitValue:step_bv = raw backward_read(@br, bs_view, de.nb_bits => int64);
+            if (!step_bv.ok) { pass 28i32; }
+            dst_st = (de.new_state_base => int64) + (step_bv.value =>! int64);
+        }
+        di = di + 1i64;
+    }
+    if ((raw backward_finish(br)) != CmpStatus.Ok) { pass 28i32; }
+    List<uint16>:huf_tab = raw alloc_u16_list(ZSTD_HUF_TABLE_SIZE);
+    uint8[2]:w_valid = [1u8, 1u8];
+    if ((raw huf_build_dtable_from_weights(w_valid[0i64...2i64], 2i64, huf_tab[0i64...ZSTD_HUF_TABLE_SIZE])) != 2i64) {
+        pass 29i32;
+    }
+    uint8[1]:w_gt11 = [12u8];
+    if ((raw huf_build_dtable_from_weights(w_gt11[0i64...1i64], 1i64, huf_tab[0i64...ZSTD_HUF_TABLE_SIZE])) != -1i64) {
+        pass 30i32;
+    }
+    uint8[2]:w_sum2048 = [11u8, 11u8];
+    if ((raw huf_build_dtable_from_weights(w_sum2048[0i64...2i64], 2i64, huf_tab[0i64...ZSTD_HUF_TABLE_SIZE])) != -1i64) {
+        pass 31i32;
+    }
+    uint8[2]:w_bad_leftover = [3u8, 1u8];
+    if ((raw huf_build_dtable_from_weights(w_bad_leftover[0i64...2i64], 2i64, huf_tab[0i64...ZSTD_HUF_TABLE_SIZE])) != -1i64) {
+        pass 32i32;
+    }
+
+    // Exercise both FSE-compressed weights (symbol 200 > 128) and 1-stream / 4-stream / treeless HUF + 0x00 sentinel checks.
+    buffer:lit_in = buffer_new(64i64);
+    int64:li = 0i64;
+    while (li < 64i64) decreases (64i64 - li) {
+        int64:m = li & 7i64;
+        if (m < 5i64) {
+            lit_in[li] = 65u8;
+        } else if (m < 7i64) {
+            lit_in[li] = 66u8;
+        } else {
+            lit_in[li] = 200u8;
+        }
+        li = li + 1i64;
+    }
+
+    buffer:enc1 = buffer_new(128i64);
+    buffer:dec1 = buffer_new(64i64);
+    int64:n1 = raw huf_encode_literals(lit_in[0i64...64i64], false, enc1[0i64...128i64]);
+    if ((n1 <= 0i64) || (n1 >= 64i64)) { pass 33i32; }
+
+    HufTableMeta:tm1 = raw huf_decode_literals(
+        enc1[0i64...n1], false, false, 0i64, huf_tab[0i64...ZSTD_HUF_TABLE_SIZE], dec1[0i64...64i64]
+    );
+    if ((tm1.status != CmpStatus.Ok) || (tm1.max_bits < 1i64) || (tm1.max_bits > 11i64)) {
+        pass 34i32;
+    }
+    li = 0i64;
+    while (li < 64i64) decreases (64i64 - li) {
+        if (dec1[li] != lit_in[li]) { pass 35i32; }
+        dec1[li] = 0u8;
+        li = li + 1i64;
+    }
+
+    // Treeless 1-stream decode reusing `huf_tab` and `tm1.max_bits`.
+    HufTableMeta:tm_tl = raw huf_decode_literals(
+        enc1[tm1.header_bytes...n1], false, true, tm1.max_bits,
+        huf_tab[0i64...ZSTD_HUF_TABLE_SIZE], dec1[0i64...64i64]
+    );
+    if ((tm_tl.status != CmpStatus.Ok) || (dec1[63i64] != lit_in[63i64])) { pass 36i32; }
+
+    // 0x00 missing-sentinel rejection on 1-stream HUF and on FSE-compressed Huffman weights!
+    uint8:saved_last = enc1[n1 - 1i64];
+    enc1[n1 - 1i64] = 0u8;
+    HufTableMeta:bad_s1 = raw huf_decode_literals(
+        enc1[0i64...n1], false, false, 0i64, huf_tab[0i64...ZSTD_HUF_TABLE_SIZE], dec1[0i64...64i64]
+    );
+    if (bad_s1.status != CmpStatus.ErrCorruptedBackwardBitstream) { pass 37i32; }
+    enc1[n1 - 1i64] = saved_last;
+
+    enc1[tm1.header_bytes - 1i64] = 0u8;
+    HufTableMeta:bad_fse_w = raw huf_decode_literals(
+        enc1[0i64...n1], false, false, 0i64, huf_tab[0i64...ZSTD_HUF_TABLE_SIZE], dec1[0i64...64i64]
+    );
+    if (bad_fse_w.status != CmpStatus.ErrCorruptedBackwardBitstream) { pass 38i32; }
+
+    // 4-stream encode/decode + 0x00 missing-sentinel rejection.
+    buffer:enc4 = buffer_new(128i64);
+    int64:n4 = raw huf_encode_literals(lit_in[0i64...64i64], true, enc4[0i64...128i64]);
+    if ((n4 <= 0i64) || (n4 >= 64i64)) { pass 39i32; }
+    HufTableMeta:tm4 = raw huf_decode_literals(
+        enc4[0i64...n4], true, false, 0i64, huf_tab[0i64...ZSTD_HUF_TABLE_SIZE], dec1[0i64...64i64]
+    );
+    if ((tm4.status != CmpStatus.Ok) || (dec1[7i64] != 200u8)) { pass 40i32; }
+
+    enc4[n4 - 1i64] = 0u8;
+    HufTableMeta:bad_s4 = raw huf_decode_literals(
+        enc4[0i64...n4], true, false, 0i64, huf_tab[0i64...ZSTD_HUF_TABLE_SIZE], dec1[0i64...64i64]
+    );
+    if (bad_s4.status != CmpStatus.ErrCorruptedBackwardBitstream) { pass 41i32; }
+
+    pass 0i32;
+};
+
+func:self_unit_tests = int32() never fails {
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { pass rc; }
+
+    // Direct 4-bit Huffman weights (`headerByte >= 128`) & 4-stream `regen == 6` / `regen == 5` boundary check.
+    List<uint16>:huf_tab = raw alloc_u16_list(ZSTD_HUF_TABLE_SIZE);
+    // headerByte = 128 -> num_weights = 1, byte1 = 0x10 (weight[0]=1, deduced weight[1]=1, max_bits=1).
+    // 4-stream jump table: s1=1, s2=1, s3=1; streams: 0b00000100 (2 zeros + sentinel = 0x04) x 3, stream4 = 0x01 (0 bits + sentinel).
+    uint8[12]:four_regen6 = [128u8, 10hexu8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 4u8, 4u8, 4u8, 1u8];
+    uint8[6]:out6 = [];
+    HufTableMeta:m6 = raw huf_decode_literals(
+        four_regen6[0i64...12i64], true, false, 0i64, huf_tab[0i64...ZSTD_HUF_TABLE_SIZE], out6[0i64...6i64]
+    );
+    if ((m6.status != CmpStatus.Ok) || (out6[5i64] != 0u8)) { pass 42i32; }
+
+    uint8[5]:out5 = [];
+    HufTableMeta:m5 = raw huf_decode_literals(
+        four_regen6[0i64...12i64], true, false, 0i64, huf_tab[0i64...ZSTD_HUF_TABLE_SIZE], out5[0i64...5i64]
+    );
+    if (m5.status != CmpStatus.ErrInvalidHeader) { pass 43i32; }
+
+    pass 0i32;
+};
+
+func:pack_fse_entry = bool(uint8[]:dst, int64:off, FseDecodeEntry:e) never fails {
+    if ((off < 0i64) || (off > dst.len - 12i64)) { pass false; }
+    if (!(raw write_u16_le(dst, off, e.new_state_base))) { pass false; }
+    dst[off + 2i64] = e.symbol;
+    dst[off + 3i64] = e.nb_bits;
+    if (!(raw write_u32_le(dst, off + 4i64, e.seq_base))) { pass false; }
+    if (!(raw write_u32_le(dst, off + 8i64, e.seq_extra => uint32))) { pass false; }
+    pass true;
+};
+
+func:run_batch_cases = int32(cstring:in_path, cstring:out_path) never fails {
+    Result<string>:rd = read_file(in_path);
+    if (rd.is_error) { pass 70i32; }
+    int64:flen = rd.value.len;
+    if (flen < 4i64) { pass 71i32; }
+    buffer:in_buf = buffer_new(flen);
+    int64:bi = 0i64;
+    while (bi < flen) decreases (flen - bi) {
+        in_buf[bi] = rd.value.ptr[bi];
+        bi = bi + 1i64;
+    }
+    fixed uint8[]:in_bytes = in_buf[0i64...flen];
+
+    int64:num_cases = raw read_u32_le(in_bytes, 0i64);
+    if (num_cases < 0i64) { pass 72i32; }
+
+    // Pass 1: Compute exact conservative output buffer size across all cases.
+    int64:scan_off = 4i64;
+    int64:out_cap = 64i64;
+    int64:ci = 0i64;
+    while (ci < num_cases) decreases (num_cases - ci) {
+        if (scan_off + 16i64 > in_bytes.len) { pass 73i32; }
+        int64:kind = in_bytes[scan_off] => int64;
+        int64:p1 = raw read_u32_le(in_bytes, scan_off + 4i64);
+        int64:p2 = raw read_u32_le(in_bytes, scan_off + 8i64);
+        int64:plen = raw read_u32_le(in_bytes, scan_off + 12i64);
+        if ((p1 < 0i64) || (p2 < 0i64) || (plen < 0i64) || (scan_off + 16i64 + plen > in_bytes.len)) {
+            pass 74i32;
+        }
+        scan_off = scan_off + 16i64 + plen;
+        out_cap = out_cap + 32i64;
+        if (kind == 0i64) {
+            out_cap = out_cap + p1;
+        } else if (kind == 1i64) {
+            out_cap = out_cap + plen + 512i64;
+        } else if (kind == 2i64) {
+            out_cap = out_cap + p2 + 6400i64;
+        } else if (kind == 3i64) {
+            out_cap = out_cap + (2i64 * plen) + 512i64;
+        } else {
+            out_cap = out_cap + 2048i64;
+        }
+        ci = ci + 1i64;
+    }
+
+    buffer:out_buf = buffer_new(out_cap);
+    int64:out_off = 0i64;
+
+    List<uint16>:shared_huf = raw alloc_u16_list(ZSTD_HUF_TABLE_SIZE);
+    List<uint16>:check_huf = raw alloc_u16_list(ZSTD_HUF_TABLE_SIZE);
+    List<FseDecodeEntry>:fse_dtab = raw alloc_fse_dtable(ZSTD_FSE_MAX_TABLE_SIZE);
+    List<int16>:fse_norm = raw alloc_i16_list(64i64);
+    List<int64>:fse_hist = raw alloc_i64_list(64i64);
+    List<uint16>:fse_ctab = raw alloc_u16_list(ZSTD_FSE_MAX_TABLE_SIZE);
+    List<FseSymTransform>:fse_stt = raw alloc_fse_sym_tt(64i64);
+    int64:shared_prev_max_bits = 0i64;
+
+    int64:in_off = 4i64;
+    ci = 0i64;
+    while (ci < num_cases) decreases (num_cases - ci) {
+        int64:kind = in_bytes[in_off] => int64;
+        int64:flags = in_bytes[in_off + 1i64] => int64;
+        int64:p1 = raw read_u32_le(in_bytes, in_off + 4i64);
+        int64:p2 = raw read_u32_le(in_bytes, in_off + 8i64);
+        int64:plen = raw read_u32_le(in_bytes, in_off + 12i64);
+        fixed uint8[]:src = in_bytes[(in_off + 16i64)...(in_off + 16i64 + plen)];
+        in_off = in_off + 16i64 + plen;
+
+        if (kind == 0i64) {
+            // HUF decode literals (`flags & 1` = four_streams, `flags & 2` = treeless, `p1` = regen_len).
+            bool:four_s = ((flags & 1i64) != 0i64);
+            bool:treeless = ((flags & 2i64) != 0i64);
+            if ((flags & 4i64) != 0i64) {
+                shared_prev_max_bits = 0i64;
+            }
+            int64:d_alloc = is (p1 > 0i64) : p1 : 1i64;
+            buffer:dec_b = buffer_new(d_alloc);
+            HufTableMeta:tm = raw huf_decode_literals(
+                src, four_s, treeless, shared_prev_max_bits,
+                shared_huf[0i64...ZSTD_HUF_TABLE_SIZE], dec_b[0i64...p1]
+            );
+            if ((tm.status == CmpStatus.Ok) && (!treeless)) {
+                shared_prev_max_bits = tm.max_bits;
+            }
+            int64:emit_n = is (tm.status == CmpStatus.Ok) : p1 : 0i64;
+            out_buf[out_off] = raw classify_err(tm.status);
+            out_buf[out_off + 1i64] = tm.max_bits =>! uint8;
+            if (!(raw write_u16_le(out_buf[0i64...out_cap], out_off + 2i64, tm.header_bytes =>! uint16))) { pass 80i32; }
+            if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 4i64, 0u32))) { pass 80i32; }
+            if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 8i64, 0u32))) { pass 80i32; }
+            if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 12i64, emit_n =>! uint32))) { pass 80i32; }
+            out_off = out_off + 16i64;
+            int64:k = 0i64;
+            while (k < emit_n) decreases (emit_n - k) {
+                out_buf[out_off + k] = dec_b[k];
+                k = k + 1i64;
+            }
+            out_off = out_off + emit_n;
+        } else if (kind == 1i64) {
+            // HUF encode literals + self-decode check (`flags & 1` = four_streams).
+            bool:four_s = ((flags & 1i64) != 0i64);
+            int64:ecap = plen + 256i64;
+            buffer:enc_b = buffer_new(ecap);
+            int64:enc_n = raw huf_encode_literals(src, four_s, enc_b[0i64...ecap]);
+            uint32:self_ok = 1u32;
+            uint8:mb_u8 = 0u8;
+            uint16:hb_u16 = 0u16;
+            if (enc_n > 0i64) {
+                int64:d_alloc = is (plen > 0i64) : plen : 1i64;
+                buffer:chk_b = buffer_new(d_alloc);
+                HufTableMeta:ctm = raw huf_decode_literals(
+                    enc_b[0i64...enc_n], four_s, false, 0i64,
+                    check_huf[0i64...ZSTD_HUF_TABLE_SIZE], chk_b[0i64...plen]
+                );
+                if (ctm.status != CmpStatus.Ok) {
+                    self_ok = 0u32;
+                } else {
+                    mb_u8 = ctm.max_bits =>! uint8;
+                    hb_u16 = ctm.header_bytes =>! uint16;
+                    int64:k = 0i64;
+                    while (k < plen) decreases (plen - k) {
+                        if (chk_b[k] != src[k]) { self_ok = 0u32; }
+                        k = k + 1i64;
+                    }
+                }
+            }
+            int64:emit_n = is (enc_n > 0i64) : enc_n : 0i64;
+            out_buf[out_off] = 0u8;
+            out_buf[out_off + 1i64] = mb_u8;
+            if (!(raw write_u16_le(out_buf[0i64...out_cap], out_off + 2i64, hb_u16))) { pass 81i32; }
+            if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 4i64, self_ok))) { pass 81i32; }
+            if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 8i64, 0u32))) { pass 81i32; }
+            if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 12i64, emit_n =>! uint32))) { pass 81i32; }
+            out_off = out_off + 16i64;
+            int64:k = 0i64;
+            while (k < emit_n) decreases (emit_n - k) {
+                out_buf[out_off + k] = enc_b[k];
+                k = k + 1i64;
+            }
+            out_off = out_off + emit_n;
+        } else if (kind == 2i64) {
+            // FSE parse & build dtable (`p1` = fse_kind, `p2` = 0 for header+table dump or >0 for backward symbol decode).
+            ZstdFseKind:fk = raw kind_from_id(p1);
+            FseHeaderMeta:hm = raw fse_parse_and_build_dtable(
+                fk, src, fse_norm[0i64...64i64], fse_dtab[0i64...ZSTD_FSE_MAX_TABLE_SIZE]
+            );
+            CmpStatus:final_st = hm.status;
+            int64:nsym_meta = is (hm.status == CmpStatus.Ok) : (hm.max_symbol + 1i64) : 0i64;
+            int64:tsize = is (hm.status == CmpStatus.Ok) : (1i64 << hm.accuracy_log) : 0i64;
+
+            if ((final_st == CmpStatus.Ok) && (p2 == 0i64)) {
+                int64:emit_n = (2i64 * nsym_meta) + (12i64 * tsize);
+                out_buf[out_off] = 0u8;
+                out_buf[out_off + 1i64] = hm.accuracy_log =>! uint8;
+                if (!(raw write_u16_le(out_buf[0i64...out_cap], out_off + 2i64, hm.bytes_read =>! uint16))) { pass 82i32; }
+                if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 4i64, nsym_meta =>! uint32))) { pass 82i32; }
+                if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 8i64, tsize =>! uint32))) { pass 82i32; }
+                if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 12i64, emit_n =>! uint32))) { pass 82i32; }
+                out_off = out_off + 16i64;
+                int64:s = 0i64;
+                while (s < nsym_meta) decreases (nsym_meta - s) {
+                    uint16:nv = fse_norm[s] =>! uint16;
+                    if (!(raw write_u16_le(out_buf[0i64...out_cap], out_off, nv))) { pass 82i32; }
+                    out_off = out_off + 2i64;
+                    s = s + 1i64;
+                }
+                int64:u = 0i64;
+                while (u < tsize) decreases (tsize - u) {
+                    if (!(raw pack_fse_entry(out_buf[0i64...out_cap], out_off, fse_dtab[u]))) { pass 82i32; }
+                    out_off = out_off + 12i64;
+                    u = u + 1i64;
+                }
+            } else if ((final_st == CmpStatus.Ok) && (p2 > 0i64)) {
+                buffer:dec_syms = buffer_new(p2);
+                if (hm.bytes_read >= src.len) {
+                    final_st = CmpStatus.ErrCorruptedBackwardBitstream;
+                } else {
+                    fixed uint8[]:bs = src[hm.bytes_read...src.len];
+                    BackwardBitReader:br = raw backward_init(bs);
+                    if (!(raw backward_read(@br, bs, 0i64)).ok) {
+                        final_st = CmpStatus.ErrCorruptedBackwardBitstream;
+                    } else {
+                        BitValue:iv = raw backward_read(@br, bs, hm.accuracy_log);
+                        if (!iv.ok) {
+                            final_st = CmpStatus.ErrCorruptedBackwardBitstream;
+                        } else {
+                            int64:st = iv.value =>! int64;
+                            int64:di = 0i64;
+                            while (di < p2) decreases (p2 - di) {
+                                if ((st < 0i64) || (st >= tsize)) {
+                                    final_st = CmpStatus.ErrInvalidFseTable;
+                                    break;
+                                }
+                                FseDecodeEntry:de = fse_dtab[st];
+                                dec_syms[di] = de.symbol;
+                                if (di + 1i64 < p2) {
+                                    BitValue:sv = raw backward_read(@br, bs, de.nb_bits => int64);
+                                    if (!sv.ok) {
+                                        final_st = CmpStatus.ErrCorruptedBackwardBitstream;
+                                        break;
+                                    }
+                                    st = (de.new_state_base => int64) + (sv.value =>! int64);
+                                }
+                                di = di + 1i64;
+                            }
+                            if ((final_st == CmpStatus.Ok) && ((raw backward_finish(br)) != CmpStatus.Ok)) {
+                                final_st = CmpStatus.ErrCorruptedBackwardBitstream;
+                            }
+                        }
+                    }
+                }
+                int64:emit_n = is (final_st == CmpStatus.Ok) : p2 : 0i64;
+                out_buf[out_off] = raw classify_err(final_st);
+                out_buf[out_off + 1i64] = hm.accuracy_log =>! uint8;
+                if (!(raw write_u16_le(out_buf[0i64...out_cap], out_off + 2i64, hm.bytes_read =>! uint16))) { pass 82i32; }
+                if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 4i64, nsym_meta =>! uint32))) { pass 82i32; }
+                if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 8i64, 0u32))) { pass 82i32; }
+                if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 12i64, emit_n =>! uint32))) { pass 82i32; }
+                out_off = out_off + 16i64;
+                int64:k = 0i64;
+                while (k < emit_n) decreases (emit_n - k) {
+                    out_buf[out_off + k] = dec_syms[k];
+                    k = k + 1i64;
+                }
+                out_off = out_off + emit_n;
+            } else {
+                out_buf[out_off] = raw classify_err(final_st);
+                out_buf[out_off + 1i64] = 0u8;
+                if (!(raw write_u16_le(out_buf[0i64...out_cap], out_off + 2i64, 0u16))) { pass 82i32; }
+                if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 4i64, 0u32))) { pass 82i32; }
+                if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 8i64, 0u32))) { pass 82i32; }
+                if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 12i64, 0u32))) { pass 82i32; }
+                out_off = out_off + 16i64;
+            }
+        } else if (kind == 3i64) {
+            // FSE normalize + write_ncount + CTable + backward encode + DTable self-check (`p1` = kind, `p2` = acc_log).
+            ZstdFseKind:fk = raw kind_from_id(p1);
+            int64:max_cap = raw fse_kind_max_sym(fk);
+            bool:no_single = ((flags & 1i64) != 0i64);
+            int64:z = 0i64;
+            while (z < 64i64) decreases (64i64 - z) {
+                fse_hist[z] = 0i64;
+                z = z + 1i64;
+            }
+            int64:obs_max = 0i64;
+            bool:bad_sym = (plen <= 0i64);
+            int64:i = 0i64;
+            while (i < plen) decreases (plen - i) {
+                int64:sv = src[i] => int64;
+                if (sv > max_cap) {
+                    bad_sym = true;
+                } else {
+                    fse_hist[sv] = fse_hist[sv] + 1i64;
+                    if (sv > obs_max) { obs_max = sv; }
+                }
+                i = i + 1i64;
+            }
+            CmpStatus:rst = CmpStatus.Ok;
+            uint32:rt_ok = 0u32;
+            int64:hdr_sz = 0i64;
+            int64:wire_len = 0i64;
+            int64:wcap = (2i64 * plen) + 256i64;
+            buffer:wire = buffer_new(wcap);
+
+            if (bad_sym) {
+                rst = CmpStatus.ErrInvalidFseTable;
+            } else {
+                int64:fmax = raw fse_normalize_counts(
+                    fse_hist[0i64...64i64], plen, obs_max, p2, no_single, fse_norm[0i64...64i64]
+                );
+                if (fmax < 0i64) {
+                    rst = CmpStatus.ErrInvalidFseTable;
+                } else {
+                    hdr_sz = raw fse_write_ncount(p2, fse_norm[0i64...64i64], fmax, wire[0i64...wcap]);
+                    if (hdr_sz <= 0i64) {
+                        rst = CmpStatus.ErrInvalidFseTable;
+                    } else {
+                        rst = raw fse_build_ctable(
+                            p2, fse_norm[0i64...64i64], fmax,
+                            fse_ctab[0i64...ZSTD_FSE_MAX_TABLE_SIZE], fse_stt[0i64...64i64]
+                        );
+                        if (rst == CmpStatus.Ok) {
+                            BitWriter:bw = EMPTY_WRITER;
+                            int64:wpos = hdr_sz;
+                            int64:cst = raw fse_init_cstate(
+                                src[plen - 1i64] => int64,
+                                fse_ctab[0i64...ZSTD_FSE_MAX_TABLE_SIZE], fse_stt[0i64...64i64]
+                            );
+                            if (cst < 0i64) {
+                                rst = CmpStatus.ErrInvalidFseTable;
+                            } else {
+                                int64:si = plen - 2i64;
+                                while (si >= 0i64) decreases (si + 1i64) {
+                                    cst = raw fse_encode_symbol(
+                                        @bw, wire[0i64...wcap], @wpos, cst, src[si] => int64,
+                                        fse_ctab[0i64...ZSTD_FSE_MAX_TABLE_SIZE], fse_stt[0i64...64i64]
+                                    );
+                                    if (cst < 0i64) {
+                                        rst = CmpStatus.ErrInvalidFseTable;
+                                        break;
+                                    }
+                                    si = si - 1i64;
+                                }
+                            }
+                            if (rst == CmpStatus.Ok) {
+                                int64:mask = (1i64 << p2) - 1i64;
+                                if ((!(raw write_bits(@bw, wire[0i64...wcap], @wpos, (cst & mask) =>! uint64, p2)))
+                                    || (!(raw write_bits(@bw, wire[0i64...wcap], @wpos, 1u64, 1i64)))
+                                    || (!(raw finish_write(@bw, wire[0i64...wcap], @wpos)))) {
+                                    rst = CmpStatus.ErrInvalidFseTable;
+                                } else {
+                                    wire_len = wpos;
+                                    // Self-decode verification.
+                                    FseHeaderMeta:hm = raw fse_parse_and_build_dtable(
+                                        fk, wire[0i64...wire_len], fse_norm[0i64...64i64],
+                                        fse_dtab[0i64...ZSTD_FSE_MAX_TABLE_SIZE]
+                                    );
+                                    if ((hm.status == CmpStatus.Ok) && (hm.bytes_read == hdr_sz) && (hm.accuracy_log == p2)) {
+                                        fixed uint8[]:bs = wire[hdr_sz...wire_len];
+                                        BackwardBitReader:br = raw backward_init(bs);
+                                        BitValue:iv = raw backward_read(@br, bs, p2);
+                                        if (iv.ok) {
+                                            int64:st = iv.value =>! int64;
+                                            bool:all_eq = true;
+                                            int64:di = 0i64;
+                                            while (di < plen) decreases (plen - di) {
+                                                FseDecodeEntry:de = fse_dtab[st];
+                                                if (de.symbol != src[di]) { all_eq = false; }
+                                                if (di + 1i64 < plen) {
+                                                    BitValue:sv = raw backward_read(@br, bs, de.nb_bits => int64);
+                                                    if (!sv.ok) {
+                                                        all_eq = false;
+                                                        break;
+                                                    }
+                                                    st = (de.new_state_base => int64) + (sv.value =>! int64);
+                                                }
+                                                di = di + 1i64;
+                                            }
+                                            if (all_eq && ((raw backward_finish(br)) == CmpStatus.Ok)) {
+                                                rt_ok = 1u32;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            int64:emit_n = is (rst == CmpStatus.Ok) : wire_len : 0i64;
+            out_buf[out_off] = raw classify_err(rst);
+            out_buf[out_off + 1i64] = p2 =>! uint8;
+            if (!(raw write_u16_le(out_buf[0i64...out_cap], out_off + 2i64, hdr_sz =>! uint16))) { pass 83i32; }
+            if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 4i64, rt_ok))) { pass 83i32; }
+            if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 8i64, 0u32))) { pass 83i32; }
+            if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 12i64, emit_n =>! uint32))) { pass 83i32; }
+            out_off = out_off + 16i64;
+            int64:k = 0i64;
+            while (k < emit_n) decreases (emit_n - k) {
+                out_buf[out_off + k] = wire[k];
+                k = k + 1i64;
+            }
+            out_off = out_off + emit_n;
+        } else {
+            // kind == 4: Dump Predefined LL (64), OF (32), ML (64) FSE decode tables (160 * 12 = 1920 B).
+            CmpStatus:s_ll = raw fse_build_predefined_dtable(ZstdFseKind.LitLen, fse_dtab[0i64...64i64]);
+            if (s_ll != CmpStatus.Ok) { pass 84i32; }
+            out_buf[out_off] = 0u8;
+            out_buf[out_off + 1i64] = 160u8;
+            if (!(raw write_u16_le(out_buf[0i64...out_cap], out_off + 2i64, 0u16))) { pass 84i32; }
+            if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 4i64, 160u32))) { pass 84i32; }
+            if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 8i64, 0u32))) { pass 84i32; }
+            if (!(raw write_u32_le(out_buf[0i64...out_cap], out_off + 12i64, 1920u32))) { pass 84i32; }
+            out_off = out_off + 16i64;
+
+            int64:u = 0i64;
+            while (u < 64i64) decreases (64i64 - u) {
+                if (!(raw pack_fse_entry(out_buf[0i64...out_cap], out_off, fse_dtab[u]))) { pass 84i32; }
+                out_off = out_off + 12i64;
+                u = u + 1i64;
+            }
+            if ((raw fse_build_predefined_dtable(ZstdFseKind.Offset, fse_dtab[0i64...32i64])) != CmpStatus.Ok) {
+                pass 84i32;
+            }
+            u = 0i64;
+            while (u < 32i64) decreases (32i64 - u) {
+                if (!(raw pack_fse_entry(out_buf[0i64...out_cap], out_off, fse_dtab[u]))) { pass 84i32; }
+                out_off = out_off + 12i64;
+                u = u + 1i64;
+            }
+            if ((raw fse_build_predefined_dtable(ZstdFseKind.MatchLen, fse_dtab[0i64...64i64])) != CmpStatus.Ok) {
+                pass 84i32;
+            }
+            u = 0i64;
+            while (u < 64i64) decreases (64i64 - u) {
+                if (!(raw pack_fse_entry(out_buf[0i64...out_cap], out_off, fse_dtab[u]))) { pass 84i32; }
+                out_off = out_off + 12i64;
+                u = u + 1i64;
+            }
+        }
+        ci = ci + 1i64;
+    }
+
+    uint8[]:final_view = out_buf[0i64...out_off];
+    Result<NIL>:wr = write_file(out_path, string_from_bytes(final_view.ptr, final_view.len));
+    if (wr.is_error) { pass 87i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 90i32; }
+    int32:rc = raw self_unit_tests();
+    if (rc != 0i32) { exit rc; }
+    if (argv.len >= 3i64) {
+        rc = raw run_batch_cases(argv[1i64], argv[2i64]);
+        if (rc != 0i32) { exit rc; }
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
