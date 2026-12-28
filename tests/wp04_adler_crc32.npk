@@ -1,0 +1,307 @@
+mod:wp04_adler_crc32;
+
+use "../src/checksum/adler_crc32.npk".*;
+use "../src/session/bit_io.npk".*;
+
+// Independent bit-exact single-byte reference oracles (RFC 1950 §9, RFC 1952 §8).
+func:ref_adler32_byte = uint32(uint32:state, uint8:b) pure never fails {
+    uint64:s1 = ((state => uint64) & 65535u64) + (b => uint64);
+    uint64:s1_mod = is (s1 >= 65521u64) : (s1 - 65521u64) : s1;
+    uint64:s2 = (((state => uint64) >> 16u64) + s1_mod) % 65521u64;
+    pass (((s2 << 16u64) | s1_mod) =>! uint32);
+};
+
+func:ref_adler32 = uint32(uint32:init, fixed uint8[]:data) never fails {
+    uint64:s1 = ((init => uint64) & 65535u64) % 65521u64;
+    uint64:s2 = ((init => uint64) >> 16u64) % 65521u64;
+    uint32:st = ((s2 << 16u64) | s1) =>! uint32;
+    int64:i = 0i64;
+    while (i < data.len) decreases (data.len - i) {
+        st = raw ref_adler32_byte(st, data[i]);
+        i = i + 1i64;
+    }
+    pass st;
+};
+
+func:ref_crc32_raw_byte = uint32(uint32:crc_in, uint8:b) pure never fails {
+    uint32:c = crc_in ^ (b => uint32);
+    int64:bit = 0i64;
+    while (bit < 8i64) decreases (8i64 - bit) {
+        uint32:lsb = c & 1u32;
+        uint32:shifted = c >> 1u32;
+        c = is (lsb != 0u32) : (shifted ^ 0EDB88320hexu32) : shifted;
+        bit = bit + 1i64;
+    }
+    pass c;
+};
+
+func:ref_crc32 = uint32(uint32:init, fixed uint8[]:data) never fails {
+    uint32:c = init ^ 0FFFFFFFFhexu32;
+    int64:i = 0i64;
+    while (i < data.len) decreases (data.len - i) {
+        c = raw ref_crc32_raw_byte(c, data[i]);
+        i = i + 1i64;
+    }
+    pass (c ^ 0FFFFFFFFhexu32);
+};
+
+// Fixed NIKOS proof harness exercising empty, unreduced-init, multi-iteration
+// 8-byte and 16-byte fast loops, tail loops, and FHCRC without heap allocation.
+pub func:nikos_proof_harness = int32() never fails {
+    uint8[36]:sample = [
+        49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8,
+        97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8,
+        106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8,
+        115u8, 116u8, 117u8, 118u8, 119u8, 120u8, 121u8, 122u8, 255u8
+    ];
+
+    // Empty inputs: normal and unreduced 0xFFFF_FFFF states.
+    if ((raw adler32_update(ADLER32_INIT, sample[0i64...0i64])) != 1u32) { pass 1i32; }
+    if ((raw adler32_update(0FFFFFFFFhexu32, sample[0i64...0i64])) != 0000E000Ehexu32) { pass 2i32; }
+    if ((raw crc32_update(CRC32_INIT, sample[0i64...0i64])) != 0u32) { pass 3i32; }
+
+    // RFC 1950 "abc" -> 0x024D0127 and RFC 1952 "123456789" -> 0xCBF43926.
+    uint32:ad_abc = raw adler32_update(ADLER32_INIT, sample[9i64...12i64]);
+    if (ad_abc != 0024D0127hexu32) { pass 4i32; }
+    uint32:crc_19 = raw crc32_update(CRC32_INIT, sample[0i64...9i64]);
+    if (crc_19 != 0CBF43926hexu32) { pass 5i32; }
+    if ((raw crc16_gzip_fhcrc(crc_19)) != 03926hexu16) { pass 6i32; }
+
+    // Exercise two 16-byte Adler steps + 4-byte tail, and four 8-byte CRC steps + 4-byte tail.
+    uint32:ad_36 = raw adler32_update(ADLER32_INIT, sample[0i64...36i64]);
+    uint32:ad_split = raw adler32_update(
+        raw adler32_update(ADLER32_INIT, sample[0i64...17i64]),
+        sample[17i64...36i64]
+    );
+    if ((ad_36 != ad_split) || (ad_36 != (raw ref_adler32(ADLER32_INIT, sample[0i64...36i64])))) {
+        pass 7i32;
+    }
+
+    uint32:crc_36 = raw crc32_update(CRC32_INIT, sample[0i64...36i64]);
+    uint32:crc_split = raw crc32_update(
+        raw crc32_update(CRC32_INIT, sample[0i64...11i64]),
+        sample[11i64...36i64]
+    );
+    if ((crc_36 != crc_split) || (crc_36 != (raw ref_crc32(CRC32_INIT, sample[0i64...36i64])))) {
+        pass 8i32;
+    }
+    pass 0i32;
+};
+
+// Verify every one of the 2,048 entries in CRC32_SLICE8 against the bit-level definition.
+func:verify_slice8_table = int32() never fails {
+    int64:i = 0i64;
+    while (i < 256i64) decreases (256i64 - i) {
+        uint32:expected = raw ref_crc32_raw_byte(0u32, i =>! uint8);
+        if (CRC32_SLICE8[i] != expected) { pass 10i32; }
+        int64:slice = 1i64;
+        while (slice < 8i64) decreases (8i64 - slice) {
+            expected = (expected >> 8u32) ^ CRC32_SLICE8[(expected & 255u32) => int64];
+            if (CRC32_SLICE8[slice * 256i64 + i] != expected) { pass 11i32; }
+            slice = slice + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass 0i32;
+};
+
+// Stress alignments 0..15, NMAX=5552 boundaries, all-0xFF overflow maxima, and chunked feeds.
+func:self_tests = int32() never fails {
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { pass rc; }
+    rc = raw verify_slice8_table();
+    if (rc != 0i32) { pass rc; }
+
+    buffer:data = buffer_new(11200i64);
+    buffer:ff = buffer_new(11120i64);
+    int64:i = 0i64;
+    while (i < data.len) decreases (data.len - i) {
+        data[i] = ((i *% 131i64 +% 17i64) ^ (i >> 5i64)) =>! uint8;
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < ff.len) decreases (ff.len - i) {
+        ff[i] = 255u8;
+        i = i + 1i64;
+    }
+
+    // All 16 alignment offsets 0..15 across lengths 0..65.
+    int64:off = 0i64;
+    while (off < 16i64) decreases (16i64 - off) {
+        int64:len = 0i64;
+        while (len <= 65i64) decreases (66i64 - len) {
+            fixed uint8[]:view = data[off...(off + len)];
+            if ((raw adler32_update(ADLER32_INIT, view)) != (raw ref_adler32(ADLER32_INIT, view))) {
+                pass 20i32;
+            }
+            if ((raw crc32_update(CRC32_INIT, view)) != (raw ref_crc32(CRC32_INIT, view))) {
+                pass 21i32;
+            }
+            len = len + 1i64;
+        }
+        off = off + 1i64;
+    }
+
+    // Exact NMAX (5552) and 2*NMAX (11104) boundaries, including worst-case 0xFFFF_FFFF + 0xFF...
+    int64[10]:nmax_lens = [5550i64, 5551i64, 5552i64, 5553i64, 5554i64,
+                           11102i64, 11103i64, 11104i64, 11105i64, 11106i64];
+    i = 0i64;
+    while (i < 10i64) decreases (10i64 - i) {
+        int64:n = nmax_lens[i];
+        fixed uint8[]:v_data = data[3i64...(3i64 + n)];
+        if ((raw adler32_update(ADLER32_INIT, v_data)) != (raw ref_adler32(ADLER32_INIT, v_data))) {
+            pass 22i32;
+        }
+        if ((raw crc32_update(CRC32_INIT, v_data)) != (raw ref_crc32(CRC32_INIT, v_data))) {
+            pass 23i32;
+        }
+        fixed uint8[]:v_ff = ff[0i64...n];
+        if ((raw adler32_update(0FFFFFFFFhexu32, v_ff)) != (raw ref_adler32(0FFFFFFFFhexu32, v_ff))) {
+            pass 24i32;
+        }
+        i = i + 1i64;
+    }
+
+    // Multi-chunk streaming equivalence across diverse chunk sizes.
+    int64:total = 11137i64;
+    uint32:expect_ad = raw adler32_update(ADLER32_INIT, data[0i64...total]);
+    uint32:expect_crc = raw crc32_update(CRC32_INIT, data[0i64...total]);
+    if ((raw crc16_gzip_fhcrc(expect_crc)) != ((expect_crc & 65535u32) =>! uint16)) { pass 25i32; }
+    int64[9]:chunks = [1i64, 3i64, 7i64, 8i64, 15i64, 16i64, 17i64, 5552i64, 5553i64];
+    i = 0i64;
+    while (i < 9i64) decreases (9i64 - i) {
+        int64:step = chunks[i];
+        uint32:ad = ADLER32_INIT;
+        uint32:crc = CRC32_INIT;
+        int64:p = 0i64;
+        while (p < total) decreases (total - p) {
+            int64:end_p = is (total - p > step) : (p + step) : total;
+            ad = raw adler32_update(ad, data[p...end_p]);
+            crc = raw crc32_update(crc, data[p...end_p]);
+            p = end_p;
+        }
+        if ((ad != expect_ad) || (crc != expect_crc)) { pass 26i32; }
+        i = i + 1i64;
+    }
+    pass 0i32;
+};
+
+// Build the shared deterministic 10 MiB + 16 B corpus (10,485,776 bytes) and
+// write (adler32, crc32) pairs for all 35 sizes (0 B..10 MiB) x 16 alignments
+// (0..15) so wp04_adler_crc32.py verifies bit-for-bit parity with Python zlib.
+func:write_digest_pair = bool(uint8[]:out, int64->:cursor, uint32:ad, uint32:crc) never fails {
+    int64:p = <-cursor;
+    uint64:packed = (ad => uint64) | ((crc => uint64) << 32u64);
+    if (!(raw store_le64(out, p, packed))) { pass false; }
+    <-cursor = p + 8i64;
+    pass true;
+};
+
+func:build_corpus_and_digests = buffer() never fails {
+    fixed int64:PRIME_BLK = 65537i64;
+    fixed int64:TOTAL_CAP = 10485776i64;  // 10 MiB + 16 B
+    buffer:corpus = buffer_new(TOTAL_CAP);
+
+    uint64:seed = 01E3779B97F4A7C15hexu64;
+    int64:i = 0i64;
+    while (i < PRIME_BLK) decreases (PRIME_BLK - i) {
+        seed = seed ^ (seed << 13u64);
+        seed = seed ^ (seed >> 7u64);
+        seed = seed ^ (seed << 17u64);
+        corpus[i] = seed =>! uint8;
+        i = i + 1i64;
+    }
+    int64:filled = PRIME_BLK;
+    int64:chunk_idx = 1i64;
+    while (filled < TOTAL_CAP) decreases (TOTAL_CAP - filled) {
+        int64:take = is (TOTAL_CAP - filled > filled) : filled : (TOTAL_CAP - filled);
+        discard(raw copy_run(corpus[0i64...TOTAL_CAP], filled, 0i64, take));
+        corpus[filled] = corpus[filled] ^ ((chunk_idx *% 73i64) =>! uint8);
+        filled = filled + take;
+        chunk_idx = chunk_idx + 1i64;
+    }
+
+    int64[35]:sizes = [
+        0i64, 1i64, 2i64, 3i64, 4i64, 7i64, 8i64, 9i64,
+        15i64, 16i64, 17i64, 31i64, 32i64, 33i64, 63i64, 64i64, 65i64,
+        255i64, 256i64, 511i64, 1024i64, 4096i64,
+        5551i64, 5552i64, 5553i64, 11103i64, 11104i64, 11105i64,
+        65535i64, 65536i64, 65537i64,
+        262144i64, 1048576i64, 4194304i64, 10485760i64
+    ];
+
+    // 35 sizes * 16 offsets = 560 pairs, plus 4 multi-chunk 10 MiB streaming pairs = 564 pairs (4,512 B).
+    buffer:out = buffer_new(564i64 * 8i64);
+    int64:cursor = 0i64;
+    int64:si = 0i64;
+    while (si < 35i64) decreases (35i64 - si) {
+        int64:sz = sizes[si];
+        int64:off = 0i64;
+        while (off < 16i64) decreases (16i64 - off) {
+            fixed uint8[]:slice = corpus[off...(off + sz)];
+            uint32:ad = raw adler32_update(ADLER32_INIT, slice);
+            uint32:crc = raw crc32_update(CRC32_INIT, slice);
+            if (!(raw write_digest_pair(out[0i64...out.len], @cursor, ad, crc))) {
+                pass buffer_new(0i64);
+            }
+            off = off + 1i64;
+        }
+        si = si + 1i64;
+    }
+
+    // Also stream the 10 MiB slice (offset 7) across 4 distinct chunk sizes.
+    int64[4]:stream_steps = [13i64, 4096i64, 5552i64, 65537i64];
+    int64:ci = 0i64;
+    while (ci < 4i64) decreases (4i64 - ci) {
+        int64:step = stream_steps[ci];
+        uint32:ad = ADLER32_INIT;
+        uint32:crc = CRC32_INIT;
+        int64:pos = 7i64;
+        int64:end_all = 7i64 + 10485760i64;
+        while (pos < end_all) decreases (end_all - pos) {
+            int64:next_p = is (end_all - pos > step) : (pos + step) : end_all;
+            ad = raw adler32_update(ad, corpus[pos...next_p]);
+            crc = raw crc32_update(crc, corpus[pos...next_p]);
+            pos = next_p;
+        }
+        if (!(raw write_digest_pair(out[0i64...out.len], @cursor, ad, crc))) {
+            pass buffer_new(0i64);
+        }
+        ci = ci + 1i64;
+    }
+    pass out;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 90i32; }
+    int32:rc = raw self_tests();
+    if (rc != 0i32) { exit rc; }
+    if (argv.len >= 2i64) {
+        buffer:digests = raw build_corpus_and_digests();
+        if (digests.len == 0i64) { exit 30i32; }
+        Result<NIL>:wr = write_file(argv[1i64], string_from_bytes(digests.ptr, digests.len));
+        if (wr.is_error) { exit 31i32; }
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
