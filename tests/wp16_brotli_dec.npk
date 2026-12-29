@@ -1,0 +1,551 @@
+mod:wp16_brotli_dec;
+
+use "../src/brotli/brotli_dec.npk".*;
+
+// Case record: 6 little-endian uint32 words, then the stream.
+fixed int64:CASE_WORDS = 24i64;
+fixed int64:BIG = 1099511627776i64;
+
+// 20 letters: two runs in one meta-block (google/brotli tests/testdata/10x10y).
+fixed uint8[12]:RUNS = [
+    1Bhexu8, 13hexu8, 0u8, 0u8, 0A4hexu8, 0B0hexu8, 0B2hexu8, 0EAhexu8, 81hexu8, 47hexu8, 2u8, 8Ahexu8
+];
+
+fixed uint8[20]:RUNS_OUT = [
+    88u8, 88u8, 88u8, 88u8, 88u8, 88u8, 88u8, 88u8, 88u8, 88u8, 89u8, 89u8, 89u8, 89u8, 89u8, 89u8, 89u8, 89u8, 89u8, 89u8
+];
+
+func:make_limits = CompressLimits(int64:max_out, int64:max_win, int64:max_ratio, int64:max_ticks) pure never fails {
+    pass CompressLimits{
+        max_output_bytes: max_out, max_window_bytes: max_win, max_expansion_ratio: max_ratio,
+        max_members: 1i64, max_header_bytes: 0i64, max_ticks: max_ticks
+    };
+};
+
+func:fresh_stream = CmpStream() pure never fails {
+    pass CmpStream{
+        id: StreamId{ i: 1i64 }, active: true, kind: CodecKind.Brotli, level: -1i32, dict: NO_DICT,
+        err: CmpStatus.Ok, total_in: 0i64, total_out: 0i64, window_used: 0i64
+    };
+};
+
+func:read_u32_le = int64(fixed uint8[]:b, int64:off) never fails {
+    if ((off < 0i64) || (off > b.len - 4i64)) { pass -1i64; }
+    pass ((b[off] => int64) | ((b[off + 1i64] => int64) << 8i64)
+        | ((b[off + 2i64] => int64) << 16i64) | ((b[off + 3i64] => int64) << 24i64));
+};
+
+func:write_u32_le = NIL(uint8[]:b, int64:off, int64:v) never fails {
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        b[off + i] = ((v >> (i * 8i64)) & 255i64) =>! uint8;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:classify_err = uint8(CmpStatus:err) pure never fails {
+    if (err == CmpStatus.Ok)                           { pass 0u8; }
+    if (err == CmpStatus.ErrInvalidHeader)             { pass 1u8; }
+    if (err == CmpStatus.ErrWindowLimitExceeded)       { pass 2u8; }
+    if (err == CmpStatus.ErrOutputLimitExceeded)       { pass 3u8; }
+    if (err == CmpStatus.ErrInvalidBlockType)          { pass 4u8; }
+    if (err == CmpStatus.ErrBlockSizeExceeded)         { pass 5u8; }
+    if (err == CmpStatus.ErrTruncatedInput)            { pass 6u8; }
+    if (err == CmpStatus.ErrUnsupportedBrotliWindow)   { pass 7u8; }
+    if (err == CmpStatus.ErrInvalidBrotliContextMap)   { pass 8u8; }
+    if (err == CmpStatus.ErrInvalidBrotliTransform)    { pass 9u8; }
+    if (err == CmpStatus.ErrDistanceBeforeWindowStart) { pass 10u8; }
+    if (err == CmpStatus.ErrTickBudgetExceeded)        { pass 11u8; }
+    if (err == CmpStatus.ErrCompressionBombDetected)   { pass 12u8; }
+    if (err == CmpStatus.ErrOversubscribedTree)        { pass 13u8; }
+    if (err == CmpStatus.ErrIncompleteTree)            { pass 14u8; }
+    if (err == CmpStatus.ErrCodeLengthOverrun)         { pass 15u8; }
+    if (err == CmpStatus.ErrRepeatWithNoPrevCodeLen)   { pass 16u8; }
+    pass 99u8;
+};
+
+func:same_bytes = bool(fixed uint8[]:a, fixed uint8[]:b) never fails {
+    if (a.len != b.len) { pass false; }
+    int64:i = 0i64;
+    while (i < a.len) decreases (a.len - i) {
+        if (a[i] != b[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// NIKOS entry point: a stream with literals and copies, whole and in the smallest
+// pieces, and a block switch that has no code. The same code runs as a unit test
+// at -O0 and -O2.
+pub func:nikos_proof_harness = int32() never fails {
+    CompressLimits:lim = raw make_limits(64i64, 4194304i64, 0i64, 0i64);
+    uint8[64]:out = [];
+    StepOutcome:r = raw brotli_decode_all(lim, RUNS[0i64...12i64], out[0i64...20i64]);
+    if ((r.status != StepStatus.StreamDone) || (r.total_in != 12i64)
+        || (!(raw same_bytes(out[0i64...20i64], RUNS_OUT[0i64...20i64])))) {
+        pass 1i32;
+    }
+    // One byte less than the meta-block declares: refused before anything is decoded.
+    r = raw brotli_decode_all(lim, RUNS[0i64...12i64], out[0i64...19i64]);
+    if ((r.err != CmpStatus.ErrOutputLimitExceeded) || (r.total_out != 0i64)) { pass 2i32; }
+
+    // The ring needs no more than the 20 bytes there are, rounded up, though the
+    // stream declares a window of 4 MiB.
+    buffer:window = buffer_new(64i64);
+    BrotliDecScratch:scratch = raw brotli_dec_scratch();
+    BrotliDecState:st = raw brotli_dec_init();
+    CmpStream:cs = raw fresh_stream();
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    int64:in_off = 0i64;
+    int64:out_off = 0i64;
+    int64:win_len = 0i64;
+    int64:left = 200i64;
+    while (left > 0i64) decreases left {
+        left = left - 1i64;
+        int64:take = is (in_off < 12i64) : 1i64 : 0i64;
+        r = raw brotli_dec_step(
+            @st, @cs, lim, @tb, @scratch, RUNS[in_off...(in_off + take)], window[0i64...win_len],
+            out[out_off...(out_off + 1i64)], FlushMode.NoFlush
+        );
+        in_off = in_off + r.bytes_read;
+        out_off = out_off + r.bytes_written;
+        if ((r.status == StepStatus.StreamDone) || (r.status == StepStatus.ErrFailed)) { break; }
+        if ((raw brotli_dec_window_request(@st)) > 0i64) { win_len = raw brotli_dec_window_request(@st); }
+    }
+    if ((r.status != StepStatus.StreamDone) || (win_len != 32i64) || (in_off != 12i64) || (out_off != 20i64)
+        || (!(raw same_bytes(out[0i64...20i64], RUNS_OUT[0i64...20i64])))) {
+        pass 3i32;
+    }
+
+    // CVE-2026-111497: an error, with or without input.
+    uint8[1]:more = [0u8];
+    uint32[1]:none = [0u32];
+    int64:cat = 0i64;
+    while (cat < 6i64) decreases (6i64 - cat) {
+        BrotliBlockSwitch:sw = raw brotli_block_switch_init(1i64, 0i64);
+        BrotliBitBuf:bb = EMPTY_BROTLI_BITBUF;
+        int64:pos = 0i64;
+        BrotliSymRead:n = raw brotli_block_switch_step(@sw, cat % 3i64, true, @bb, more[0i64...(cat / 3i64)], @pos,
+                                                       none[0i64...1i64]);
+        if ((n.status != BrotliReadStatus.ErrFailed) || (n.err != CmpStatus.ErrInvalidBlockType)) { pass 4i32; }
+        cat = cat + 1i64;
+    }
+    pass 0i32;
+};
+
+// Calls that a batch case cannot express.
+func:self_unit_tests = int32() never fails {
+    int32:hrc = raw nikos_proof_harness();
+    if (hrc != 0i32) { pass hrc; }
+
+    buffer:window = buffer_new(4096i64);
+    uint8[]:w = window[0i64...4096i64];
+    BrotliDecScratch:scratch = raw brotli_dec_scratch();
+    BrotliDecState:st = raw brotli_dec_init();
+    CmpStream:cs = raw fresh_stream();
+    CompressLimits:lim = raw make_limits(64i64, 4194304i64, 0i64, 0i64);
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    uint8[64]:out = [];
+
+    // A window request that the caller ignores becomes an error, not a loop.
+    StepOutcome:r = raw brotli_dec_step(
+        @st, @cs, lim, @tb, @scratch, RUNS[0i64...12i64], w[0i64...0i64], out[0i64...64i64], FlushMode.Finish
+    );
+    int64:taken = r.bytes_read;
+    if ((r.status != StepStatus.HasMoreOutput) || ((raw brotli_dec_window_request(@st)) != 32i64)) { pass 20i32; }
+    r = raw brotli_dec_step(
+        @st, @cs, lim, @tb, @scratch, RUNS[taken...12i64], w[0i64...31i64], out[0i64...64i64], FlushMode.Finish
+    );
+    if ((r.err != CmpStatus.ErrWindowLimitExceeded) || ((raw brotli_dec_window_request(@st)) != 0i64)) { pass 21i32; }
+
+    // Reset clears what was written, keeps the ring and starts a new stream. Only a
+    // stream that goes on in a later call leaves output in the window.
+    drop brotli_dec_reset(@st, w);
+    cs = raw fresh_stream();
+    r = raw brotli_dec_step(
+        @st, @cs, lim, @tb, @scratch, RUNS[0i64...12i64], w, out[0i64...7i64], FlushMode.Finish
+    );
+    if ((r.status != StepStatus.HasMoreOutput) || (r.total_out != 7i64) || (w[6i64] != 88u8)
+        || (cs.window_used != 7i64)) {
+        pass 22i32;
+    }
+    drop brotli_dec_reset(@st, w);
+    if ((w[0i64] != 0u8) || (w[6i64] != 0u8)) { pass 23i32; }
+    cs = raw fresh_stream();
+
+    // Calls without room for output change nothing and say so.
+    r = raw brotli_dec_step(
+        @st, @cs, lim, @tb, @scratch, RUNS[0i64...12i64], w, out[0i64...0i64], FlushMode.Finish
+    );
+    taken = r.bytes_read;
+    if ((r.status != StepStatus.HasMoreOutput) || (r.total_out != 0i64)) { pass 24i32; }
+    r = raw brotli_dec_step(
+        @st, @cs, lim, @tb, @scratch, RUNS[taken...12i64], w, out[0i64...0i64], FlushMode.Finish
+    );
+    if ((r.status != StepStatus.HasMoreOutput) || (r.bytes_read != 0i64) || (r.bytes_written != 0i64)) { pass 25i32; }
+    r = raw brotli_dec_step(
+        @st, @cs, lim, @tb, @scratch, RUNS[taken...12i64], w, out[0i64...20i64], FlushMode.Finish
+    );
+    if ((r.status != StepStatus.StreamDone) || (r.total_in != 12i64)
+        || (!(raw same_bytes(out[0i64...20i64], RUNS_OUT[0i64...20i64])))) {
+        pass 26i32;
+    }
+    // A stream that has ended reads and writes nothing more.
+    r = raw brotli_dec_step(
+        @st, @cs, lim, @tb, @scratch, RUNS[0i64...12i64], w, out[0i64...20i64], FlushMode.Finish
+    );
+    if ((r.status != StepStatus.StreamDone) || (r.bytes_read != 0i64) || (r.bytes_written != 0i64)) { pass 27i32; }
+
+    // SyncFlush is for encoders.
+    drop brotli_dec_reset(@st, w);
+    cs = raw fresh_stream();
+    r = raw brotli_dec_step(
+        @st, @cs, lim, @tb, @scratch, RUNS[0i64...12i64], w, out[0i64...20i64], FlushMode.SyncFlush
+    );
+    if (r.err != CmpStatus.ErrInvalidFlush) { pass 28i32; }
+    pass 0i32;
+};
+#[derive(Copy)]
+struct:Run = {
+    StepStatus:status;
+    CmpStatus:err;
+    int64:total_in;
+    int64:total_out;
+    int64:calls;
+    bool:ok;            // progress, window and sticky-error rules held
+};
+
+// Drive one stream in fixed chunks. With `on_demand` the window starts empty
+// and grows only when the decoder asks, as the session facade will do it.
+func:run_chunked = Run(BrotliDecState->:st, BrotliDecScratch->:scratch, CompressLimits:lim, fixed uint8[]:src,
+                       uint8[]:window, uint8[]:dst,
+                       int64:in_chunk, int64:out_chunk, bool:finish, bool:on_demand) never fails {
+    CmpStream:cs = raw fresh_stream();
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    int64:in_off = 0i64;
+    int64:out_off = 0i64;
+    int64:win_len = is (on_demand) : 0i64 : window.len;
+    int64:max_steps = (src.len + dst.len) * 2i64 + 1024i64;
+    int64:steps = 0i64;
+    bool:ok = true;
+
+    while (steps < max_steps) decreases (max_steps - steps) {
+        steps = steps + 1i64;
+        int64:take_in = is (src.len - in_off > in_chunk) : in_chunk : (src.len - in_off);
+        int64:take_out = is (dst.len - out_off > out_chunk) : out_chunk : (dst.len - out_off);
+        bool:eof = (in_off + take_in == src.len);
+        FlushMode:fl = is (finish && eof) : FlushMode.Finish : FlushMode.NoFlush;
+        StepOutcome:r = raw brotli_dec_step(
+            st, @cs, lim, @tb, scratch, src[in_off...(in_off + take_in)], window[0i64...win_len],
+            dst[out_off...(out_off + take_out)], fl
+        );
+        in_off = in_off + r.bytes_read;
+        out_off = out_off + r.bytes_written;
+        if ((r.total_out != out_off) || (cs.window_used > win_len)) { ok = false; }
+
+        if (r.status == StepStatus.ErrFailed) {
+            uint8[4]:more = [6u8, 6u8, 6u8, 6u8];
+            uint8[1]:one = [0u8];
+            StepOutcome:again = raw brotli_dec_step(
+                st, @cs, lim, @tb, scratch, more[0i64...4i64], window[0i64...win_len],
+                one[0i64...1i64], FlushMode.NoFlush
+            );
+            if ((again.status != StepStatus.ErrFailed) || (again.err != r.err)
+                || (again.bytes_read != 0i64) || (again.bytes_written != 0i64)) {
+                ok = false;
+            }
+            pass Run{ status: r.status, err: r.err, total_in: cs.total_in, total_out: cs.total_out, calls: steps, ok: ok };
+        }
+        int64:want = raw brotli_dec_window_request(st);
+        if (want > 0i64) {
+            // Never more than the limit, and only when the ring has to grow.
+            // The session replaces a window only while window_used is 0.
+            if ((r.status != StepStatus.HasMoreOutput) || (want <= win_len) || (want > lim.max_window_bytes)
+                || (want > window.len) || (cs.window_used != 0i64)) {
+                ok = false;
+            } else {
+                win_len = want;
+            }
+            if (!ok) { break; }
+            continue;
+        }
+        bool:stuck = ((r.bytes_read == 0i64) && (r.bytes_written == 0i64));
+        if ((r.status == StepStatus.StreamDone)
+            || ((r.status == StepStatus.NeedsMoreInput) && eof)
+            || ((r.status == StepStatus.HasMoreOutput) && (out_off == dst.len) && stuck)) {
+            // Finish must never end in NeedsMoreInput.
+            if (finish && (r.status == StepStatus.NeedsMoreInput)) { ok = false; }
+            pass Run{ status: r.status, err: r.err, total_in: cs.total_in, total_out: cs.total_out, calls: steps, ok: ok };
+        }
+        if (stuck) { break; }
+    }
+    pass Run{ status: StepStatus.ErrFailed, err: CmpStatus.ErrInvalidStream,
+              total_in: cs.total_in, total_out: cs.total_out, calls: steps, ok: false };
+};
+
+func:same_run = bool(Run:a, fixed uint8[]:da, Run:b, fixed uint8[]:db) never fails {
+    if ((a.status != b.status) || (a.err != b.err) || (!b.ok)) { pass false; }
+    // The ratio and the work budget are charged for whole runs, so where they
+    // stop a stream depends on its chunks.
+    if ((a.err == CmpStatus.ErrCompressionBombDetected) || (a.err == CmpStatus.ErrTickBudgetExceeded)) { pass true; }
+    if ((a.total_in != b.total_in) || (a.total_out != b.total_out)) { pass false; }
+    int64:i = 0i64;
+    while (i < a.total_out) decreases (a.total_out - i) {
+        if (da[i] != db[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:run_batch_cases = int32(cstring:in_path, cstring:out_path) never fails {
+    Result<string>:rd = read_file(in_path);
+    if (rd.is_error) { pass 80i32; }
+    int64:flen = rd.value.len;
+    if (flen < 4i64) { pass 81i32; }
+    buffer:in_buf = buffer_new(flen);
+    int64:bi = 0i64;
+    while (bi < flen) decreases (flen - bi) {
+        in_buf[bi] = rd.value.ptr[bi];
+        bi = bi + 1i64;
+    }
+    fixed uint8[]:blob = in_buf[0i64...flen];
+    int64:num_cases = raw read_u32_le(blob, 0i64);
+
+    int64:cursor = 4i64;
+    int64:out_total = 16i64;
+    int64:max_out = 1i64;
+    int64:max_win = 1024i64;
+    int64:ci = 0i64;
+    while (ci < num_cases) decreases (num_cases - ci) {
+        int64:slen = raw read_u32_le(blob, cursor + 20i64);
+        int64:ocap = raw read_u32_le(blob, cursor + 4i64);
+        int64:wcap = raw read_u32_le(blob, cursor + 8i64);
+        if ((slen < 0i64) || (ocap < 0i64) || (wcap < 0i64)
+            || (cursor > flen - CASE_WORDS - slen)) {
+            pass 82i32;
+        }
+        if (ocap > max_out) { max_out = ocap; }
+        if (wcap > max_win) { max_win = wcap; }
+        out_total = out_total + 16i64 + ocap;
+        cursor = cursor + CASE_WORDS + slen;
+        ci = ci + 1i64;
+    }
+
+    buffer:out_file = buffer_new(out_total);
+    buffer:win = buffer_new(max_win);
+    buffer:base = buffer_new(max_out);
+    buffer:other = buffer_new(max_out);
+    BrotliDecScratch:scratch = raw brotli_dec_scratch();
+    BrotliDecState:st = raw brotli_dec_init();
+    int64:out_off = 0i64;
+
+    cursor = 4i64;
+    ci = 0i64;
+    while (ci < num_cases) decreases (num_cases - ci) {
+        int64:flags = raw read_u32_le(blob, cursor);
+        int64:ocap = raw read_u32_le(blob, cursor + 4i64);
+        int64:wcap = raw read_u32_le(blob, cursor + 8i64);
+        CompressLimits:lim = raw make_limits(
+            ocap, wcap, raw read_u32_le(blob, cursor + 12i64), raw read_u32_le(blob, cursor + 16i64)
+        );
+        int64:slen = raw read_u32_le(blob, cursor + 20i64);
+        cursor = cursor + CASE_WORDS;
+        fixed uint8[]:src = blob[cursor...(cursor + slen)];
+        cursor = cursor + slen;
+        bool:finish = ((flags & 1i64) != 0i64);
+
+        uint8[]:w = win[0i64...max_win];
+        uint8[]:d0 = base[0i64...ocap];
+        drop brotli_dec_reset(@st, w);
+        Run:r0 = raw run_chunked(@st, @scratch, lim, src, w, d0,
+            1073741824i64, 1073741824i64, finish, false);
+        uint8:parity = is (r0.ok) : 1u8 : 0u8;
+
+        // Chunk shapes: 1/1, 7/5, 4096/1000 and 65536/65536. Even modes grow the window on demand.
+        fixed int64[4]:ins = [1i64, 7i64, 4096i64, 65536i64];
+        fixed int64[4]:outs = [1i64, 5i64, 1000i64, 65536i64];
+        int64:m = 0i64;
+        while (m < 4i64) decreases (4i64 - m) {
+            if ((flags & (2i64 << m)) != 0i64) {
+                uint8[]:d1 = other[0i64...ocap];
+                bool:on_demand = ((m & 1i64) == 0i64);
+                // Reset with the window the next step will see.
+                drop brotli_dec_reset(@st, w[0i64...(is (on_demand) : 0i64 : max_win)]);
+                Run:r1 = raw run_chunked(@st, @scratch, lim, src, w, d1,
+                    ins[m], outs[m], finish, on_demand);
+                if (!(raw same_run(r0, d0, r1, d1))) { parity = (2i64 + m) =>! uint8; }
+            }
+            m = m + 1i64;
+        }
+        if ((flags & 32i64) != 0i64) {
+            uint8[]:d2 = other[0i64...ocap];
+            StepOutcome:ra = raw brotli_decode_all(lim, src, d2);
+            Run:r2 = Run{ status: ra.status, err: ra.err, total_in: ra.total_in, total_out: ra.total_out, calls: 1i64,
+                          ok: (ra.bytes_read == ra.total_in) && (ra.bytes_written == ra.total_out) };
+            if (!(raw same_run(r0, d0, r2, d2))) { parity = 6u8; }
+        }
+
+        uint8[]:of = out_file[0i64...out_total];
+        of[out_off] = is (r0.status == StepStatus.StreamDone) : 0u8
+            : (is (r0.status == StepStatus.NeedsMoreInput) : 1u8
+                : (is (r0.status == StepStatus.HasMoreOutput) : 2u8 : 3u8));
+        of[out_off + 1i64] = raw classify_err(r0.err);
+        of[out_off + 2i64] = parity;
+        drop write_u32_le(of, out_off + 4i64, r0.total_in);
+        drop write_u32_le(of, out_off + 8i64, r0.total_out);
+        drop write_u32_le(of, out_off + 12i64, r0.calls);
+        out_off = out_off + 16i64;
+        int64:k = 0i64;
+        while (k < r0.total_out) decreases (r0.total_out - k) {
+            of[out_off + k] = d0[k];
+            k = k + 1i64;
+        }
+        out_off = out_off + r0.total_out;
+        ci = ci + 1i64;
+    }
+
+    uint8[]:view = out_file[0i64...out_off];
+    Result<NIL>:wr = write_file(out_path, string_from_bytes(view.ptr, view.len));
+    if (wr.is_error) { pass 85i32; }
+    pass 0i32;
+};
+
+func:load_file = buffer(cstring:path) never fails {
+    Result<string>:rd = read_file(path);
+    if (rd.is_error) { pass buffer_new(0i64); }
+    int64:n = rd.value.len;
+    buffer:b = buffer_new(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        b[i] = rd.value.ptr[i];
+        i = i + 1i64;
+    }
+    pass b;
+};
+
+// One stream in steps of at most 64 KiB in and out. Returns its output size, or -1.
+func:decode_steps = int64(BrotliDecState->:st, BrotliDecScratch->:scratch, CompressLimits:lim, fixed uint8[]:src,
+                          uint8[]:window, uint8[]:dst) never fails {
+    CmpStream:cs = raw fresh_stream();
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    int64:in_off = 0i64;
+    int64:out_off = 0i64;
+    int64:left = src.len + dst.len + 64i64;
+    while (left > 0i64) decreases left {
+        left = left - 1i64;
+        int64:take_in = is (src.len - in_off > 65536i64) : 65536i64 : (src.len - in_off);
+        int64:take_out = is (dst.len - out_off > 65536i64) : 65536i64 : (dst.len - out_off);
+        FlushMode:fl = is (in_off + take_in == src.len) : FlushMode.Finish : FlushMode.NoFlush;
+        StepOutcome:r = raw brotli_dec_step(
+            st, @cs, lim, @tb, scratch, src[in_off...(in_off + take_in)], window,
+            dst[out_off...(out_off + take_out)], fl
+        );
+        in_off = in_off + r.bytes_read;
+        out_off = out_off + r.bytes_written;
+        if (r.status == StepStatus.StreamDone) { pass out_off; }
+        if (r.status == StepStatus.ErrFailed) { pass -1i64; }
+    }
+    pass -1i64;
+};
+
+// CVE-2020-8927 was a length that did not fit in 32 bits. Here `blocks` metadata
+// blocks of 16 MiB lie before "Hi" in one buffer above 2 GiB, which is zero except
+// for their headers. One call skips them all, and so does one after another.
+func:run_huge = int32(int64:blocks) never fails {
+    int64:each = 16777216i64 + 4i64;
+    int64:total = blocks * each + 6i64;
+    if (total <= 2147483648i64) { pass 70i32; }
+    buffer:src = buffer_new(total);
+    int64:i = 0i64;
+    while (i < blocks) decreases (blocks - i) {
+        // ISLAST 0, MNIBBLES 0, reserved 0, MSKIPBYTES 3, MSKIPLEN - 1: 30 bits, after
+        // the one bit of WBITS 16 in the first of them.
+        drop write_u32_le(src[0i64...total], i * each, is (i == 0i64) : 7FFFFFEChexi64 : 3FFFFFF6hexi64);
+        i = i + 1i64;
+    }
+    uint8[6]:hi = [8u8, 0u8, 8u8, 72u8, 105u8, 3u8];
+    discard(raw transfer(src[0i64...total], blocks * each, hi[0i64...6i64], 0i64, 6i64));
+
+    uint8[8]:out = [];
+    CompressLimits:lim = raw make_limits(BIG, 65536i64, 0i64, 0i64);
+    StepOutcome:r = raw brotli_decode_all(lim, src[0i64...total], out[0i64...8i64]);
+    if ((r.status != StepStatus.StreamDone) || (r.total_in != total) || (r.bytes_read != total)
+        || (r.total_out != 2i64) || (out[1i64] != 105u8)) {
+        pass 71i32;
+    }
+
+    buffer:window = buffer_new(65536i64);
+    BrotliDecScratch:scratch = raw brotli_dec_scratch();
+    BrotliDecState:st = raw brotli_dec_init();
+    CmpStream:cs = raw fresh_stream();
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    r = raw brotli_dec_step(
+        @st, @cs, lim, @tb, @scratch, src[0i64...(total - 4i64)], window[0i64...65536i64], out[0i64...8i64], FlushMode.NoFlush
+    );
+    if ((r.status != StepStatus.NeedsMoreInput) || (r.bytes_read != total - 4i64)) { pass 72i32; }
+    r = raw brotli_dec_step(
+        @st, @cs, lim, @tb, @scratch, src[(total - 4i64)...total], window[0i64...65536i64], out[0i64...8i64], FlushMode.Finish
+    );
+    if ((r.status != StepStatus.StreamDone) || (r.total_in != total) || (r.total_out != 2i64)) { pass 73i32; }
+    pass 0i32;
+};
+
+// File: mode (1 one-shot, 2 steps, 3 a source above 2 GiB), rounds and output size as uint32, then the stream.
+func:run_bench = int32(cstring:path) never fails {
+    buffer:file = raw load_file(path);
+    if (file.len < 12i64) { pass 83i32; }
+    fixed uint8[]:blob = file[0i64...file.len];
+    int64:mode = raw read_u32_le(blob, 0i64);
+    int64:rounds = raw read_u32_le(blob, 4i64);
+    int64:size = raw read_u32_le(blob, 8i64);
+    if (mode == 3i64) { pass (raw run_huge(rounds)); }
+    fixed uint8[]:src = blob[12i64...blob.len];
+    CompressLimits:lim = raw make_limits(size, 16777216i64, 0i64, 0i64);
+    buffer:out = buffer_new(size);
+    buffer:window = buffer_new(16777216i64);
+    BrotliDecScratch:scratch = raw brotli_dec_scratch();
+    BrotliDecState:st = raw brotli_dec_init();
+    int64:round = 0i64;
+    while (round < rounds) decreases (rounds - round) {
+        if (mode == 2i64) {
+            drop brotli_dec_reset(@st, window[0i64...window.len]);
+            int64:n = raw decode_steps(@st, @scratch, lim, src, window[0i64...window.len], out[0i64...size]);
+            if (n != size) { pass 84i32; }
+        } else {
+            StepOutcome:r = raw brotli_decode_all(lim, src, out[0i64...size]);
+            if ((r.status != StepStatus.StreamDone) || (r.total_out != size)) { pass 85i32; }
+        }
+        round = round + 1i64;
+    }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:rc = raw self_unit_tests();
+    if (rc != 0i32) { exit rc; }
+    if (argv.len == 2i64) { exit (raw run_bench(argv[1i64])); }
+    if (argv.len >= 3i64) { exit (raw run_batch_cases(argv[1i64], argv[2i64])); }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

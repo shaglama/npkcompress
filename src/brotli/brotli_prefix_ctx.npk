@@ -414,8 +414,9 @@ pub struct:BrotliSymRead = {
     int64:value;
 };
 
-// 64-bit LSB-first streaming bit accumulator. Bits at indices >= avail are always 0,
-// so short codes at EOF (even when avail < 8) index replicated table slots directly.
+// 64-bit LSB-first streaming bit accumulator. At the end of the input the bits at
+// indices >= avail are 0, so a short code indexes a replicated table slot directly;
+// `avail` then tells whether the code is complete.
 #[derive(Copy)]
 pub struct:BrotliBitBuf = {
     uint64:bits;
@@ -447,31 +448,21 @@ func:low_mask64 = uint64(int64:n) pure never fails {
     pass ((1u64 << (n =>! uint64)) - 1u64);
 };
 
-// Pull available bytes from `src[*pos..]` into `bb`, maintaining high-zero invariant.
+// Pull whole bytes from `src[*pos..]` into `bb`: 56 to 63 bits, or all there are.
+// Bits at or above `avail` are zero, or already those of the bytes that come next,
+// so taking such a byte in later changes nothing.
 pub func:brotli_bit_pull = NIL(BrotliBitBuf->:bb, fixed uint8[]:src, int64->:pos) never fails {
     int64:p = <-pos;
     uint64:bits = bb.bits;
     int64:avail = bb.avail;
-    if ((avail < 0i64) || (avail > 64i64) || (p < 0i64) || (p > src.len)) { pass NIL; }
-    if ((avail <= 56i64) && (src.len - p >= 8i64)) {
-        BitValue:w = raw load_le64(src, p);
-        if (w.ok) {
-            if (avail == 0i64) {
-                bb.bits = w.value;
-                bb.avail = 64i64;
-                <-pos = p + 8i64;
-                pass NIL;
-            }
-            int64:step_bytes = (64i64 - avail) >> 3i64;
-            int64:added_bits = step_bytes << 3i64;
-            uint64:mask = raw low_mask64(added_bits);
-            bb.bits = bits | ((w.value & mask) << (avail =>! uint64));
-            bb.avail = avail + added_bits;
-            <-pos = p + step_bytes;
-            pass NIL;
-        }
+    if ((avail < 0i64) || (avail >= 56i64) || (p < 0i64) || (p > src.len)) { pass NIL; }
+    if (src.len - p >= 8i64) {
+        bb.bits = bits | ((raw load_le64(src, p)).value << (avail =>! uint64));
+        bb.avail = avail | 56i64;
+        <-pos = p + ((63i64 - avail) >> 3i64);
+        pass NIL;
     }
-    while ((avail <= 56i64) && (p < src.len)) decreases (src.len - p) {
+    while ((avail < 56i64) && (p < src.len)) decreases (src.len - p) {
         bits = bits | ((src[p] => uint64) << (avail =>! uint64));
         avail = avail + 8i64;
         p = p + 1i64;

@@ -3,7 +3,7 @@ mod:wp15_brotli_dec;
 use "../src/brotli/brotli_dec.npk".*;
 
 fixed int64:BIG = 9223372036854775807i64;
-fixed int64:TEST_SMALL_TABLES = 16384i64;
+fixed int64:MAX_WINDOW = 16777216i64;
 
 func:make_limits = CompressLimits(int64:max_out, int64:max_win,
                                   int64:max_ratio, int64:max_ticks) pure never fails {
@@ -102,15 +102,13 @@ pub func:nikos_proof_harness = int32() never fails {
     // CVE-2026-111497: block switch when num_types == 1 must fail immediately (never NeedsMoreInput).
     uint32[1]:tiny_tab = [0u32];
     BrotliBlockSwitch:sw1 = raw brotli_block_switch_init(1i64, 0i64);
-    if ((raw brotli_block_switch_step(@sw1, 0i64, @bb, w16[0i64...2i64], @pos, tiny_tab[0i64...1i64])).status
+    if ((raw brotli_block_switch_step(@sw1, 0i64, true, @bb, w16[0i64...2i64], @pos, tiny_tab[0i64...1i64])).status
         != BrotliReadStatus.ErrFailed) {
         pass 3i32;
     }
 
-    // Part B: Heap-backed scratch arenas exercising full Sans-I/O brotli_dec_step.
-    List<uint32>:tables = raw alloc_tables(TEST_SMALL_TABLES);
-    buffer:lens_buf = buffer_new(BROTLI_DEC_LENS_BYTES);
-    buffer:meta_buf = buffer_new(BROTLI_DEC_META_BYTES);
+    // Part B: The same through brotli_dec_step, with its scratch and window on the heap.
+    BrotliDecScratch:scratch = raw brotli_dec_scratch();
     buffer:win = buffer_new(65536i64);
     uint8[16]:out = [];
 
@@ -121,9 +119,8 @@ pub func:nikos_proof_harness = int32() never fails {
     CmpStream:cs = raw fresh_brotli_stream();
     TickBudget:tb = raw cmp_tick_budget(lim);
     StepOutcome:res = raw brotli_dec_step(
-        @st, @cs, lim, @tb, empty_br[0i64...3i64], win[0i64...65536i64],
-        tables[0i64...TEST_SMALL_TABLES], lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
-        meta_buf[0i64...BROTLI_DEC_META_BYTES], out[0i64...16i64], FlushMode.NoFlush
+        @st, @cs, lim, @tb, @scratch, empty_br[0i64...3i64], win[0i64...65536i64],
+        out[0i64...16i64], FlushMode.NoFlush
     );
     if ((res.status != StepStatus.StreamDone) || (res.total_in != 1i64) || (res.total_out != 0i64)) {
         pass 4i32;
@@ -136,9 +133,8 @@ pub func:nikos_proof_harness = int32() never fails {
     cs = raw fresh_brotli_stream();
     uint8[8]:hi_br = [12u8, 8u8, 0u8, 8u8, 72u8, 105u8, 3u8, 0FEhexu8];
     res = raw brotli_dec_step(
-        @st, @cs, lim, @tb, hi_br[0i64...8i64], win[0i64...65536i64],
-        tables[0i64...TEST_SMALL_TABLES], lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
-        meta_buf[0i64...BROTLI_DEC_META_BYTES], out[0i64...16i64], FlushMode.NoFlush
+        @st, @cs, lim, @tb, @scratch, hi_br[0i64...8i64], win[0i64...65536i64],
+        out[0i64...16i64], FlushMode.NoFlush
     );
     if ((res.status != StepStatus.StreamDone) || (res.total_in != 7i64)
         || (res.total_out != 2i64) || (out[0i64] != 72u8) || (out[1i64] != 105u8)) {
@@ -149,18 +145,16 @@ pub func:nikos_proof_harness = int32() never fails {
     drop brotli_dec_reset(@st, win[0i64...65536i64]);
     cs = raw fresh_brotli_stream();
     res = raw brotli_dec_step(
-        @st, @cs, lim, @tb, w_bad[0i64...1i64], win[0i64...65536i64],
-        tables[0i64...TEST_SMALL_TABLES], lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
-        meta_buf[0i64...BROTLI_DEC_META_BYTES], out[0i64...16i64], FlushMode.Finish
+        @st, @cs, lim, @tb, @scratch, w_bad[0i64...1i64], win[0i64...65536i64],
+        out[0i64...16i64], FlushMode.Finish
     );
     if ((res.status != StepStatus.ErrFailed)
         || (res.err != CmpStatus.ErrUnsupportedBrotliWindow)) {
         pass 6i32;
     }
     StepOutcome:res_sticky = raw brotli_dec_step(
-        @st, @cs, lim, @tb, empty_br[0i64...1i64], win[0i64...65536i64],
-        tables[0i64...TEST_SMALL_TABLES], lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
-        meta_buf[0i64...BROTLI_DEC_META_BYTES], out[0i64...16i64], FlushMode.Finish
+        @st, @cs, lim, @tb, @scratch, empty_br[0i64...1i64], win[0i64...65536i64],
+        out[0i64...16i64], FlushMode.Finish
     );
     if ((res_sticky.status != StepStatus.ErrFailed)
         || (res_sticky.err != CmpStatus.ErrUnsupportedBrotliWindow)) {
@@ -175,7 +169,7 @@ func:self_unit_tests = int32() never fails {
     if (hrc != 0i32) { pass hrc; }
 
     // Direct 3-category CVE-2026-111497 & multi-switch test on `brotli_block_switch_step`.
-    List<uint32>:tables = raw alloc_tables(BROTLI_MIN_TABLE_WORDS);
+    List<uint32>:tables = raw alloc_tables(BROTLI_CTXMAP_TAB_OFF);
     uint8[4]:dummy = [0u8, 0u8, 0u8, 0u8];
     BrotliBitBuf:bb = EMPTY_BROTLI_BITBUF;
     int64:pos = 0i64;
@@ -183,8 +177,8 @@ func:self_unit_tests = int32() never fails {
     while (cat < 3i64) decreases (3i64 - cat) {
         BrotliBlockSwitch:sw1 = raw brotli_block_switch_init(1i64, 0i64);
         BrotliSymRead:r1 = raw brotli_block_switch_step(
-            @sw1, cat, @bb, dummy[0i64...4i64], @pos,
-            tables[0i64...BROTLI_MIN_TABLE_WORDS]
+            @sw1, cat, true, @bb, dummy[0i64...4i64], @pos,
+            tables[0i64...BROTLI_CTXMAP_TAB_OFF]
         );
         if ((r1.status != BrotliReadStatus.ErrFailed)
             || (r1.err != CmpStatus.ErrInvalidBlockType)) {
@@ -222,7 +216,7 @@ func:self_unit_tests = int32() never fails {
         pos = 0i64;
 
         BrotliSymRead:s1 = raw brotli_block_switch_step(
-            @sw, cat, @bb, sw_stream[0i64...2i64], @pos, tables[0i64...BROTLI_MIN_TABLE_WORDS]
+            @sw, cat, true, @bb, sw_stream[0i64...2i64], @pos, tables[0i64...BROTLI_CTXMAP_TAB_OFF]
         );
         if ((s1.status != BrotliReadStatus.Ok) || (sw.cur_type != 1i64)
             || (sw.prev_type != 0i64) || (sw.rem_count != 4i64)) {
@@ -230,7 +224,7 @@ func:self_unit_tests = int32() never fails {
         }
         sw.rem_count = 0i64;
         BrotliSymRead:s2 = raw brotli_block_switch_step(
-            @sw, cat, @bb, sw_stream[0i64...2i64], @pos, tables[0i64...BROTLI_MIN_TABLE_WORDS]
+            @sw, cat, true, @bb, sw_stream[0i64...2i64], @pos, tables[0i64...BROTLI_CTXMAP_TAB_OFF]
         );
         if ((s2.status != BrotliReadStatus.Ok) || (sw.cur_type != 2i64)
             || (sw.prev_type != 1i64) || (sw.rem_count != 2i64)) {
@@ -238,7 +232,7 @@ func:self_unit_tests = int32() never fails {
         }
         sw.rem_count = 0i64;
         BrotliSymRead:s3 = raw brotli_block_switch_step(
-            @sw, cat, @bb, sw_stream[0i64...2i64], @pos, tables[0i64...BROTLI_MIN_TABLE_WORDS]
+            @sw, cat, true, @bb, sw_stream[0i64...2i64], @pos, tables[0i64...BROTLI_CTXMAP_TAB_OFF]
         );
         if ((s3.status != BrotliReadStatus.Ok) || (sw.cur_type != 3i64)
             || (sw.prev_type != 2i64) || (sw.rem_count != 1i64)) {
@@ -246,7 +240,7 @@ func:self_unit_tests = int32() never fails {
         }
         sw.rem_count = 0i64;
         BrotliSymRead:s4 = raw brotli_block_switch_step(
-            @sw, cat, @bb, sw_stream[0i64...2i64], @pos, tables[0i64...BROTLI_MIN_TABLE_WORDS]
+            @sw, cat, true, @bb, sw_stream[0i64...2i64], @pos, tables[0i64...BROTLI_CTXMAP_TAB_OFF]
         );
         if ((s4.status != BrotliReadStatus.Ok) || (sw.cur_type != 0i64)
             || (sw.prev_type != 3i64) || (sw.rem_count != 3i64)) {
@@ -261,13 +255,11 @@ func:self_unit_tests = int32() never fails {
     BrotliDecState:st = raw brotli_dec_init();
     CmpStream:cs = raw fresh_brotli_stream();
     TickBudget:tb = raw cmp_tick_budget(lim);
-    buffer:lens_buf = buffer_new(BROTLI_DEC_LENS_BYTES);
-    buffer:meta_buf = buffer_new(BROTLI_DEC_META_BYTES);
+    BrotliDecScratch:scratch = raw brotli_dec_scratch();
     buffer:win = buffer_new(65536i64);
     StepOutcome:sf = raw brotli_dec_step(
-        @st, @cs, lim, @tb, dummy[0i64...1i64], win[0i64...65536i64],
-        tables[0i64...BROTLI_MIN_TABLE_WORDS], lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
-        meta_buf[0i64...BROTLI_DEC_META_BYTES], out4[0i64...4i64], FlushMode.SyncFlush
+        @st, @cs, lim, @tb, @scratch, dummy[0i64...1i64], win[0i64...65536i64],
+        out4[0i64...4i64], FlushMode.SyncFlush
     );
     if ((sf.status != StepStatus.ErrFailed) || (sf.err != CmpStatus.ErrInvalidFlush)) {
         pass 27i32;
@@ -287,8 +279,7 @@ struct:StreamRunResult = {
 
 func:run_chunked_brotli = StreamRunResult(BrotliDecState->:st, CompressLimits:lim,
                                           fixed uint8[]:src, uint8[]:window,
-                                          uint32[]:tables, uint8[]:lens_buf,
-                                          uint8[]:meta_buf, uint8[]:dst,
+                                          BrotliDecScratch->:scratch, uint8[]:dst,
                                           int64:in_chunk, int64:out_chunk,
                                           bool:finish_at_eof) never fails {
     CmpStream:cs = raw fresh_brotli_stream();
@@ -309,9 +300,8 @@ func:run_chunked_brotli = StreamRunResult(BrotliDecState->:st, CompressLimits:li
         int64:take_out = is (rem_out > out_chunk) : out_chunk : rem_out;
 
         StepOutcome:r = raw brotli_dec_step(
-            st, @cs, lim, @tb,
+            st, @cs, lim, @tb, scratch,
             src[in_off...(in_off + take_in)], window,
-            tables, lens_buf, meta_buf,
             dst[out_off...(out_off + take_out)], fl
         );
         in_off = in_off + r.bytes_read;
@@ -332,8 +322,8 @@ func:run_chunked_brotli = StreamRunResult(BrotliDecState->:st, CompressLimits:li
             uint8[1]:dout = [0u8];
             TickBudget:tb2 = raw cmp_tick_budget(lim);
             StepOutcome:r2 = raw brotli_dec_step(
-                st, @cs, lim, @tb2, more[0i64...1i64], window,
-                tables, lens_buf, meta_buf, dout[0i64...1i64], FlushMode.Finish
+                st, @cs, lim, @tb2, scratch, more[0i64...1i64], window,
+                dout[0i64...1i64], FlushMode.Finish
             );
             bool:stk = ((r2.status == StepStatus.ErrFailed) && (r2.err == r.err)
                 && (r2.bytes_read == 0i64) && (r2.bytes_written == 0i64));
@@ -424,10 +414,8 @@ func:run_batch_cases = int32(cstring:in_path, cstring:out_path) never fails {
     buffer:out_file = buffer_new(out_cap_total);
     int64:out_off = 0i64;
 
-    List<uint32>:tables = raw alloc_tables(BROTLI_DEC_TABLE_WORDS);
-    buffer:lens_buf = buffer_new(BROTLI_DEC_LENS_BYTES);
-    buffer:meta_buf = buffer_new(BROTLI_DEC_META_BYTES);
-    if (max_win_needed > BROTLI_MAX_WINDOW_ALLOC) { max_win_needed = BROTLI_MAX_WINDOW_ALLOC; }
+    BrotliDecScratch:scratch = raw brotli_dec_scratch();
+    if (max_win_needed > MAX_WINDOW) { max_win_needed = MAX_WINDOW; }
     buffer:win = buffer_new(max_win_needed);
     BrotliDecState:shared_st = raw brotli_dec_init();
 
@@ -456,10 +444,8 @@ func:run_batch_cases = int32(cstring:in_path, cstring:out_path) never fails {
         buffer:dst_w = buffer_new(dalloc);
         drop brotli_dec_reset(@shared_st, win[0i64...wslice]);
         StreamRunResult:rw = raw run_chunked_brotli(
-            @shared_st, lim, src, win[0i64...wslice],
-            tables[0i64...BROTLI_DEC_TABLE_WORDS],
-            lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
-            meta_buf[0i64...BROTLI_DEC_META_BYTES],
+            @shared_st, lim, src, win[0i64...wslice], @scratch,
+            
             dst_w[0i64...out_cap], 16777216i64, 16777216i64, use_finish
         );
 
@@ -469,10 +455,8 @@ func:run_batch_cases = int32(cstring:in_path, cstring:out_path) never fails {
             buffer:dst_1 = buffer_new(dalloc);
             drop brotli_dec_reset(@shared_st, win[0i64...wslice]);
             StreamRunResult:r1 = raw run_chunked_brotli(
-                @shared_st, lim, src, win[0i64...wslice],
-                tables[0i64...BROTLI_DEC_TABLE_WORDS],
-                lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
-                meta_buf[0i64...BROTLI_DEC_META_BYTES],
+                @shared_st, lim, src, win[0i64...wslice], @scratch,
+                
                 dst_1[0i64...out_cap], 1i64, 1i64, use_finish
             );
             if (!(raw same_result(rw, dst_w[0i64...out_cap], r1, dst_1[0i64...out_cap]))) {
@@ -484,10 +468,8 @@ func:run_batch_cases = int32(cstring:in_path, cstring:out_path) never fails {
             buffer:dst_7 = buffer_new(dalloc);
             drop brotli_dec_reset(@shared_st, win[0i64...wslice]);
             StreamRunResult:r7 = raw run_chunked_brotli(
-                @shared_st, lim, src, win[0i64...wslice],
-                tables[0i64...BROTLI_DEC_TABLE_WORDS],
-                lens_buf[0i64...BROTLI_DEC_LENS_BYTES],
-                meta_buf[0i64...BROTLI_DEC_META_BYTES],
+                @shared_st, lim, src, win[0i64...wslice], @scratch,
+                
                 dst_7[0i64...out_cap], 7i64, 5i64, use_finish
             );
             if (!(raw same_result(rw, dst_w[0i64...out_cap], r7, dst_7[0i64...out_cap]))) {
