@@ -6,9 +6,8 @@ size, checksum and dictionary ID checks.
 
 Every stream runs whole, in 1/1, 7/5, 4096/1000 and 65536/65536 byte chunks (two
 of those with a window that grows on demand) and one-shot, at -O0 and -O2, and is
-compared with C libzstd. Sequences belong to WP-20, so frames that libzstd wrote
-are reduced to their literals sections first; the untouched frames must fail
-closed with ErrUnsupportedCodec.
+compared with C libzstd. Sequences belong to WP-20 and its test, so frames that
+libzstd wrote are reduced to their literals sections here.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -24,7 +23,7 @@ from wp18_fse_huf import LibZstdOracle, load_corpora
 
 DONE, NEEDS_INPUT, HAS_OUTPUT, FAILED = range(4)
 (OK, HEADER, WINDOW, OUTPUT, BLOCK_TYPE, BLOCK_SIZE, TRUNCATED, CONTENT_SIZE, DICTIONARY,
- CHECKSUM, MEMBERS, TICKS, BOMB, BACKWARD, OVERSUBSCRIBED, FSE_TABLE, UNSUPPORTED) = range(17)
+ CHECKSUM, MEMBERS, TICKS, BOMB, BACKWARD, OVERSUBSCRIBED, FSE_TABLE, UNSUPPORTED, BEFORE_START, REP_ZERO) = range(19)
 
 FINISH, C1, C7, C4096, C65536, ONESHOT = 1, 2, 4, 8, 16, 32
 ALL = FINISH | C1 | C7 | C4096 | C65536 | ONESHOT
@@ -51,22 +50,34 @@ class Oracle(LibZstdOracle):
         self.lib.ZSTD_decompressStream.argtypes = [
             ctypes.c_void_p, ctypes.POINTER(StreamBuffer), ctypes.POINTER(StreamBuffer)]
         self.lib.ZSTD_decompressStream.restype = ctypes.c_size_t
+        self.lib.ZSTD_DCtx_loadDictionary.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+        self.lib.ZSTD_DCtx_loadDictionary.restype = ctypes.c_size_t
+        self.lib.ZSTD_decompress_usingDict.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_char_p, ctypes.c_size_t]
+        self.lib.ZSTD_decompress_usingDict.restype = ctypes.c_size_t
         _, _, self._xxh64 = load_xxhash_oracle()
 
     def checksum(self, data: bytes) -> bytes:
         raw = bytearray(data) or bytearray(1)
         return struct.pack("<I", self._xxh64(raw, 0, len(data), 0) & 0xFFFFFFFF)
 
-    def one_shot(self, stream: bytes, cap: int) -> bytes | None:
+    def one_shot(self, stream: bytes, cap: int, dictionary: bytes = b"") -> bytes | None:
+        handle = self.lib.ZSTD_createDStream()
         try:
-            return self.decompress(stream, cap)
-        except RuntimeError:
-            return None
+            dst = ctypes.create_string_buffer(max(cap, 1))
+            n = self.lib.ZSTD_decompress_usingDict(
+                handle, dst, cap, stream, len(stream), dictionary, len(dictionary))
+            return None if self.lib.ZSTD_isError(n) else dst.raw[:n]
+        finally:
+            self.lib.ZSTD_freeDStream(handle)
 
-    def streaming(self, stream: bytes, cap: int) -> bytes | None:
+    def streaming(self, stream: bytes, cap: int, dictionary: bytes = b"") -> bytes | None:
         """None if libzstd rejects the stream or it stops inside a frame."""
         handle = self.lib.ZSTD_createDStream()
         try:
+            if dictionary:
+                assert not self.lib.ZSTD_isError(self.lib.ZSTD_DCtx_loadDictionary(handle, dictionary, len(dictionary)))
             src = ctypes.create_string_buffer(stream, max(len(stream), 1))
             room = 4093  # small, so libzstd cannot take its one-shot shortcut
             dst = ctypes.create_string_buffer(room)
@@ -195,20 +206,21 @@ class Suite:
 
     def add(self, name: str, stream: bytes, status: int, err: int, out: bytes | None = None, *,
             used: int | None = None, cap: int | None = None, win: int = MIB16, ratio: int = 0,
-            members: int = 64, ticks: int = 0, flags: int = ALL) -> None:
+            members: int = 64, ticks: int = 0, flags: int = ALL, dictionary: bytes = b"") -> None:
         if cap is None:
             cap = len(out) if out is not None else 4096
-        self.cases.append((name, stream, status, err, out, used, cap, win, ratio, members, ticks, flags))
+        self.cases.append((name, stream, status, err, out, used, cap, win, ratio, members, ticks, flags, dictionary))
 
     def good(self, name: str, stream: bytes, out: bytes, **kw) -> None:
         """Valid for us and for both libzstd decoders."""
-        assert self.oracle.one_shot(stream, len(out) + 64) == out, f"{name}: ZSTD_decompress disagrees"
-        assert self.oracle.streaming(stream, len(out) + 64) == out, f"{name}: ZSTD_decompressStream disagrees"
+        extra = kw.get("dictionary", b"")
+        assert self.oracle.one_shot(stream, len(out) + 64, extra) == out, f"{name}: ZSTD_decompress disagrees"
+        assert self.oracle.streaming(stream, len(out) + 64, extra) == out, f"{name}: ZSTD_decompressStream disagrees"
         self.add(name, stream, DONE, OK, out, used=len(stream), **kw)
 
     def bad(self, name: str, stream: bytes, err: int, **kw) -> None:
         """Malformed: libzstd's streaming decoder rejects it too."""
-        assert self.oracle.streaming(stream, 1 << 25) is None, f"{name}: libzstd accepts this stream"
+        assert self.oracle.streaming(stream, 1 << 25, kw.get("dictionary", b"")) is None, f"{name}: libzstd accepts this stream"
         self.add(name, stream, FAILED, err, **kw)
 
     def limit(self, name: str, stream: bytes, err: int, **kw) -> None:
@@ -223,8 +235,8 @@ class Suite:
 
     def pack(self) -> bytes:
         blob = bytearray(struct.pack("<I", len(self.cases)))
-        for _, stream, _, _, _, _, cap, win, ratio, members, ticks, flags in self.cases:
-            blob += struct.pack("<8I", flags, cap, win, ratio, members, ticks, 0, len(stream)) + stream
+        for _, stream, _, _, _, _, cap, win, ratio, members, ticks, flags, extra in self.cases:
+            blob += struct.pack("<8I", flags, cap, win, ratio, members, ticks, len(extra), len(stream)) + extra + stream
         return bytes(blob)
 
     def check(self, res: bytes) -> list[tuple[int, int, int, bytes]]:
@@ -461,10 +473,7 @@ def add_corpus(s: Suite) -> tuple[dict[str, int], list[bytes]]:
             s.good(f"literals of {name} L{level}", stream, out, flags=ALL if len(out) < 4096 else BIG)
             if len(stream) < 600:
                 seeds.append(stream)
-            if seen["sequences"]:
-                s.limit(f"sequences of {name} L{level} wait for WP-20", packed, UNSUPPORTED, cap=len(data), flags=BIG)
-            else:
-                s.good(f"untouched {name} L{level}", packed, data, flags=BIG)
+            s.good(f"untouched {name} L{level}", packed, data, flags=BIG)
     return totals, seeds
 
 
@@ -506,8 +515,8 @@ def judge_mutations(s: Suite, got: list[tuple[int, int, int, bytes]], first: int
         else:
             assert status == FAILED, f"{name}: status {status}"
             rejected += 1
-            if err in (WINDOW, OUTPUT, UNSUPPORTED):
-                continue  # our limits, or sequences
+            if err in (WINDOW, OUTPUT, BEFORE_START):
+                continue  # our limits, or an offset above Window_Size, which libzstd lets through
             views = (s.oracle.one_shot(stream, cap), s.oracle.streaming(stream, cap))
             assert None in views, f"{name}: rejected with {err}, both libzstd decoders accept"
     return accepted, rejected

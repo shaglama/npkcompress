@@ -75,9 +75,13 @@ domains="${domains:-${recorded:-interval $pinned}}"
 version="$(opt --version)"
 [[ " ${version%%$'\n'*} " == *" $llvm "* ]] || die "opt must be LLVM $llvm (set LLVM_BIN)"
 
+# The analyzer writes a text for every operand and matches it with std::regex,
+# which recurses once per character: a long expression overflows a stack of
+# 8 MiB after the analysis is done. The limit holds for this command only.
 run_nikos() { # domain, bitcode, database, log
-  "$analyzer" -allow-dbg-mismatch -d="$1" -a=boa -a=dbz -a=nullity -a=prover \
-    --display-checks=fail --entry-points="$entry" "$2" -o "$3" >"$4" 2>&1 \
+  (ulimit -S -s 1048576 2>/dev/null || true
+  exec "$analyzer" -allow-dbg-mismatch -d="$1" -a=boa -a=dbz -a=nullity -a=prover \
+    --display-checks=fail --entry-points="$entry" "$2" -o "$3") >"$4" 2>&1 \
     || { tail -n 20 "$4" >&2; die "ikos-analyzer failed on $name ($1)"; }
 }
 

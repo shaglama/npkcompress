@@ -285,3 +285,23 @@ pub func:backward_finish = CmpStatus(BackwardBitReader:r) pure never fails {
     if (r.remaining != 0i64) { pass CmpStatus.ErrCorruptedBackwardBitstream; }
     pass r.err;
 };
+
+// The same stream without a reader: the last `left` bits of its unread part
+// start at bit 0 of `src`, so a count is the whole position. Returns the next
+// bits from bit 63 down: at least 57 of them, or all that are left and then
+// zeros. A caller that takes more than `left` bits has to notice.
+pub func:backward_top = uint64(fixed uint8[]:src, int64:left) never fails {
+    if (left >= 64i64) {
+        int64:stop = (left +% 7i64) >> 3i64;
+        pass ((raw load_le64(src, stop -% 8i64)).value << (((0i64 -% left) & 7i64) =>! uint64));
+    }
+    if (left <= 0i64) { pass 0u64; }
+    uint64:v = raw read_word(src, 0i64, is (src.len >= 8i64) : 8i64 : src.len);
+    pass (v << ((64i64 - left) =>! uint64));
+};
+
+// The top n bits (0..63) of what backward_top returned. The mask only tells LLVM
+// that the shift is in range.
+pub func:top_field = int64(uint64:bits, int64:n) pure never fails {
+    pass (((bits >> 1u64) >> (((63i64 -% n) & 63i64) =>! uint64)) =>! int64);
+};

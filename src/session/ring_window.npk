@@ -164,3 +164,64 @@ pub func:contiguous_copy_match = CmpStatus(uint8[]:dst, int64:pos, fixed uint8[]
     }
     pass (raw repeat_match(dst, pos, seed, copy_len));
 };
+
+// The caller has checked `n` against both ends. A run of up to 16 bytes may
+// overwrite the bytes after it, and the last piece of a longer one lies over the
+// piece before.
+pub func:write_literals = int64(uint8[]:dst, int64:pos, fixed uint8[]:src, int64:from_pos, int64:n) never fails {
+    if (n > 16i64) {
+        int64:i = 0i64;
+        while (i < n - 16i64) decreases (n - i) {
+            drop copy_16(dst, pos + i, src, from_pos + i);
+            i = i + 16i64;
+        }
+        drop copy_16(dst, pos + n - 16i64, src, from_pos + n - 16i64);
+    } else if ((from_pos <= src.len - 16i64) && (pos <= dst.len - 16i64)) {
+        drop copy_16(dst, pos, src, from_pos);
+    } else {
+        discard(raw transfer(dst, pos, src, from_pos, n));
+    }
+    pass (pos + n);
+};
+
+// Each word is stored before the next is read, so any distance of 8 or more
+// works. The last word may lie over the one before it: equal bytes.
+func:copy_match_words = bool(uint8[]:data, int64:pos, int64:dist, int64:n) never fails {
+    int64:stop = pos + n;
+    int64:at = pos;
+    while (stop - at > 8i64) decreases (stop - at) {
+        BitValue:w = raw load_le64(data, at - dist);
+        if ((!w.ok) || (!(raw store_le64(data, at, w.value)))) { pass false; }
+        at = at + 8i64;
+    }
+    BitValue:last = raw load_le64(data, stop - 8i64 - dist);
+    pass (last.ok && (raw store_le64(data, stop - 8i64, last.value)));
+};
+
+// A match whose first bytes may lie before `dst`: `ring` holds the output that
+// precedes dst[0], and is empty for a block that is decoded on its own. A short
+// match may overwrite the bytes after it.
+pub func:copy_match = bool(uint8[]:dst, int64:pos, int64:dist, int64:n,
+                       RingWindow:ring, fixed uint8[]:window) never fails {
+    int64:at = pos;
+    int64:left = n;
+    if (dist > pos) {
+        int64:back = dist - pos;
+        if (back > ring.window_have) { pass false; }
+        int64:take = raw smaller(back, n);
+        int64:start = (ring.write_pos -% back) & ring.cap_mask;
+        int64:first = raw smaller(take, ring.cap_mask + 1i64 - start);
+        discard(raw write_literals(dst, at, window, ring.arena_off + start, first));
+        discard(raw write_literals(dst, at + first, window, ring.arena_off, take - first));
+        at = at + take;
+        left = left - take;
+        if (left == 0i64) { pass true; }
+    }
+    if ((dist >= 16i64) && (left >= 16i64)) { pass (raw copy_match_16(dst, at, dist, left)); }
+    if ((dist >= 16i64) && (at <= dst.len - 16i64)) {
+        drop copy_16(dst, at, dst, at - dist);
+        pass true;
+    }
+    if ((dist >= 8i64) && (left >= 8i64)) { pass (raw copy_match_words(dst, at, dist, left)); }
+    pass ((raw contiguous_copy_match(dst, at, window[0i64...0i64], dist, left)) == CmpStatus.Ok);
+};

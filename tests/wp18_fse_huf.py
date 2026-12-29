@@ -210,6 +210,7 @@ def ref_read_ncount(
             nb_bits -= 1
             threshold >>= 1
     assert remaining == 1 and last_nz >= 0
+    assert norm[last_nz] != 1 << acc_log, "one symbol holds the whole table"
     return acc_log, norm[: last_nz + 1], (bit_pos + 7) >> 3
 
 
@@ -459,7 +460,7 @@ def main() -> None:
                     sample_fse_hdr = (fkind, hdr_bytes)
                 # Feed with 8 trailing extra bytes to verify exact `bytes_read` stop boundary too!
                 padded = hdr_bytes + b"\xAA\x55\xFF\x00\x12\x34\x56\x78"
-                max_sym = (35, 31, 52, 12)[fkind]
+                max_sym = (35, 31, 52, 11)[fkind]
                 max_log = (9, 8, 9, 6)[fkind]
                 exp_log, exp_norm, exp_bread = ref_read_ncount(padded, max_sym, max_log)
                 assert exp_bread == len(hdr_bytes)
@@ -547,7 +548,7 @@ def main() -> None:
             for trial in range(4):
                 slen = rng.choice((1, 2, 7, 33, 257, 1024))
                 if trial == 0:
-                    # Single symbol (tests p == table_size AND forbid_single_full=1).
+                    # A single symbol, which must not get the whole table.
                     syms = bytes([rng.randint(0, max_sym)]) * slen
                 elif trial == 1:
                     # Heavy skew + rare `-1` low-probability symbols + long zero runs!
@@ -556,8 +557,7 @@ def main() -> None:
                 else:
                     weights = [1 + (1 << (s % 5)) for s in range(max_sym + 1)]
                     syms = bytes(rng.choices(range(max_sym + 1), weights=weights, k=slen))
-                no_single = 1 if (fkind == FSE_KIND_HW or trial == 0) else 0
-                cases.append((3, no_single, fkind, acc_log, syms))
+                cases.append((3, 0, fkind, acc_log, syms))
                 expectations.append(("fse_rt_ok", fkind, acc_log, syms))
                 fse_rt_count += 1
 
@@ -583,6 +583,11 @@ def main() -> None:
     # Under-allocated FSE header (acc_log=5 -> 32 states, all zero probabilities).
     cases.append((2, 0, FSE_KIND_LL, 0, b"\x00\x00\x00\x00\x00\x00\x00\x00"))
     expectations.append(("expect_err", ERR_INVALID_FSE, "fse_all_zero"))
+    # One symbol with every state: symbol 0 (count 33) and, after a zero, symbol 1.
+    for text in ("f003", "10f801"):
+        cases.append((2, 0, FSE_KIND_LL, 0, bytes.fromhex(text) + bytes(4)))
+        expectations.append(("expect_err", ERR_INVALID_FSE, f"fse_single_symbol_{text}"))
+    neg_count += 2
     # Valid acc_log=5 header ([16, 16]: nibble 0 -> acc_log=5, count0=17, count1=17) + 0x00 sentinel byte!
     assert sample_fse_hdr is not None
     valid_fkind, valid_hdr0 = sample_fse_hdr
@@ -605,16 +610,24 @@ def main() -> None:
     # Explicit weights [3, 1] -> sum = 4 + 1 = 5, leftover = 8 - 5 = 3 (not power of two -> rejected!).
     cases.append((0, 4, 2, 0, bytes([129, 0x31, 0x01])))
     expectations.append(("expect_err", ERR_OVERSUBSCRIBED, "huf_non_pow2_leftover"))
+    # Explicit weight [2] implies another 2: two one-bit codes, but no symbol of weight 1.
+    cases.append((0, 4, 2, 0, bytes([128, 0x20, 0x04])))
+    expectations.append(("expect_err", ERR_OVERSUBSCRIBED, "huf_no_weight_1"))
+    neg_count += 1
     # Explicit weights [0, 0] -> wsum == 0 -> rejected!
     cases.append((0, 4, 2, 0, bytes([129, 0x00, 0x01])))
     expectations.append(("expect_err", ERR_OVERSUBSCRIBED, "huf_all_zero_weights"))
     # headerByte == 0 (invalid FSE weight size 0) -> ErrInvalidFseTable!
     cases.append((0, 4, 2, 0, b"\x00\x01\x01"))
     expectations.append(("expect_err", ERR_INVALID_FSE, "huf_fse_hdr_zero"))
+    # An FSE description of the weights that names weight 12, though no symbol has it (zstd's
+    # huf_weights_symbol12.zst; libzstd 1.5.7 still accepts it).
+    cases.append((0, 4, 4, 0, bytes.fromhex("0610f0fb0142040010")))
+    expectations.append(("expect_err", ERR_INVALID_FSE, "huf_fse_weight_12"))
     # Treeless before any tree was loaded (`reset_prev` bit 4 -> `prev_max_bits = 0`) -> ErrInvalidHeader!
     cases.append((0, 2 | 4, 4, 0, b"\x05"))
     expectations.append(("expect_err", ERR_INVALID_HEADER, "huf_treeless_without_tree"))
-    neg_count += 5
+    neg_count += 6
 
     # 5d. HUF 0x00 missing-sentinel backward bitstreams (1-stream, plus each of streams 1..4 in 4-stream),
     #     leftover non-zero bits, bit underflow, and bad 4-stream jump-table offsets!
@@ -762,7 +775,7 @@ def main() -> None:
             elif tag == "fse_rt_ok":
                 _, fkind, acc_log, syms = exp
                 assert st_code == ERR_OK and aux_u32 == 1, f"FSE round-trip {ci} failed"
-                max_sym = (35, 31, 52, 12)[fkind]
+                max_sym = (35, 31, 52, 11)[fkind]
                 max_log = (9, 8, 9, 6)[fkind]
                 p_log, p_norm, p_bread = ref_read_ncount(body, max_sym, max_log)
                 assert p_log == acc_log and p_bread == aux_u16

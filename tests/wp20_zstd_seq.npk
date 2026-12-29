@@ -1,0 +1,263 @@
+mod:wp20_zstd_seq;
+
+use "../src/zstd/zstd_dec.npk".*;
+
+// The NIKOS entry point, the unit checks and the bench of WP-20. Its batch
+// cases run through the harness of WP-19, which takes any stream.
+
+fixed int64:WINDOW = 1024i64;
+
+func:make_limits = CompressLimits(int64:max_out, int64:max_win) pure never fails {
+    pass CompressLimits{
+        max_output_bytes: max_out, max_window_bytes: max_win, max_expansion_ratio: 0i64,
+        max_members: 1i64, max_header_bytes: 0i64, max_ticks: 0i64
+    };
+};
+
+func:fresh_stream = CmpStream() pure never fails {
+    pass CmpStream{
+        id: StreamId{ i: 1i64 }, active: true, kind: CodecKind.Zstd, level: -1i32, dict: NO_DICT,
+        err: CmpStatus.Ok, total_in: 0i64, total_out: 0i64, window_used: 0i64
+    };
+};
+
+func:same_bytes = bool(fixed uint8[]:a, fixed uint8[]:b) never fails {
+    if (a.len != b.len) { pass false; }
+    int64:i = 0i64;
+    while (i < a.len) decreases (a.len - i) {
+        if (a[i] != b[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// "abc" + match(3, 5), "de" + repeat offset 1 (3, 4), "f", and in a second
+// block with RLE tables a match of 6 at distance 14.
+fixed uint8[33]:MATCHES = [
+    28hexu8, 0B5hexu8, 2Fhexu8, 0FDhexu8, 0u8, 0u8, 74hexu8, 0u8, 0u8, 30hexu8, 61hexu8, 62hexu8,
+    63hexu8, 64hexu8, 65hexu8, 66hexu8, 2u8, 0u8, 20hexu8, 0B0hexu8, 97hexu8, 1Bhexu8, 2u8, 3Dhexu8,
+    0u8, 0u8, 0u8, 1u8, 54hexu8, 0u8, 4u8, 3u8, 11hexu8
+];
+fixed uint8[21]:MATCHES_OUT = [
+    97u8, 98u8, 99u8, 97u8, 98u8, 99u8, 97u8, 98u8, 100u8, 101u8, 98u8, 100u8, 101u8, 98u8, 102u8,
+    98u8, 99u8, 97u8, 98u8, 99u8, 97u8
+];
+// "x" and a match of 9 at distance 5, with the dictionary "wxyz": "xwxyzxwxyz".
+fixed uint8[17]:FROM_DICT = [
+    28hexu8, 0B5hexu8, 2Fhexu8, 0FDhexu8, 0u8, 0u8, 45hexu8, 0u8, 0u8, 8u8, 78hexu8, 1u8,
+    54hexu8, 1u8, 3u8, 6u8, 8u8
+];
+fixed uint8[4]:DICT = [119u8, 120u8, 121u8, 122u8];
+fixed uint8[10]:FROM_DICT_OUT = [120u8, 119u8, 120u8, 121u8, 122u8, 120u8, 119u8, 120u8, 121u8, 122u8];
+
+// NIKOS entry point: sequences with predefined and RLE tables, their matches in
+// dst, in the ring and in a dictionary, and the two offset errors. The same
+// code runs as a unit test at -O0 and -O2.
+pub func:nikos_proof_harness = int32() never fails {
+    ZstdDecScratch:scratch = raw zstd_dec_scratch();
+    buffer:win = buffer_new(2048i64);
+    uint8[21]:out = [];
+    CompressLimits:lim = raw make_limits(21i64, 2048i64);
+    TickBudget:tb = raw cmp_tick_budget(lim);
+
+    // 13 bytes of output stop inside the second match. What follows needs the ring.
+    ZstdDecState:st = raw zstd_dec_init();
+    CmpStream:cs = raw fresh_stream();
+    StepOutcome:r = raw zstd_dec_step(
+        @st, @cs, lim, @tb, @scratch, DICT[0i64...0i64], MATCHES[0i64...33i64], win[0i64...WINDOW], out[0i64...13i64], FlushMode.Finish
+    );
+    if ((r.status != StepStatus.HasMoreOutput) || (r.total_out != 13i64) || (r.bytes_read != 23i64)) { pass 1i32; }
+    r = raw zstd_dec_step(
+        @st, @cs, lim, @tb, @scratch, DICT[0i64...0i64], MATCHES[23i64...33i64], win[0i64...WINDOW], out[13i64...21i64], FlushMode.Finish
+    );
+    if ((r.status != StepStatus.StreamDone) || (r.total_out != 21i64) || (r.total_in != 33i64)) { pass 2i32; }
+    if (!(raw same_bytes(out[0i64...21i64], MATCHES_OUT[0i64...21i64]))) { pass 3i32; }
+
+    // The match starts in the dictionary and goes on in the frame.
+    drop zstd_dec_reset(@st, win[0i64...WINDOW]);
+    cs = raw fresh_stream();
+    r = raw zstd_dec_step(
+        @st, @cs, lim, @tb, @scratch, DICT[0i64...4i64], FROM_DICT[0i64...17i64], win[0i64...2048i64], out[0i64...10i64], FlushMode.Finish
+    );
+    if ((r.status != StepStatus.StreamDone) || (r.total_out != 10i64)) { pass 4i32; }
+    if (!(raw same_bytes(out[0i64...10i64], FROM_DICT_OUT[0i64...10i64]))) { pass 5i32; }
+
+    // "ab", then offset 1 - 1 (repeat value 3 without literals), and offset 3.
+    uint8[21]:bad = [
+        28hexu8, 0B5hexu8, 2Fhexu8, 0FDhexu8, 0u8, 0u8, 10hexu8, 0u8, 0u8, 61hexu8, 62hexu8, 3Dhexu8,
+        0u8, 0u8, 0u8, 1u8, 54hexu8, 0u8, 1u8, 0u8, 3u8
+    ];
+    r = raw zstd_decode_all(lim, DICT[0i64...0i64], bad[0i64...21i64], out[0i64...21i64]);
+    if ((r.err != CmpStatus.ErrZeroZstdRepeatOffset) || (r.total_out != 2i64)) { pass 6i32; }
+    bad[18i64] = 2u8;
+    bad[20i64] = 6u8;
+    r = raw zstd_decode_all(lim, DICT[0i64...0i64], bad[0i64...21i64], out[0i64...21i64]);
+    if ((r.err != CmpStatus.ErrDistanceBeforeWindowStart) || (r.total_out != 2i64)) { pass 7i32; }
+    pass 0i32;
+};
+
+// Calls that a batch case cannot express.
+func:self_unit_tests = int32() never fails {
+    int32:hrc = raw nikos_proof_harness();
+    if (hrc != 0i32) { pass hrc; }
+
+    ZstdDecScratch:scratch = raw zstd_dec_scratch();
+    buffer:win = buffer_new(4096i64);
+    uint8[64]:out = [];
+    fixed uint8[]:none = DICT[0i64...0i64];
+    CompressLimits:lim = raw make_limits(64i64, 4096i64);
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    ZstdDecState:st = raw zstd_dec_init();
+    CmpStream:cs = raw fresh_stream();
+
+    // A reset inside a match: nothing of the first stream is left, neither its
+    // half-copied sequence nor its repeat offsets, tables or history.
+    StepOutcome:r = raw zstd_dec_step(
+        @st, @cs, lim, @tb, @scratch, none, MATCHES[0i64...33i64], win[0i64...4096i64], out[0i64...5i64], FlushMode.NoFlush
+    );
+    if ((r.status != StepStatus.HasMoreOutput) || (r.total_out != 5i64) || (win[0i64] != 97u8)) { pass 20i32; }
+    drop zstd_dec_reset(@st, win[0i64...4096i64]);
+    if (win[0i64] != 0u8) { pass 21i32; }
+    cs = raw fresh_stream();
+    r = raw zstd_dec_step(
+        @st, @cs, lim, @tb, @scratch, DICT[0i64...4i64], FROM_DICT[0i64...17i64], win[0i64...4096i64], out[0i64...64i64], FlushMode.Finish
+    );
+    if ((r.status != StepStatus.StreamDone) || (!(raw same_bytes(out[0i64...10i64], FROM_DICT_OUT[0i64...10i64])))) { pass 22i32; }
+
+    // The dictionary belongs to the call. Without it the same match has no source.
+    drop zstd_dec_reset(@st, win[0i64...4096i64]);
+    cs = raw fresh_stream();
+    r = raw zstd_dec_step(
+        @st, @cs, lim, @tb, @scratch, none, FROM_DICT[0i64...17i64], win[0i64...4096i64], out[0i64...64i64], FlushMode.Finish
+    );
+    if (r.err != CmpStatus.ErrDistanceBeforeWindowStart) { pass 23i32; }
+
+    // Calls without room for output change nothing and say so.
+    drop zstd_dec_reset(@st, win[0i64...4096i64]);
+    cs = raw fresh_stream();
+    r = raw zstd_dec_step(
+        @st, @cs, lim, @tb, @scratch, none, MATCHES[0i64...33i64], win[0i64...4096i64], out[0i64...0i64], FlushMode.Finish
+    );
+    int64:taken = r.bytes_read;
+    if ((r.status != StepStatus.HasMoreOutput) || (r.total_out != 0i64) || (taken != 23i64)) { pass 24i32; }
+    r = raw zstd_dec_step(
+        @st, @cs, lim, @tb, @scratch, none, MATCHES[taken...33i64], win[0i64...4096i64], out[0i64...0i64], FlushMode.Finish
+    );
+    if ((r.status != StepStatus.HasMoreOutput) || (r.bytes_read != 0i64) || (r.bytes_written != 0i64)) { pass 25i32; }
+    r = raw zstd_dec_step(
+        @st, @cs, lim, @tb, @scratch, none, MATCHES[taken...33i64], win[0i64...4096i64], out[0i64...64i64], FlushMode.Finish
+    );
+    if ((r.status != StepStatus.StreamDone) || (!(raw same_bytes(out[0i64...r.bytes_written], MATCHES_OUT[0i64...21i64])))) { pass 26i32; }
+
+    // The dictionary doubles the ring that a frame asks for: a match out of it
+    // reads the start of the frame at a distance above Window_Size.
+    drop zstd_dec_reset(@st, win[0i64...4096i64]);
+    st = raw zstd_dec_init();
+    cs = raw fresh_stream();
+    r = raw zstd_dec_step(
+        @st, @cs, lim, @tb, @scratch, DICT[0i64...4i64], FROM_DICT[0i64...17i64], win[0i64...0i64], out[0i64...64i64], FlushMode.Finish
+    );
+    if ((r.status != StepStatus.HasMoreOutput) || ((raw zstd_dec_window_request(@st)) != 2048i64)) { pass 27i32; }
+    pass 0i32;
+};
+
+func:read_u32_le = int64(fixed uint8[]:b, int64:off) never fails {
+    if ((off < 0i64) || (off > b.len - 4i64)) { pass -1i64; }
+    pass ((b[off] => int64) | ((b[off + 1i64] => int64) << 8i64)
+        | ((b[off + 2i64] => int64) << 16i64) | ((b[off + 3i64] => int64) << 24i64));
+};
+
+func:load_file = buffer(cstring:path) never fails {
+    Result<string>:rd = read_file(path);
+    if (rd.is_error) { pass buffer_new(0i64); }
+    int64:n = rd.value.len;
+    buffer:b = buffer_new(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        b[i] = rd.value.ptr[i];
+        i = i + 1i64;
+    }
+    pass b;
+};
+
+// One stream in steps of at most 64 KiB in and out. Returns its output size, or -1.
+func:decode_steps = int64(ZstdDecState->:st, ZstdDecScratch->:scratch, CompressLimits:lim, fixed uint8[]:src,
+                          uint8[]:window, uint8[]:dst) never fails {
+    CmpStream:cs = raw fresh_stream();
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    int64:in_off = 0i64;
+    int64:out_off = 0i64;
+    int64:left = src.len + dst.len + 64i64;
+    while (left > 0i64) decreases left {
+        left = left - 1i64;
+        int64:take_in = is (src.len - in_off > 65536i64) : 65536i64 : (src.len - in_off);
+        int64:take_out = is (dst.len - out_off > 65536i64) : 65536i64 : (dst.len - out_off);
+        FlushMode:fl = is (in_off + take_in == src.len) : FlushMode.Finish : FlushMode.NoFlush;
+        StepOutcome:r = raw zstd_dec_step(
+            st, @cs, lim, @tb, scratch, src[0i64...0i64], src[in_off...(in_off + take_in)], window,
+            dst[out_off...(out_off + take_out)], fl
+        );
+        in_off = in_off + r.bytes_read;
+        out_off = out_off + r.bytes_written;
+        if (r.status == StepStatus.StreamDone) { pass out_off; }
+        if (r.status == StepStatus.ErrFailed) { pass -1i64; }
+    }
+    pass -1i64;
+};
+
+// File: mode (1 one-shot, 2 steps), rounds and output size as uint32, then the stream.
+func:run_bench = int32(cstring:path) never fails {
+    buffer:file = raw load_file(path);
+    if (file.len < 12i64) { pass 83i32; }
+    fixed uint8[]:blob = file[0i64...file.len];
+    int64:mode = raw read_u32_le(blob, 0i64);
+    int64:rounds = raw read_u32_le(blob, 4i64);
+    int64:size = raw read_u32_le(blob, 8i64);
+    fixed uint8[]:src = blob[12i64...blob.len];
+    CompressLimits:lim = raw make_limits(size, 8388608i64);
+    buffer:out = buffer_new(size);
+    buffer:window = buffer_new(8388608i64);
+    ZstdDecScratch:scratch = raw zstd_dec_scratch();
+    ZstdDecState:st = raw zstd_dec_init();
+    int64:round = 0i64;
+    while (round < rounds) decreases (rounds - round) {
+        if (mode == 2i64) {
+            drop zstd_dec_reset(@st, window[0i64...window.len]);
+            int64:n = raw decode_steps(@st, @scratch, lim, src, window[0i64...window.len], out[0i64...size]);
+            if (n != size) { pass 84i32; }
+        } else {
+            StepOutcome:r = raw zstd_decode_all(lim, src[0i64...0i64], src, out[0i64...size]);
+            if ((r.status != StepStatus.StreamDone) || (r.total_out != size)) { pass 85i32; }
+        }
+        round = round + 1i64;
+    }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:rc = raw self_unit_tests();
+    if (rc != 0i32) { exit rc; }
+    if (argv.len == 2i64) { exit (raw run_bench(argv[1i64])); }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

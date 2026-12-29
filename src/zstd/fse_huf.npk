@@ -19,7 +19,7 @@ pub fixed int64:ZSTD_LL_MAX_SYM         = 35i64;   // 36 symbols (0..35)
 pub fixed int64:ZSTD_OF_MAX_SYM         = 31i64;   // up to 32 symbols (0..31; predefined 0..28)
 pub fixed int64:ZSTD_OF_DEFAULT_MAX_SYM = 28i64;
 pub fixed int64:ZSTD_ML_MAX_SYM         = 52i64;   // 53 symbols (0..52)
-pub fixed int64:ZSTD_HUF_WEIGHT_MAX_SYM = 12i64;   // weights > 11 rejected at tree build
+pub fixed int64:ZSTD_HUF_WEIGHT_MAX_SYM = 11i64;   // a description that names weight 12 is corrupt even if it never uses it
 pub fixed int64:ZSTD_FSE_MAX_SYMS       = 53i64;
 
 pub fixed int64:ZSTD_HUF_MAX_BITS       = 11i64;
@@ -199,7 +199,8 @@ func:make_fse_entry = FseDecodeEntry(ZstdFseKind:kind, int64:sym,
 };
 
 // RFC 8878 §4.1.1 FSE normalized distribution header parser.
-// Enforces `5 <= accuracy_log <= max_accuracy_log`, `sym <= max_symbol_cap`, and exact sum == `1 << accuracy_log`.
+// Enforces `5 <= accuracy_log <= max_accuracy_log`, `sym <= max_symbol_cap`, exact sum == `1 << accuracy_log`,
+// and two or more symbols with a probability (libzstd 1.5.7 lets one symbol have it all, later versions do not).
 pub func:fse_read_ncount = FseHeaderMeta(fixed uint8[]:src, int64:max_symbol_cap,
                                          int64:max_accuracy_log, int16[]:norm_out) never fails {
     FseHeaderMeta:bad = FseHeaderMeta{
@@ -284,6 +285,7 @@ pub func:fse_read_ncount = FseHeaderMeta(fixed uint8[]:src, int64:max_symbol_cap
     if ((remaining != 1i64) || (bit_pos > total_bits) || (last_nonzero < 0i64)) {
         pass bad;
     }
+    if ((norm_out[last_nonzero] => int64) == (1i64 << acc_log)) { pass bad; }
 
     int64:bytes_used = (bit_pos + 7i64) >> 3i64;
     if ((bytes_used <= 0i64) || (bytes_used > src.len)) { pass bad; }
@@ -443,11 +445,11 @@ pub func:fse_parse_and_build_dtable = FseHeaderMeta(ZstdFseKind:kind, fixed uint
 };
 
 // Deterministic integer histogram normalization to `1 << accuracy_log` for FSE encoding.
-// When `forbid_single_full` is true (required for 2-state Huffman weight FSE streams),
-// a 100%-concentrated symbol gets `table_size - 1` and a neighbor gets `1` so terminal `nb_bits >= 1`.
+// A table must have two symbols (RFC 8878 §4.1.1), so one that would hold every state
+// gives one of them to a neighbour.
 pub func:fse_normalize_counts = int64(fixed int64[]:hist, int64:total_count,
                                       int64:max_sym, int64:accuracy_log,
-                                      bool:forbid_single_full, int16[]:norm_out) never fails {
+                                      int16[]:norm_out) never fails {
     if ((accuracy_log < ZSTD_FSE_MIN_LOG) || (accuracy_log > 9i64)
         || (max_sym < 0i64) || (hist.len <= max_sym) || (norm_out.len <= max_sym)
         || (total_count <= 0i64)) {
@@ -510,7 +512,7 @@ pub func:fse_normalize_counts = int64(fixed int64[]:hist, int64:total_count,
     }
 
     int64:final_max = max_sym;
-    if (forbid_single_full && ((norm_out[largest_sym] => int64) == table_size)) {
+    if ((norm_out[largest_sym] => int64) == table_size) {
         int64:alt = is (largest_sym == 0i64) : 1i64 : 0i64;
         if (alt > norm_out.len - 1i64) { pass -1i64; }
         norm_out[largest_sym] = (table_size - 1i64) =>! int16;
@@ -562,7 +564,7 @@ pub func:fse_write_ncount = int64(int64:accuracy_log, fixed int16[]:norm,
 
         int64:p = norm[sym] => int64;
         sym = sym + 1i64;
-        if (p < -1i64) { pass -1i64; }
+        if ((p < -1i64) || (p >= (1i64 << accuracy_log))) { pass -1i64; }
         int64:count = p + 1i64;
         int64:max_small = (2i64 * threshold - 1i64) - remaining;
         if (count < max_small) {
@@ -780,6 +782,8 @@ pub func:huf_build_dtable_from_weights = int64(fixed uint8[]:explicit_weights,
             }
             sym = sym + 1i64;
         }
+        // §4.2.1.3: the least frequent symbol has weight 1, so the first pass fills something.
+        if (slot == 0i64) { pass -1i64; }
         w = w + 1i64;
     }
 
@@ -940,92 +944,65 @@ pub func:huf_read_tree = HufTableMeta(fixed uint8[]:src, uint16[]:huf_dtable) ne
     };
 };
 
+// Five symbols from one word: with codes of at most 11 bits they fit the 57 bits
+// that backward_top guarantees. Returns the number of bits they took. The masks
+// change nothing for a valid table, and spare the checks on index and shift.
+func:huf_take_5 = int64(uint64:bits, int64:shift, fixed uint16[]:table, uint8[]:dst, int64:pos) never fails {
+    uint8[]:d = dst[pos...(pos +% 5i64)];
+    uint64:w = bits;
+    int64:used = 0i64;
+    int64:i = 0i64;
+    while (i < 5i64) decreases (5i64 - i) {
+        uint16:entry = table[((w >> ((shift & 63i64) =>! uint64)) =>! int64) & (ZSTD_HUF_TABLE_SIZE - 1i64)];
+        uint16:nb = (entry >> 8u16) & 15u16;
+        d[i] = entry =>! uint8;
+        w = w << (nb => uint64);
+        used = used +% (nb => int64);
+        i = i + 1i64;
+    }
+    pass used;
+};
+
+// Decode one stream to dst[start...], from which `left` bits are unread. It has
+// to end with its last symbol: neither missing bits nor bits left over.
+func:huf_finish_stream = CmpStatus(fixed uint8[]:src, int64:unread, int64:max_bits, fixed uint16[]:table,
+                                   uint8[]:dst, int64:start) never fails {
+    int64:shift = 64i64 - max_bits;
+    int64:left = unread;
+    int64:pos = start;
+    while ((left >= 64i64) && (dst.len -% pos >= 5i64)) decreases (dst.len - pos) {
+        left = left -% (raw huf_take_5(raw backward_top(src, left), shift, table, dst, pos));
+        pos = pos +% 5i64;
+    }
+    // Past the start of the stream there are only zeros, and `left` stays negative.
+    while (pos < dst.len) decreases (dst.len - pos) {
+        uint16:entry = table[((raw backward_top(src, left)) >> (shift =>! uint64)) =>! int64];
+        left = left -% ((entry >> 8u16) => int64);
+        dst[pos] = entry =>! uint8;
+        pos = pos + 1i64;
+    }
+    pass (is (left == 0i64) : CmpStatus.Ok : CmpStatus.ErrCorruptedBackwardBitstream);
+};
+
+func:huf_table_ok = bool(int64:max_bits, fixed uint16[]:table) pure never fails {
+    pass ((max_bits >= 1i64) && (max_bits <= ZSTD_HUF_MAX_BITS) && (table.len >= ZSTD_HUF_TABLE_SIZE));
+};
+
 // RFC 8878 §4.2.2 1-stream backward Huffman literal decoder.
 // Rejects `0x00` missing-sentinel bitstreams, bit underflow, and non-zero leftover bits.
 pub func:huf_decode_1stream = CmpStatus(fixed uint8[]:src, int64:max_bits,
                                         fixed uint16[]:huf_dtable, uint8[]:dst) never fails {
-    if ((max_bits < 1i64) || (max_bits > ZSTD_HUF_MAX_BITS)) {
-        pass CmpStatus.ErrInvalidHeader;
-    }
-    int64:tsize = 1i64 << max_bits;
-    if ((dst.len < 0i64) || (huf_dtable.len < tsize)) {
-        pass CmpStatus.ErrInvalidHeader;
-    }
-    BackwardBitReader:br = raw backward_init(src);
-    if (!(raw backward_read(@br, src, 0i64)).ok) {
-        pass CmpStatus.ErrCorruptedBackwardBitstream;
-    }
-
-    int64:mask = tsize - 1i64;
-    bool:in_tail = false;
-    uint64:tail_bits = 0u64;
-    int64:tail_rem = 0i64;
-    int64:out_pos = 0i64;
-
-    while (out_pos < dst.len) decreases (dst.len - out_pos) {
-        if (!in_tail) {
-            BackwardBitReader:trial = br;
-            BitValue:pv = raw backward_read(@trial, src, max_bits);
-            if (pv.ok) {
-                int64:idx = (pv.value =>! int64) & mask;
-                uint16:entry = huf_dtable[idx];
-                uint8:sym = (entry & 0FFhexu16) =>! uint8;
-                int64:nb = (entry >> 8u16) => int64;
-                if ((nb <= 0i64) || (nb > max_bits)) {
-                    pass CmpStatus.ErrCorruptedBackwardBitstream;
-                }
-                BitValue:cv = raw backward_read(@br, src, nb);
-                if (!cv.ok) { pass CmpStatus.ErrCorruptedBackwardBitstream; }
-                dst[out_pos] = sym;
-                out_pos = out_pos + 1i64;
-            } else {
-                int64:rem = max_bits - 1i64;
-                while (rem > 0i64) decreases rem {
-                    BackwardBitReader:probe = br;
-                    if ((raw backward_read(@probe, src, rem)).ok) { break; }
-                    rem = rem - 1i64;
-                }
-                BitValue:tv = raw backward_read(@br, src, rem);
-                if (!tv.ok) { pass CmpStatus.ErrCorruptedBackwardBitstream; }
-                tail_bits = tv.value;
-                tail_rem = rem;
-                in_tail = true;
-            }
-        }
-
-        if (in_tail && (out_pos < dst.len)) {
-            if (tail_rem <= 0i64) { pass CmpStatus.ErrCorruptedBackwardBitstream; }
-            int64:pad_shift = max_bits - tail_rem;
-            int64:idx = ((tail_bits << (pad_shift =>! uint64)) =>! int64) & mask;
-            uint16:entry = huf_dtable[idx];
-            uint8:sym = (entry & 0FFhexu16) =>! uint8;
-            int64:nb = (entry >> 8u16) => int64;
-            if ((nb <= 0i64) || (nb > tail_rem)) {
-                pass CmpStatus.ErrCorruptedBackwardBitstream;
-            }
-            tail_rem = tail_rem - nb;
-            tail_bits = is (tail_rem == 0i64)
-                : 0u64
-                : (tail_bits & ((1u64 << (tail_rem =>! uint64)) - 1u64));
-            dst[out_pos] = sym;
-            out_pos = out_pos + 1i64;
-        }
-    }
-
-    if (in_tail && (tail_rem != 0i64)) {
-        pass CmpStatus.ErrCorruptedBackwardBitstream;
-    }
-    if ((raw backward_finish(br)) != CmpStatus.Ok) {
-        pass CmpStatus.ErrCorruptedBackwardBitstream;
-    }
-    pass CmpStatus.Ok;
+    if (!(raw huf_table_ok(max_bits, huf_dtable))) { pass CmpStatus.ErrInvalidHeader; }
+    BackwardBitReader:r = raw backward_init(src);
+    if (r.err != CmpStatus.Ok) { pass r.err; }
+    pass (raw huf_finish_stream(src, r.remaining, max_bits, huf_dtable[0i64...ZSTD_HUF_TABLE_SIZE], dst, 0i64));
 };
 
 // RFC 8878 §4.2.2 4-stream backward Huffman literal decoder (6-byte jump table + 4 streams).
 pub func:huf_decode_4streams = CmpStatus(fixed uint8[]:src, int64:max_bits,
                                          fixed uint16[]:huf_dtable, uint8[]:dst) never fails {
     if (src.len < 10i64) { pass CmpStatus.ErrCorruptedBackwardBitstream; }
-    if (dst.len < 6i64) { pass CmpStatus.ErrInvalidHeader; }
+    if ((dst.len < 6i64) || (!(raw huf_table_ok(max_bits, huf_dtable)))) { pass CmpStatus.ErrInvalidHeader; }
 
     int64:s1 = (src[0i64] => int64) | ((src[1i64] => int64) << 8i64);
     int64:s2 = (src[2i64] => int64) | ((src[3i64] => int64) << 8i64);
@@ -1042,13 +1019,43 @@ pub func:huf_decode_4streams = CmpStatus(fixed uint8[]:src, int64:max_bits,
     int64:chunk = (dst.len + 3i64) >> 2i64;
     if (3i64 * chunk > dst.len) { pass CmpStatus.ErrInvalidHeader; }
 
-    CmpStatus:st = raw huf_decode_1stream(src[off1...off2], max_bits, huf_dtable, dst[0i64...chunk]);
+    fixed uint16[]:table = huf_dtable[0i64...ZSTD_HUF_TABLE_SIZE];
+    fixed uint8[]:in1 = src[off1...off2];
+    fixed uint8[]:in2 = src[off2...off3];
+    fixed uint8[]:in3 = src[off3...off4];
+    fixed uint8[]:in4 = src[off4...src.len];
+    BackwardBitReader:r1 = raw backward_init(in1);
+    BackwardBitReader:r2 = raw backward_init(in2);
+    BackwardBitReader:r3 = raw backward_init(in3);
+    BackwardBitReader:r4 = raw backward_init(in4);
+    if ((r1.err != CmpStatus.Ok) || (r2.err != CmpStatus.Ok) || (r3.err != CmpStatus.Ok) || (r4.err != CmpStatus.Ok)) {
+        pass CmpStatus.ErrCorruptedBackwardBitstream;
+    }
+
+    // The streams do not depend on each other, so the processor can work on all
+    // four at once. The last one is the shortest.
+    int64:left1 = r1.remaining;
+    int64:left2 = r2.remaining;
+    int64:left3 = r3.remaining;
+    int64:left4 = r4.remaining;
+    int64:shift = 64i64 - max_bits;
+    int64:pos = 0i64;
+    int64:shared = dst.len - 3i64 * chunk;
+    while ((shared -% pos >= 5i64) && (left1 >= 64i64) && (left2 >= 64i64) && (left3 >= 64i64) && (left4 >= 64i64))
+        decreases (shared - pos) {
+        left1 = left1 -% (raw huf_take_5(raw backward_top(in1, left1), shift, table, dst, pos));
+        left2 = left2 -% (raw huf_take_5(raw backward_top(in2, left2), shift, table, dst, chunk +% pos));
+        left3 = left3 -% (raw huf_take_5(raw backward_top(in3, left3), shift, table, dst, 2i64 *% chunk +% pos));
+        left4 = left4 -% (raw huf_take_5(raw backward_top(in4, left4), shift, table, dst, 3i64 *% chunk +% pos));
+        pos = pos +% 5i64;
+    }
+    CmpStatus:st = raw huf_finish_stream(in1, left1, max_bits, table, dst[0i64...chunk], pos);
     if (st != CmpStatus.Ok) { pass st; }
-    st = raw huf_decode_1stream(src[off2...off3], max_bits, huf_dtable, dst[chunk...(2i64 * chunk)]);
+    st = raw huf_finish_stream(in2, left2, max_bits, table, dst[chunk...(2i64 * chunk)], pos);
     if (st != CmpStatus.Ok) { pass st; }
-    st = raw huf_decode_1stream(src[off3...off4], max_bits, huf_dtable, dst[(2i64 * chunk)...(3i64 * chunk)]);
+    st = raw huf_finish_stream(in3, left3, max_bits, table, dst[(2i64 * chunk)...(3i64 * chunk)], pos);
     if (st != CmpStatus.Ok) { pass st; }
-    pass (raw huf_decode_1stream(src[off4...src.len], max_bits, huf_dtable, dst[(3i64 * chunk)...dst.len]));
+    pass (raw huf_finish_stream(in4, left4, max_bits, table, dst[(3i64 * chunk)...dst.len], pos));
 };
 
 // Unified Zstd Compressed / Treeless literals decoder for WP-19/WP-20.
@@ -1255,7 +1262,7 @@ func:fse_compress_huf_weights = int64(fixed uint8[]:weights, int64:num_weights,
     int64:acc_log = 6i64;
     int16[16]:norm = [];
     int64:fmax = raw fse_normalize_counts(
-        whist[0i64...16i64], num_weights, max_w, acc_log, true, norm[0i64...16i64]
+        whist[0i64...16i64], num_weights, max_w, acc_log, norm[0i64...16i64]
     );
     if (fmax < 0i64) { pass -1i64; }
 

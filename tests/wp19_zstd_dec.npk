@@ -2,7 +2,7 @@ mod:wp19_zstd_dec;
 
 use "../src/zstd/zstd_dec.npk".*;
 
-// Case record: 8 little-endian int32 words, then the stream.
+// Case record: 8 little-endian int32 words, a dictionary, then the stream.
 fixed int64:CASE_WORDS = 32i64;
 
 func:make_limits = CompressLimits(int64:max_out, int64:max_win, int64:max_ratio,
@@ -53,17 +53,9 @@ func:classify_err = uint8(CmpStatus:err) pure never fails {
     if (err == CmpStatus.ErrOversubscribedTree)        { pass 14u8; }
     if (err == CmpStatus.ErrInvalidFseTable)           { pass 15u8; }
     if (err == CmpStatus.ErrUnsupportedCodec)          { pass 16u8; }
+    if (err == CmpStatus.ErrDistanceBeforeWindowStart) { pass 17u8; }
+    if (err == CmpStatus.ErrZeroZstdRepeatOffset)      { pass 18u8; }
     pass 99u8;
-};
-
-func:alloc_huf_table = List<uint16>() never fails {
-    List<uint16>:table = raw list_init::<uint16>(ZSTD_HUF_TABLE_SIZE);
-    int64:i = 0i64;
-    while (i < ZSTD_HUF_TABLE_SIZE) decreases (ZSTD_HUF_TABLE_SIZE - i) {
-        drop list_push(@table, 0u16);
-        i = i + 1i64;
-    }
-    pass table;
 };
 
 // NIKOS entry point: header, literals-header and sequence-count parsers, the
@@ -111,9 +103,7 @@ pub func:nikos_proof_harness = int32() never fails {
     if ((sc.status != CmpStatus.Ok) || (sc.count != 32513i64) || (sc.header_bytes != 3i64)) { pass 8i32; }
     if ((raw zstd_parse_sequence_count(count3[0i64...2i64])).status != CmpStatus.ErrInvalidHeader) { pass 9i32; }
 
-    List<uint16>:huf = raw alloc_huf_table();
-    buffer:block = buffer_new(ZSTD_DEC_BLOCK_BYTES);
-    buffer:lits = buffer_new(ZSTD_DEC_LIT_BYTES);
+    ZstdDecScratch:scratch = raw zstd_dec_scratch();
     buffer:win = buffer_new(1024i64);
     uint8[8]:out = [];
 
@@ -130,8 +120,7 @@ pub func:nikos_proof_harness = int32() never fails {
     CmpStream:cs = raw fresh_stream();
     TickBudget:tb = raw cmp_tick_budget(lim);
     StepOutcome:res = raw zstd_dec_step(
-        @st, @cs, lim, @tb, frame[0i64...21i64], win[0i64...1024i64], huf[0i64...2048i64],
-        block[0i64...ZSTD_DEC_BLOCK_BYTES], lits[0i64...ZSTD_DEC_LIT_BYTES], out[0i64...8i64], FlushMode.Finish
+        @st, @cs, lim, @tb, @scratch, out[0i64...0i64], frame[0i64...21i64], win[0i64...1024i64], out[0i64...8i64], FlushMode.Finish
     );
     if ((res.status != StepStatus.StreamDone) || (res.total_in != 21i64) || (res.total_out != 5i64)) { pass 10i32; }
     if ((out[0i64] != 90u8) || (out[1i64] != 97u8) || (out[2i64] != 97u8)
@@ -148,16 +137,14 @@ pub func:nikos_proof_harness = int32() never fails {
     drop zstd_dec_reset(@st, win[0i64...1024i64]);
     cs = raw fresh_stream();
     res = raw zstd_dec_step(
-        @st, @cs, lim, @tb, bomb[0i64...13i64], win[0i64...1024i64], huf[0i64...2048i64],
-        block[0i64...ZSTD_DEC_BLOCK_BYTES], lits[0i64...ZSTD_DEC_LIT_BYTES], out[0i64...8i64], FlushMode.Finish
+        @st, @cs, lim, @tb, @scratch, out[0i64...0i64], bomb[0i64...13i64], win[0i64...1024i64], out[0i64...8i64], FlushMode.Finish
     );
     if ((res.status != StepStatus.ErrFailed) || (res.err != CmpStatus.ErrBlockSizeExceeded)
         || (res.total_out != 0i64)) {
         pass 12i32;
     }
     res = raw zstd_dec_step(
-        @st, @cs, lim, @tb, frame[0i64...21i64], win[0i64...1024i64], huf[0i64...2048i64],
-        block[0i64...ZSTD_DEC_BLOCK_BYTES], lits[0i64...ZSTD_DEC_LIT_BYTES], out[0i64...8i64], FlushMode.Finish
+        @st, @cs, lim, @tb, @scratch, out[0i64...0i64], frame[0i64...21i64], win[0i64...1024i64], out[0i64...8i64], FlushMode.Finish
     );
     if ((res.err != CmpStatus.ErrBlockSizeExceeded) || (res.bytes_read != 0i64)) { pass 13i32; }
     pass 0i32;
@@ -168,9 +155,7 @@ func:self_unit_tests = int32() never fails {
     int32:hrc = raw nikos_proof_harness();
     if (hrc != 0i32) { pass hrc; }
 
-    uint16[2048]:huf = [];
-    buffer:block = buffer_new(ZSTD_DEC_BLOCK_BYTES);
-    buffer:lits = buffer_new(ZSTD_DEC_LIT_BYTES);
+    ZstdDecScratch:scratch = raw zstd_dec_scratch();
     buffer:win = buffer_new(4096i64);
     uint8[8]:out = [];
     uint8[10]:raw_a = [28hexu8, 0B5hexu8, 2Fhexu8, 0FDhexu8, 0u8, 8u8, 9u8, 0u8, 0u8, 65u8];  // window 2 KiB
@@ -181,16 +166,14 @@ func:self_unit_tests = int32() never fails {
     ZstdDecState:st = raw zstd_dec_init();
     CmpStream:cs = raw fresh_stream();
     StepOutcome:r = raw zstd_dec_step(
-        @st, @cs, lim, @tb, raw_a[0i64...10i64], win[0i64...0i64], huf[0i64...2048i64],
-        block[0i64...ZSTD_DEC_BLOCK_BYTES], lits[0i64...ZSTD_DEC_LIT_BYTES], out[0i64...8i64], FlushMode.Finish
+        @st, @cs, lim, @tb, @scratch, out[0i64...0i64], raw_a[0i64...10i64], win[0i64...0i64], out[0i64...8i64], FlushMode.Finish
     );
     if ((r.status != StepStatus.HasMoreOutput) || (r.bytes_read != 6i64)
         || ((raw zstd_dec_window_request(@st)) != 2048i64)) {
         pass 20i32;
     }
     r = raw zstd_dec_step(
-        @st, @cs, lim, @tb, raw_a[6i64...10i64], win[0i64...2047i64], huf[0i64...2048i64],
-        block[0i64...ZSTD_DEC_BLOCK_BYTES], lits[0i64...ZSTD_DEC_LIT_BYTES], out[0i64...8i64], FlushMode.Finish
+        @st, @cs, lim, @tb, @scratch, out[0i64...0i64], raw_a[6i64...10i64], win[0i64...2047i64], out[0i64...8i64], FlushMode.Finish
     );
     if ((r.status != StepStatus.ErrFailed) || (r.err != CmpStatus.ErrWindowLimitExceeded)
         || ((raw zstd_dec_window_request(@st)) != 0i64)) {
@@ -198,13 +181,14 @@ func:self_unit_tests = int32() never fails {
     }
 
     // Reset keeps the ring, clears what was written and starts a new stream.
+    // Only a frame that goes on in a later call leaves output in the window.
+    uint8[10]:open_a = [28hexu8, 0B5hexu8, 2Fhexu8, 0FDhexu8, 0u8, 8u8, 8u8, 0u8, 0u8, 65u8];
     drop zstd_dec_reset(@st, win[0i64...4096i64]);
     cs = raw fresh_stream();
     r = raw zstd_dec_step(
-        @st, @cs, lim, @tb, raw_a[0i64...10i64], win[0i64...4096i64], huf[0i64...2048i64],
-        block[0i64...ZSTD_DEC_BLOCK_BYTES], lits[0i64...ZSTD_DEC_LIT_BYTES], out[0i64...8i64], FlushMode.Finish
+        @st, @cs, lim, @tb, @scratch, out[0i64...0i64], open_a[0i64...10i64], win[0i64...4096i64], out[0i64...8i64], FlushMode.NoFlush
     );
-    if ((r.status != StepStatus.StreamDone) || (win[0i64] != 65u8) || (cs.window_used != 1i64)) { pass 22i32; }
+    if ((r.status != StepStatus.NeedsMoreInput) || (win[0i64] != 65u8) || (cs.window_used != 1i64)) { pass 22i32; }
     drop zstd_dec_reset(@st, win[0i64...4096i64]);
     if (win[0i64] != 0u8) { pass 23i32; }
 
@@ -216,27 +200,21 @@ func:self_unit_tests = int32() never fails {
     ];
     cs = raw fresh_stream();
     r = raw zstd_dec_step(
-        @st, @cs, lim, @tb, pair[0i64...20i64], win[0i64...4096i64], huf[0i64...2048i64],
-        block[0i64...ZSTD_DEC_BLOCK_BYTES], lits[0i64...ZSTD_DEC_LIT_BYTES], out[0i64...8i64], FlushMode.Finish
+        @st, @cs, lim, @tb, @scratch, out[0i64...0i64], pair[0i64...10i64], win[0i64...4096i64], out[0i64...8i64], FlushMode.NoFlush
     );
-    if ((r.status != StepStatus.StreamDone) || (r.total_out != 5i64) || (st.ring.window_have != 1i64)) { pass 26i32; }
-    if ((win[0i64] != 66u8) || (win[1i64] != 0u8)) { pass 27i32; }
+    if ((r.total_out != 4i64) || (st.ring.window_have != 4i64) || (win[3i64] != 65u8)) { pass 26i32; }
+    r = raw zstd_dec_step(
+        @st, @cs, lim, @tb, @scratch, out[0i64...0i64], pair[10i64...20i64], win[0i64...4096i64], out[4i64...8i64], FlushMode.NoFlush
+    );
+    if ((r.total_out != 5i64) || (st.ring.window_have != 1i64) || (win[0i64] != 66u8) || (win[1i64] != 0u8)) { pass 27i32; }
 
-    // SyncFlush is for encoders, and undersized scratch is refused.
+    // SyncFlush is for encoders.
     drop zstd_dec_reset(@st, win[0i64...4096i64]);
     cs = raw fresh_stream();
     r = raw zstd_dec_step(
-        @st, @cs, lim, @tb, raw_a[0i64...10i64], win[0i64...4096i64], huf[0i64...2048i64],
-        block[0i64...ZSTD_DEC_BLOCK_BYTES], lits[0i64...ZSTD_DEC_LIT_BYTES], out[0i64...8i64], FlushMode.SyncFlush
+        @st, @cs, lim, @tb, @scratch, out[0i64...0i64], raw_a[0i64...10i64], win[0i64...4096i64], out[0i64...8i64], FlushMode.SyncFlush
     );
     if (r.err != CmpStatus.ErrInvalidFlush) { pass 24i32; }
-    drop zstd_dec_reset(@st, win[0i64...4096i64]);
-    cs = raw fresh_stream();
-    r = raw zstd_dec_step(
-        @st, @cs, lim, @tb, raw_a[0i64...10i64], win[0i64...4096i64], huf[0i64...2048i64],
-        block[0i64...100i64], lits[0i64...ZSTD_DEC_LIT_BYTES], out[0i64...8i64], FlushMode.Finish
-    );
-    if ((r.status != StepStatus.ErrFailed) || (r.bytes_read != 0i64)) { pass 25i32; }
     pass 0i32;
 };
 
@@ -251,8 +229,8 @@ struct:Run = {
 
 // Drive one stream in fixed chunks. With `on_demand` the window starts empty
 // and grows only when the decoder asks, as the session facade will do it.
-func:run_chunked = Run(ZstdDecState->:st, CompressLimits:lim, fixed uint8[]:src, uint8[]:window,
-                       uint16[]:huf, uint8[]:block, uint8[]:lits, uint8[]:dst,
+func:run_chunked = Run(ZstdDecState->:st, ZstdDecScratch->:scratch, CompressLimits:lim, fixed uint8[]:dict, fixed uint8[]:src,
+                       uint8[]:window, uint8[]:dst,
                        int64:in_chunk, int64:out_chunk, bool:finish, bool:on_demand) never fails {
     CmpStream:cs = raw fresh_stream();
     TickBudget:tb = raw cmp_tick_budget(lim);
@@ -270,8 +248,8 @@ func:run_chunked = Run(ZstdDecState->:st, CompressLimits:lim, fixed uint8[]:src,
         bool:eof = (in_off + take_in == src.len);
         FlushMode:fl = is (finish && eof) : FlushMode.Finish : FlushMode.NoFlush;
         StepOutcome:r = raw zstd_dec_step(
-            st, @cs, lim, @tb, src[in_off...(in_off + take_in)], window[0i64...win_len],
-            huf, block, lits, dst[out_off...(out_off + take_out)], fl
+            st, @cs, lim, @tb, scratch, dict, src[in_off...(in_off + take_in)], window[0i64...win_len],
+            dst[out_off...(out_off + take_out)], fl
         );
         in_off = in_off + r.bytes_read;
         out_off = out_off + r.bytes_written;
@@ -281,8 +259,8 @@ func:run_chunked = Run(ZstdDecState->:st, CompressLimits:lim, fixed uint8[]:src,
             uint8[4]:more = [28hexu8, 0B5hexu8, 2Fhexu8, 0FDhexu8];
             uint8[1]:one = [0u8];
             StepOutcome:again = raw zstd_dec_step(
-                st, @cs, lim, @tb, more[0i64...4i64], window[0i64...win_len],
-                huf, block, lits, one[0i64...1i64], FlushMode.NoFlush
+                st, @cs, lim, @tb, scratch, dict, more[0i64...4i64], window[0i64...win_len],
+                one[0i64...1i64], FlushMode.NoFlush
             );
             if ((again.status != StepStatus.ErrFailed) || (again.err != r.err)
                 || (again.bytes_read != 0i64) || (again.bytes_written != 0i64)) {
@@ -319,7 +297,9 @@ func:run_chunked = Run(ZstdDecState->:st, CompressLimits:lim, fixed uint8[]:src,
 
 func:same_run = bool(Run:a, fixed uint8[]:da, Run:b, fixed uint8[]:db) never fails {
     if ((a.status != b.status) || (a.err != b.err) || (!b.ok)) { pass false; }
-    if (a.status == StepStatus.ErrFailed) { pass true; }
+    // The ratio and the work budget are charged for whole runs, so where they
+    // stop a stream depends on its chunks.
+    if ((a.err == CmpStatus.ErrCompressionBombDetected) || (a.err == CmpStatus.ErrTickBudgetExceeded)) { pass true; }
     if ((a.total_in != b.total_in) || (a.total_out != b.total_out)) { pass false; }
     int64:i = 0i64;
     while (i < a.total_out) decreases (a.total_out - i) {
@@ -349,24 +329,26 @@ func:run_batch_cases = int32(cstring:in_path, cstring:out_path) never fails {
     int64:max_win = 1024i64;
     int64:ci = 0i64;
     while (ci < num_cases) decreases (num_cases - ci) {
+        int64:dlen = raw read_u32_le(blob, cursor + 24i64);
         int64:slen = raw read_u32_le(blob, cursor + 28i64);
         int64:ocap = raw read_u32_le(blob, cursor + 4i64);
         int64:wcap = raw read_u32_le(blob, cursor + 8i64);
-        if ((slen < 0i64) || (ocap < 0i64) || (wcap < 0i64) || (cursor > flen - CASE_WORDS - slen)) { pass 82i32; }
+        if ((dlen < 0i64) || (slen < 0i64) || (ocap < 0i64) || (wcap < 0i64)
+            || (cursor > flen - CASE_WORDS - dlen - slen)) {
+            pass 82i32;
+        }
         if (ocap > max_out) { max_out = ocap; }
         if (wcap > max_win) { max_win = wcap; }
         out_total = out_total + 16i64 + ocap;
-        cursor = cursor + CASE_WORDS + slen;
+        cursor = cursor + CASE_WORDS + dlen + slen;
         ci = ci + 1i64;
     }
 
     buffer:out_file = buffer_new(out_total);
     buffer:win = buffer_new(max_win);
-    buffer:block = buffer_new(ZSTD_DEC_BLOCK_BYTES);
-    buffer:lits = buffer_new(ZSTD_DEC_LIT_BYTES);
     buffer:base = buffer_new(max_out);
     buffer:other = buffer_new(max_out);
-    uint16[2048]:huf = [];
+    ZstdDecScratch:scratch = raw zstd_dec_scratch();
     ZstdDecState:st = raw zstd_dec_init();
     int64:out_off = 0i64;
 
@@ -380,8 +362,11 @@ func:run_batch_cases = int32(cstring:in_path, cstring:out_path) never fails {
             ocap, wcap, raw read_u32_le(blob, cursor + 12i64),
             raw read_u32_le(blob, cursor + 16i64), raw read_u32_le(blob, cursor + 20i64)
         );
+        int64:dlen = raw read_u32_le(blob, cursor + 24i64);
         int64:slen = raw read_u32_le(blob, cursor + 28i64);
         cursor = cursor + CASE_WORDS;
+        fixed uint8[]:dict = blob[cursor...(cursor + dlen)];
+        cursor = cursor + dlen;
         fixed uint8[]:src = blob[cursor...(cursor + slen)];
         cursor = cursor + slen;
         bool:finish = ((flags & 1i64) != 0i64);
@@ -389,8 +374,7 @@ func:run_batch_cases = int32(cstring:in_path, cstring:out_path) never fails {
         uint8[]:w = win[0i64...max_win];
         uint8[]:d0 = base[0i64...ocap];
         drop zstd_dec_reset(@st, w);
-        Run:r0 = raw run_chunked(@st, lim, src, w, huf[0i64...2048i64],
-            block[0i64...ZSTD_DEC_BLOCK_BYTES], lits[0i64...ZSTD_DEC_LIT_BYTES], d0,
+        Run:r0 = raw run_chunked(@st, @scratch, lim, dict, src, w, d0,
             1073741824i64, 1073741824i64, finish, false);
         uint8:parity = is (r0.ok) : 1u8 : 0u8;
 
@@ -404,8 +388,7 @@ func:run_batch_cases = int32(cstring:in_path, cstring:out_path) never fails {
                 bool:on_demand = ((m & 1i64) == 0i64);
                 // Reset with the window the next step will see.
                 drop zstd_dec_reset(@st, w[0i64...(is (on_demand) : 0i64 : max_win)]);
-                Run:r1 = raw run_chunked(@st, lim, src, w, huf[0i64...2048i64],
-                    block[0i64...ZSTD_DEC_BLOCK_BYTES], lits[0i64...ZSTD_DEC_LIT_BYTES], d1,
+                Run:r1 = raw run_chunked(@st, @scratch, lim, dict, src, w, d1,
                     ins[m], outs[m], finish, on_demand);
                 if (!(raw same_run(r0, d0, r1, d1))) { parity = (2i64 + m) =>! uint8; }
             }
@@ -413,7 +396,7 @@ func:run_batch_cases = int32(cstring:in_path, cstring:out_path) never fails {
         }
         if ((flags & 32i64) != 0i64) {
             uint8[]:d2 = other[0i64...ocap];
-            StepOutcome:ra = raw zstd_decode_all(lim, src, d2);
+            StepOutcome:ra = raw zstd_decode_all(lim, dict, src, d2);
             Run:r2 = Run{ status: ra.status, err: ra.err, total_in: ra.total_in, total_out: ra.total_out,
                           ok: (ra.bytes_read == ra.total_in) && (ra.bytes_written == ra.total_out) };
             if (!(raw same_run(r0, d0, r2, d2))) { parity = 6u8; }

@@ -13,11 +13,56 @@ pub fixed int64:ZSTD_SKIPPABLE_MAGIC     = 407710288i64;   // 0x184D2A50 (low 4 
 pub fixed int64:ZSTD_NO_CONTENT_SIZE     = -1i64;
 fixed int64:SIZE_MAX                     = 9223372036854775807i64;
 
-// Fixed scratch the caller supplies to `zstd_dec_step`. A Compressed_Block is
-// read backward, so it must be whole before decoding starts, and neither it nor
-// its literals can exceed Block_Maximum_Size.
-pub fixed int64:ZSTD_DEC_BLOCK_BYTES     = 131072i64;
-pub fixed int64:ZSTD_DEC_LIT_BYTES       = 131072i64;
+fixed int64:ZSTD_DICT_MAGIC              = 3962610743i64;  // 0xEC30A437, a formatted dictionary
+fixed int64:MIN_FORMATTED_DICT           = 8i64;           // a shorter one is raw content whatever it holds
+
+fixed int64:LL_STATES                    = 512i64;         // 1 << the largest accuracy log
+fixed int64:OF_STATES                    = 256i64;
+fixed int64:ML_STATES                    = 512i64;
+
+// Tables and block buffers of one stream, about 280 KiB. They hold data between
+// calls, so a stream keeps its scratch until it ends or is reset. A
+// Compressed_Block is read backward, so it must be whole before decoding starts,
+// and neither it nor its literals can exceed Block_Maximum_Size.
+pub struct:ZstdDecScratch = {
+    sealed List<uint16>:huf;
+    sealed List<FseDecodeEntry>:ll;
+    sealed List<FseDecodeEntry>:of;
+    sealed List<FseDecodeEntry>:ml;
+    sealed buffer:block;
+    sealed buffer:lits;             // 16 bytes longer than its content, for copy_16
+};
+
+func:new_seq_table = List<FseDecodeEntry>(int64:n) never fails {
+    List<FseDecodeEntry>:table = raw list_init::<FseDecodeEntry>(n);
+    FseDecodeEntry:zero = FseDecodeEntry{
+        new_state_base: 0u16, symbol: 0u8, nb_bits: 0u8, seq_base: 0u32, seq_extra: 0u8
+    };
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        drop list_push(@table, zero);
+        i = i + 1i64;
+    }
+    pass table;
+};
+
+func:new_scratch = ZstdDecScratch(int64:block_bytes, int64:lit_bytes) never fails {
+    List<uint16>:huf = raw list_init::<uint16>(ZSTD_HUF_TABLE_SIZE);
+    int64:i = 0i64;
+    while (i < ZSTD_HUF_TABLE_SIZE) decreases (ZSTD_HUF_TABLE_SIZE - i) {
+        drop list_push(@huf, 0u16);
+        i = i + 1i64;
+    }
+    pass ZstdDecScratch{
+        huf: move(huf), ll: raw new_seq_table(LL_STATES), of: raw new_seq_table(OF_STATES),
+        ml: raw new_seq_table(ML_STATES),
+        block: buffer_new(block_bytes), lits: buffer_new(lit_bytes + 16i64)
+    };
+};
+
+pub func:zstd_dec_scratch = ZstdDecScratch() never fails {
+    pass (raw new_scratch(ZSTD_MAX_BLOCK_SIZE, ZSTD_MAX_BLOCK_SIZE));
+};
 
 #[derive(Copy)]
 pub enum:ZstdDecPhase = {
@@ -31,7 +76,8 @@ pub enum:ZstdDecPhase = {
     RawCopy;
     RleByte;
     BlockCollect;
-    EmitLiterals;
+    Sequences;
+    EmitLiterals;       // what the sequences left over, or an expanded RLE block
     BlockEnd;
     ContentChecksum;
     ProbeNextFrame;
@@ -70,7 +116,42 @@ pub struct:ZstdSequenceCount = {
     int64:header_bytes;
 };
 
-// Owns no buffer. The window, block, literals and Huffman tables are borrowed on each call.
+// The block being executed, and what the next Compressed_Block inherits from it.
+#[derive(Copy)]
+pub struct:ZstdSeqState = {
+    sealed bool:has_tables;         // Repeat_Mode needs an earlier block with sequences
+    sealed int64:ll_log;
+    sealed int64:of_log;
+    sealed int64:ml_log;
+    sealed int64:rep1;
+    sealed int64:rep2;
+    sealed int64:rep3;
+
+    sealed int64:lit_len;
+    sealed int64:lit_pos;
+    sealed int64:count;             // sequences not decoded yet
+    sealed int64:bits_at;           // where the bitstream starts in the block
+    sealed int64:bits_left;
+    sealed int64:ll_state;
+    sealed int64:of_state;
+    sealed int64:ml_state;
+    sealed int64:match_room;        // match bytes the block, the frame and the limits still allow
+    sealed CmpStatus:room_err;      // the error for one more
+
+    sealed int64:lit_run;           // the sequence being copied
+    sealed int64:match_run;
+    sealed int64:offset;
+};
+
+fixed ZstdSeqState:NEW_FRAME_SEQ = ZstdSeqState{
+    has_tables: false, ll_log: 0i64, of_log: 0i64, ml_log: 0i64, rep1: 1i64, rep2: 4i64, rep3: 8i64,
+    lit_len: 0i64, lit_pos: 0i64, count: 0i64, bits_at: 0i64, bits_left: 0i64,
+    ll_state: 0i64, of_state: 0i64, ml_state: 0i64,
+    match_room: 0i64, room_err: CmpStatus.ErrBlockSizeExceeded,
+    lit_run: 0i64, match_run: 0i64, offset: 0i64
+};
+
+// Owns no buffer. The window and the scratch are borrowed on each call.
 #[derive(Copy)]
 pub struct:ZstdDecState = {
     sealed ZstdDecPhase:phase;
@@ -81,7 +162,7 @@ pub struct:ZstdDecState = {
     sealed int64:frames_done;       // skippable frames included
     sealed int64:skip_rem;
 
-    sealed RingWindow:ring;
+    sealed RingWindow:ring;         // output of earlier calls that matches may reach
     sealed bool:ring_bound;
     sealed bool:window_asked;       // the caller was already asked for a larger window
     sealed int64:window_need;       // ring capacity this frame needs (0: none)
@@ -94,10 +175,8 @@ pub struct:ZstdDecState = {
     sealed bool:last_block;
     sealed int64:block_size;
     sealed int64:block_have;        // bytes of a Raw or Compressed block taken so far
-    sealed int64:block_out;         // decompressed bytes of this block, for its cap
     sealed int64:huf_bits;          // 0: this frame has no Huffman table yet
-    sealed int64:lit_len;           // an RLE block is expanded into lit_buf as well
-    sealed int64:lit_pos;
+    sealed ZstdSeqState:seq;
 };
 
 func:lesser = int64(int64:a, int64:b) pure never fails {
@@ -288,10 +367,8 @@ pub func:zstd_dec_init = ZstdDecState() never fails {
         last_block: false,
         block_size: 0i64,
         block_have: 0i64,
-        block_out: 0i64,
         huf_bits: 0i64,
-        lit_len: 0i64,
-        lit_pos: 0i64
+        seq: NEW_FRAME_SEQ
     };
 };
 
@@ -324,12 +401,12 @@ func:fail_zstd = NIL(ZstdDecState->:st, CmpStream->:stream, CmpStatus:err) never
     pass NIL;
 };
 
-// Every check a run of `n` output bytes must pass before any of it is written.
+// Every check that the `n` bytes a block starts with must pass before any is written.
 // The block cap is what stops RUSTSEC-2026-0344: it bounds the decompressed
 // size, not just the size of the block in the input.
 func:check_run = CmpStatus(ZstdDecState->:st, CmpStream->:stream, CompressLimits:lim,
                            int64:n) never fails {
-    if ((n < 0i64) || (n > st.block_max - st.block_out)) { pass CmpStatus.ErrBlockSizeExceeded; }
+    if ((n < 0i64) || (n > st.block_max)) { pass CmpStatus.ErrBlockSizeExceeded; }
     int64:total = st.header.content_size;
     if ((total >= 0i64) && (n > total - st.frame_out)) { pass CmpStatus.ErrContentSizeMismatch; }
     if (n > lim.max_output_bytes - stream.total_out) { pass CmpStatus.ErrOutputLimitExceeded; }
@@ -339,23 +416,17 @@ func:check_run = CmpStatus(ZstdDecState->:st, CmpStream->:stream, CompressLimits
 // Emit `run` at dst[at...], charging it and `consumed` input first, so a refused
 // run writes nothing. The caller has checked the run and the room in dst.
 func:emit_run = bool(ZstdDecState->:st, CmpStream->:stream, CompressLimits:lim,
-                     TickBudget->:ticks, uint8[]:window, fixed uint8[]:run,
-                     uint8[]:dst, int64:at, int64:consumed, bool:contiguous) never fails {
+                     TickBudget->:ticks, fixed uint8[]:run,
+                     uint8[]:dst, int64:at, int64:consumed) never fails {
     CmpStatus:err = raw cmp_advance(stream, lim, ticks, consumed, run.len, 0i64);
     if (err == CmpStatus.Ok) {
         if (!(raw transfer(dst, at, run, 0i64, run.len))) { err = CmpStatus.ErrOutputLimitExceeded; }
-    }
-    if ((err == CmpStatus.Ok) && (!contiguous)) {
-        err = raw ring_append(@st.ring, window, run);
-        // Never lower the mark: cmp_reset clears the window up to it.
-        if (st.ring.window_have > stream.window_used) { stream.window_used = st.ring.window_have; }
     }
     if (err != CmpStatus.Ok) {
         drop fail_zstd(st, stream, err);
         pass false;
     }
     st.frame_out = st.frame_out + run.len;
-    st.block_out = st.block_out + run.len;
     pass true;
 };
 
@@ -407,8 +478,8 @@ func:open_frame = NIL(ZstdDecState->:st, CmpStream->:stream, CompressLimits:lim,
 };
 
 // Check a parsed header against the limits before any window is bound.
-func:accept_header = CmpStatus(ZstdDecState->:st, CmpStream->:stream,
-                               CompressLimits:lim, bool:contiguous) never fails {
+func:accept_header = CmpStatus(ZstdDecState->:st, CmpStream->:stream, CompressLimits:lim,
+                               fixed uint8[]:dict, bool:contiguous) never fails {
     ZstdFrameHeader:h = st.header;
     if (h.status != CmpStatus.Ok) { pass h.status; }
     // As in the other codecs, 0 turns the window cap off. The session still
@@ -417,18 +488,27 @@ func:accept_header = CmpStatus(ZstdDecState->:st, CmpStream->:stream,
     if (h.window_size > cap) { pass CmpStatus.ErrWindowLimitExceeded; }
     // Raw-content dictionaries carry no ID, and formatted ones are deferred.
     if (h.dictionary_id != 0i64) { pass CmpStatus.ErrDictionaryRequired; }
+    if ((dict.len >= MIN_FORMATTED_DICT) && ((raw read_le(dict, 0i64, 4i64)) == ZSTD_DICT_MAGIC)) {
+        pass CmpStatus.ErrUnsupportedCodec;
+    }
     if (h.content_size > lim.max_output_bytes - stream.total_out) { pass CmpStatus.ErrOutputLimitExceeded; }
 
+    st.block_max = raw lesser(h.window_size, ZSTD_MAX_BLOCK_SIZE);
     st.window_need = 0i64;
     if (!contiguous) {
+        // A match that starts in the dictionary goes on at the start of the frame,
+        // at a distance above Window_Size. The ring has to hold that start until
+        // the match ends.
+        int64:reach = h.window_size;
+        if (dict.len > 0i64) { reach = reach + st.block_max; }
         // The capacity can round past a limit that is not a power of two.
-        st.window_need = raw zstd_ring_capacity(h.window_size, h.content_size);
+        st.window_need = raw zstd_ring_capacity(reach, h.content_size);
         if (st.window_need > cap) { pass CmpStatus.ErrWindowLimitExceeded; }
     }
     st.window_asked = false;
-    st.block_max = raw lesser(h.window_size, ZSTD_MAX_BLOCK_SIZE);
     st.frame_out = 0i64;
     st.huf_bits = 0i64;
+    st.seq = NEW_FRAME_SEQ;
     if (h.has_checksum) { st.hash = raw xxh64_init(0u64); }
     pass CmpStatus.Ok;
 };
@@ -471,11 +551,287 @@ func:in_block = CmpStatus(CmpStatus:err) pure never fails {
     pass (is (err == CmpStatus.ErrTruncatedInput) : CmpStatus.ErrInvalidHeader : err);
 };
 
-// Regenerate the literals of a complete Compressed_Block into lit_buf and read
-// the sequence count. Leaves the block ready for EmitLiterals.
-func:decode_block = CmpStatus(ZstdDecState->:st, CmpStream->:stream, CompressLimits:lim,
-                              TickBudget->:ticks, fixed uint8[]:body,
-                              uint16[]:huf_table, uint8[]:lit_buf) never fails {
+#[derive(Copy)]
+struct:SeqTable = { CmpStatus:status; int64:log; int64:next; int64:entries; };
+
+// RFC 8878 §3.1.1.3.2.1: one of the three tables, whose description starts at
+// body[pos]. `entries` is what was written to `table`. The caller has checked
+// that Repeat_Mode has a table to repeat.
+func:load_seq_table = SeqTable(ZstdFseKind:kind, int64:mode, int64:last_log, fixed uint8[]:body, int64:pos,
+                               FseDecodeEntry[]:table) never fails {
+    SeqTable:t = SeqTable{ status: CmpStatus.Ok, log: last_log, next: pos, entries: 0i64 };
+    pick (mode) {
+        (0i64) {
+            t.log = is (kind == ZstdFseKind.Offset) : ZSTD_OF_DEFAULT_LOG : ZSTD_LL_DEFAULT_LOG;
+            t.status = raw fse_build_predefined_dtable(kind, table);
+            t.entries = 1i64 << t.log;
+        },
+        (1i64) {
+            if (pos >= body.len) {
+                t.status = CmpStatus.ErrInvalidFseTable;
+            } else {
+                t.log = 0i64;
+                t.status = raw fse_build_rle_dtable(kind, body[pos], table);
+                t.next = pos + 1i64;
+                t.entries = 1i64;
+            }
+        },
+        (2i64) {
+            int16[64]:norm = [];
+            FseHeaderMeta:m = raw fse_parse_and_build_dtable(kind, body[pos...body.len], norm[0i64...64i64], table);
+            t.status = m.status;
+            if (m.status == CmpStatus.Ok) {
+                t.log = m.accuracy_log;
+                t.next = pos + m.bytes_read;
+                t.entries = 1i64 << m.accuracy_log;
+            }
+        },
+        (*) { }
+    }
+    pass t;
+};
+
+// The Sequences_Section after its count: modes, tables and the initial states.
+// The literals of the block are charged against its room beforehand, so one
+// number bounds all its matches.
+func:begin_sequences = CmpStatus(ZstdDecState->:st, CmpStream->:stream, CompressLimits:lim, TickBudget->:ticks,
+                                 fixed uint8[]:body, int64:at, int64:count, FseDecodeEntry[]:ll,
+                                 FseDecodeEntry[]:of, FseDecodeEntry[]:ml) never fails {
+    if (at >= body.len) { pass CmpStatus.ErrInvalidHeader; }
+    int64:modes = body[at] => int64;
+    if ((modes & 3i64) != 0i64) { pass CmpStatus.ErrInvalidHeader; }
+    int64:ll_mode = modes >> 6i64;
+    int64:of_mode = (modes >> 4i64) & 3i64;
+    int64:ml_mode = (modes >> 2i64) & 3i64;
+    if ((!st.seq.has_tables) && ((ll_mode == 3i64) || (of_mode == 3i64) || (ml_mode == 3i64))) {
+        pass CmpStatus.ErrInvalidFseTable;
+    }
+    SeqTable:t1 = raw load_seq_table(ZstdFseKind.LitLen, ll_mode, st.seq.ll_log, body, at + 1i64, ll);
+    if (t1.status != CmpStatus.Ok) { pass t1.status; }
+    SeqTable:t2 = raw load_seq_table(ZstdFseKind.Offset, of_mode, st.seq.of_log, body, t1.next, of);
+    if (t2.status != CmpStatus.Ok) { pass t2.status; }
+    SeqTable:t3 = raw load_seq_table(ZstdFseKind.MatchLen, ml_mode, st.seq.ml_log, body, t2.next, ml);
+    if (t3.status != CmpStatus.Ok) { pass t3.status; }
+    CmpStatus:terr = raw cmp_advance(stream, lim, ticks, 0i64, 0i64, t1.entries + t2.entries + t3.entries);
+    if (terr != CmpStatus.Ok) { pass terr; }
+
+    fixed uint8[]:bits = body[t3.next...body.len];
+    BackwardBitReader:r = raw backward_init(bits);
+    if (r.err != CmpStatus.Ok) { pass r.err; }
+    int64:left = r.remaining;
+    uint64:w = raw backward_top(bits, left);
+    st.seq.ll_state = raw top_field(w, t1.log);
+    st.seq.of_state = raw top_field(w << (t1.log =>! uint64), t2.log);
+    st.seq.ml_state = raw top_field(w << ((t1.log + t2.log) =>! uint64), t3.log);
+    left = left - t1.log - t2.log - t3.log;     // run_sequences refuses a negative rest
+
+    int64:room = st.block_max;
+    CmpStatus:err = CmpStatus.ErrBlockSizeExceeded;
+    int64:total = st.header.content_size;
+    if ((total >= 0i64) && (total - st.frame_out < room)) {
+        room = total - st.frame_out;
+        err = CmpStatus.ErrContentSizeMismatch;
+    }
+    if (lim.max_output_bytes - stream.total_out < room) {
+        room = lim.max_output_bytes - stream.total_out;
+        err = CmpStatus.ErrOutputLimitExceeded;
+    }
+    st.seq.match_room = room - st.seq.lit_len;
+    st.seq.room_err = err;
+    st.seq.has_tables = true;
+    st.seq.ll_log = t1.log;
+    st.seq.of_log = t2.log;
+    st.seq.ml_log = t3.log;
+    st.seq.count = count;
+    st.seq.bits_at = t3.next;
+    st.seq.bits_left = left;
+    pass CmpStatus.Ok;
+};
+
+// Copy `lit` literals and the match after them, as far as dst holds them.
+// Returns the number of bytes written. The history is `dict`, then the output of
+// this frame: `before` bytes that end in `ring`, and dst[0...pos].
+func:copy_sequence = int64(int64:lit, int64:match_len, int64:offset, fixed uint8[]:lits, int64:lit_pos,
+                           uint8[]:dst, int64:start, int64:before, RingWindow:ring, fixed uint8[]:window,
+                           fixed uint8[]:dict) never fails {
+    int64:n = raw lesser(lit, dst.len - start);
+    int64:pos = raw write_literals(dst, start, lits, lit_pos, n);
+    if (n < lit) { pass n; }
+
+    int64:left = raw lesser(match_len, dst.len - pos);
+    int64:back = offset - (before + pos);
+    if (back > 0i64) {
+        n = raw lesser(left, back);
+        pos = raw write_literals(dst, pos, dict, dict.len - back, n);
+        left = left - n;
+    }
+    if (left > 0i64) {
+        if (raw copy_match(dst, pos, offset, left, ring, window)) { pos = pos + left; }
+    }
+    pass (pos - start);
+};
+
+#[derive(Copy)]
+struct:SeqRun = { CmpStatus:err; int64:pos; };
+
+// RFC 8878 §3.1.1.4 and §3.1.1.5: decode and execute sequences until the block
+// has no more or dst is full. A sequence is checked before its first byte is
+// written, and the end of the bitstream before the last sequence is executed.
+func:run_sequences = SeqRun(ZstdSeqState->:seq, fixed uint8[]:bits, fixed FseDecodeEntry[]:ll,
+                            fixed FseDecodeEntry[]:of, fixed FseDecodeEntry[]:ml, fixed uint8[]:lits,
+                            uint8[]:dst, int64:start, int64:before, int64:window_size, RingWindow:ring,
+                            fixed uint8[]:window, fixed uint8[]:dict) never fails {
+    ZstdSeqState:q = <-seq;
+    CmpStatus:err = CmpStatus.Ok;
+    int64:pos = start;
+    int64:lit = q.lit_run;
+    int64:match_len = q.match_run;
+    int64:offset = q.offset;
+    bool:decoded = (lit + match_len > 0i64);    // dst had no room for all of this one
+    int64:todo = q.count + (is (decoded) : 1i64 : 0i64);
+
+    // Nothing here reaches 2^40, so `+%` and `-%` cannot wrap. They only spare the
+    // overflow checks of a loop that runs for every few bytes of output.
+    while (todo > 0i64) decreases todo {
+        if (!decoded) {
+            FseDecodeEntry:le = ll[q.ll_state];
+            FseDecodeEntry:oe = of[q.of_state];
+            FseDecodeEntry:me = ml[q.ml_state];
+            int64:of_bits = oe.seq_extra => int64;
+            int64:ml_bits = me.seq_extra => int64;
+            int64:ll_bits = le.seq_extra => int64;
+
+            // 57 bits hold the offset and match length (at most 31 + 16 bits), and
+            // mostly the literals length and the next states (16 + 26) as well.
+            uint64:w = raw backward_top(bits, q.bits_left);
+            int64:value = (oe.seq_base => int64) +% (raw top_field(w, of_bits));
+            match_len = (me.seq_base => int64) +% (raw top_field(w << ((of_bits & 63i64) =>! uint64), ml_bits));
+            int64:used = of_bits +% ml_bits;
+            if (used +% ll_bits > 31i64) {
+                q.bits_left = q.bits_left -% used;
+                w = raw backward_top(bits, q.bits_left);
+                used = 0i64;
+            }
+            w = w << ((used & 63i64) =>! uint64);
+            lit = (le.seq_base => int64) +% (raw top_field(w, ll_bits));
+            w = w << ((ll_bits & 63i64) =>! uint64);
+            used = used +% ll_bits;
+            if (todo > 1i64) {
+                int64:n = le.nb_bits => int64;
+                q.ll_state = (le.new_state_base => int64) +% (raw top_field(w, n));
+                w = w << ((n & 63i64) =>! uint64);
+                used = used +% n;
+                n = me.nb_bits => int64;
+                q.ml_state = (me.new_state_base => int64) +% (raw top_field(w, n));
+                w = w << ((n & 63i64) =>! uint64);
+                used = used +% n;
+                n = oe.nb_bits => int64;
+                q.of_state = (oe.new_state_base => int64) +% (raw top_field(w, n));
+                used = used +% n;
+            }
+            q.bits_left = q.bits_left -% used;
+            if ((q.bits_left < 0i64) || ((todo == 1i64) && (q.bits_left != 0i64))) {
+                err = CmpStatus.ErrCorruptedBackwardBitstream;
+                break;
+            }
+
+            // Values 1 to 3 repeat a recent offset. Without literals they mean the
+            // second, the third, and the first minus one.
+            if (value > 3i64) {
+                offset = value -% 3i64;
+                q.rep3 = q.rep2;
+                q.rep2 = q.rep1;
+            } else {
+                int64:which = is (lit == 0i64) : (value +% 1i64) : value;
+                offset = q.rep1;
+                if (which == 2i64) {
+                    offset = q.rep2;
+                    q.rep2 = q.rep1;
+                } else if (which > 2i64) {
+                    offset = is (which == 3i64) : q.rep3 : (q.rep1 -% 1i64);
+                    if (offset == 0i64) {
+                        err = CmpStatus.ErrZeroZstdRepeatOffset;
+                        break;
+                    }
+                    q.rep3 = q.rep2;
+                    q.rep2 = q.rep1;
+                }
+            }
+            q.rep1 = offset;
+
+            if (lit > q.lit_len -% q.lit_pos) {
+                err = CmpStatus.ErrInvalidHeader;
+                break;
+            }
+            if (match_len > q.match_room) {
+                err = q.room_err;
+                break;
+            }
+            // Window_Size bounds every offset. While no more than Window_Size bytes
+            // are out, the whole dictionary lies before them (RFC 8878 §5).
+            int64:to = pos +% lit;
+            int64:out = before +% to;
+            if (((offset > window_size) || (offset > out))
+                && ((out > window_size) || (offset > out +% dict.len))) {
+                err = CmpStatus.ErrDistanceBeforeWindowStart;
+                break;
+            }
+            q.match_room = q.match_room -% match_len;
+
+            // Most sequences are short: copy pieces of 16, and let what follows
+            // overwrite the bytes past the end. The match lies in dst or, as one
+            // piece, in the ring.
+            if ((lit <= 16i64) && (match_len <= 32i64) && (dst.len -% pos >= 64i64)) {
+                int64:back = offset -% to;
+                int64:from = (ring.write_pos -% back) & ring.cap_mask;
+                bool:near = ((back <= 0i64) && (offset >= 16i64));
+                if (near || ((back >= match_len) && (back <= ring.window_have) && (from <= ring.cap_mask -% 31i64))) {
+                    drop copy_16(dst, pos, lits, q.lit_pos);
+                    if (near) {
+                        drop copy_16(dst, to, dst, to -% offset);
+                        if (match_len > 16i64) { drop copy_16(dst, to +% 16i64, dst, to +% 16i64 -% offset); }
+                    } else {
+                        drop copy_16(dst, to, window, ring.arena_off +% from);
+                        if (match_len > 16i64) {
+                            drop copy_16(dst, to +% 16i64, window, ring.arena_off +% from +% 16i64);
+                        }
+                    }
+                    q.lit_pos = q.lit_pos +% lit;
+                    pos = to +% match_len;
+                    lit = 0i64;
+                    match_len = 0i64;
+                    todo = todo - 1i64;
+                    continue;
+                }
+            }
+        }
+        decoded = false;
+        int64:done = raw copy_sequence(lit, match_len, offset, lits, q.lit_pos, dst, pos, before, ring, window, dict);
+        pos = pos + done;
+        int64:lit_done = raw lesser(done, lit);
+        q.lit_pos = q.lit_pos + lit_done;
+        lit = lit - lit_done;
+        match_len = match_len - (done - lit_done);
+        todo = todo - 1i64;
+        if (lit + match_len > 0i64) {
+            // A full dst is the only reason to stop inside a sequence.
+            if (pos < dst.len) { err = CmpStatus.ErrDistanceBeforeWindowStart; }
+            break;
+        }
+    }
+    q.count = todo;
+    q.lit_run = lit;
+    q.match_run = match_len;
+    q.offset = offset;
+    <-seq = q;
+    pass SeqRun{ err: err, pos: pos };
+};
+
+// Regenerate the literals of a complete Compressed_Block and prepare its
+// sequences. Leaves the block ready for the Sequences phase.
+func:decode_block = CmpStatus(ZstdDecState->:st, CmpStream->:stream, CompressLimits:lim, TickBudget->:ticks,
+                              fixed uint8[]:body, uint16[]:huf, uint8[]:lit_buf, FseDecodeEntry[]:ll,
+                              FseDecodeEntry[]:of, FseDecodeEntry[]:ml) never fails {
     ZstdLiteralsHeader:lh = raw zstd_parse_literals_header(body);
     if (lh.status != CmpStatus.Ok) { pass lh.status; }
     int64:regen = lh.regen_size;
@@ -500,7 +856,7 @@ func:decode_block = CmpStatus(ZstdDecState->:st, CmpStream->:stream, CompressLim
         (*) {
             bool:treeless = (lh.kind == ZstdLiteralsKind.Treeless);
             HufTableMeta:hm = raw huf_decode_literals(
-                stored, lh.four_streams, treeless, st.huf_bits, huf_table, lits
+                stored, lh.four_streams, treeless, st.huf_bits, huf, lits
             );
             if (hm.status != CmpStatus.Ok) { pass (raw in_block(hm.status)); }
             st.huf_bits = hm.max_bits;
@@ -510,19 +866,18 @@ func:decode_block = CmpStatus(ZstdDecState->:st, CmpStream->:stream, CompressLim
             }
         }
     }
-    st.lit_len = regen;
-    st.lit_pos = 0i64;
+    st.seq.lit_len = regen;
+    st.seq.lit_pos = 0i64;
 
     ZstdSequenceCount:sc = raw zstd_parse_sequence_count(body[after...body.len]);
     if (sc.status != CmpStatus.Ok) { pass sc.status; }
-    if (sc.count == 0i64) {
-        // §3.1.1.3.2.1: no modes byte follows, so the block must end here
-        // (`zeroSeq_extraneous.zst`), and the literals are its whole output.
-        if (after + sc.header_bytes != body.len) { pass CmpStatus.ErrInvalidHeader; }
-        pass CmpStatus.Ok;
+    if (sc.count > 0i64) {
+        pass (raw begin_sequences(st, stream, lim, ticks, body, after + sc.header_bytes, sc.count, ll, of, ml));
     }
-    // Scheduled for WP-20 (sequence tables and execution, repeat offsets).
-    pass CmpStatus.ErrUnsupportedCodec;
+    // §3.1.1.3.2.1: no modes byte follows, so the block must end here
+    // (`zeroSeq_extraneous.zst`), and the literals are its whole output.
+    if (after + sc.header_bytes != body.len) { pass CmpStatus.ErrInvalidHeader; }
+    pass CmpStatus.Ok;
 };
 
 func:outcome = StepOutcome(CmpStream->:stream, StepStatus:status, int64:bytes_read,
@@ -536,18 +891,14 @@ func:outcome = StepOutcome(CmpStream->:stream, StepStatus:status, int64:bytes_re
 
 func:zstd_dec_core = StepOutcome(ZstdDecState->:st, CmpStream->:stream,
                                  CompressLimits:lim, TickBudget->:ticks,
-                                 fixed uint8[]:src, uint8[]:window,
-                                 uint16[]:huf_table, uint8[]:block_buf,
-                                 uint8[]:lit_buf, uint8[]:dst,
+                                 ZstdDecScratch->:t, fixed uint8[]:dict,
+                                 fixed uint8[]:src, uint8[]:window, uint8[]:dst,
                                  FlushMode:flush, bool:contiguous) never fails {
     if (stream.err == CmpStatus.Ok) {
         if (st.phase == ZstdDecPhase.Failed) {
             drop fail_zstd(st, stream, st.last_err);
         } else if (flush == FlushMode.SyncFlush) {
             drop fail_zstd(st, stream, CmpStatus.ErrInvalidFlush);
-        } else if ((huf_table.len < ZSTD_HUF_TABLE_SIZE) || (lit_buf.len < ZSTD_DEC_LIT_BYTES)
-                   || ((!contiguous) && (block_buf.len < ZSTD_DEC_BLOCK_BYTES))) {
-            drop fail_zstd(st, stream, CmpStatus.ErrInvalidHeader);
         }
     }
     if (stream.err != CmpStatus.Ok) { pass (raw outcome(stream, StepStatus.ErrFailed, 0i64, 0i64)); }
@@ -556,6 +907,7 @@ func:zstd_dec_core = StepOutcome(ZstdDecState->:st, CmpStream->:stream,
     int64:in_pos = 0i64;
     int64:out_pos = 0i64;
     int64:hashed = 0i64;            // dst[0...hashed] is already in the content checksum
+    int64:history = 0i64;           // where the current frame starts in dst
     // Unless a phase says otherwise, the caller should simply call again.
     StepStatus:stop = StepStatus.HasMoreOutput;
 
@@ -617,11 +969,12 @@ func:zstd_dec_core = StepOutcome(ZstdDecState->:st, CmpStream->:stream,
                 }
                 st.scratch_have = 0i64;
                 st.header = raw zstd_parse_frame_header(st.scratch[0i64...st.header_len]);
-                CmpStatus:herr = raw accept_header(st, stream, lim, contiguous);
+                CmpStatus:herr = raw accept_header(st, stream, lim, dict, contiguous);
                 if (herr != CmpStatus.Ok) {
                     drop fail_zstd(st, stream, herr);
                     break fsm;
                 }
+                history = out_pos;
                 st.phase = is (contiguous) : ZstdDecPhase.BlockHeader : ZstdDecPhase.WindowBind;
             },
 
@@ -640,7 +993,6 @@ func:zstd_dec_core = StepOutcome(ZstdDecState->:st, CmpStream->:stream,
                 st.last_block = ((bh & 1i64) != 0i64);
                 st.block_size = size;
                 st.block_have = 0i64;
-                st.block_out = 0i64;
                 if (size > st.block_max) {
                     drop fail_zstd(st, stream, CmpStatus.ErrBlockSizeExceeded);
                     break fsm;
@@ -673,8 +1025,7 @@ func:zstd_dec_core = StepOutcome(ZstdDecState->:st, CmpStream->:stream,
                         if (room > 0i64) { stop = StepStatus.NeedsMoreInput; }
                         break fsm;
                     }
-                    if (!(raw emit_run(st, stream, lim, ticks, window, src[in_pos...(in_pos + n)],
-                                       dst, out_pos, n, contiguous))) {
+                    if (!(raw emit_run(st, stream, lim, ticks, src[in_pos...(in_pos + n)], dst, out_pos, n))) {
                         break fsm;
                     }
                     in_pos = in_pos + n;
@@ -691,11 +1042,11 @@ func:zstd_dec_core = StepOutcome(ZstdDecState->:st, CmpStream->:stream,
                 }
                 st.scratch_have = 0i64;
                 if (st.block_size > 0i64) {
-                    uint8[]:fill = lit_buf[0i64...st.block_size];
+                    uint8[]:fill = t.lits[0i64...st.block_size];
                     discard(memset(fill.ptr, st.scratch[0i64] => int64, fill.len));
                 }
-                st.lit_len = st.block_size;
-                st.lit_pos = 0i64;
+                st.seq.lit_len = st.block_size;
+                st.seq.lit_pos = 0i64;
                 st.phase = ZstdDecPhase.EmitLiterals;
             },
 
@@ -712,7 +1063,7 @@ func:zstd_dec_core = StepOutcome(ZstdDecState->:st, CmpStream->:stream,
                 in_pos = in_pos + n;
                 st.block_have = have + n;
                 // One-shot input is complete, so the block is decoded where it lies.
-                if ((!contiguous) && (!(raw transfer(block_buf, have, src, start, n)))) {
+                if ((!contiguous) && (!(raw transfer(t.block[0i64...t.block.len], have, src, start, n)))) {
                     drop fail_zstd(st, stream, CmpStatus.ErrBlockSizeExceeded);
                     break fsm;
                 }
@@ -722,31 +1073,68 @@ func:zstd_dec_core = StepOutcome(ZstdDecState->:st, CmpStream->:stream,
                 }
                 CmpStatus:derr = CmpStatus.Ok;
                 if (contiguous) {
-                    derr = raw decode_block(st, stream, lim, ticks, src[start...in_pos], huf_table, lit_buf);
+                    derr = raw decode_block(st, stream, lim, ticks, src[start...in_pos], t.huf[0i64...ZSTD_HUF_TABLE_SIZE],
+                                            t.lits[0i64...t.lits.len], t.ll[0i64...LL_STATES], t.of[0i64...OF_STATES],
+                                            t.ml[0i64...ML_STATES]);
                 } else {
-                    derr = raw decode_block(st, stream, lim, ticks, block_buf[0i64...size], huf_table, lit_buf);
+                    derr = raw decode_block(st, stream, lim, ticks, t.block[0i64...size], t.huf[0i64...ZSTD_HUF_TABLE_SIZE],
+                                            t.lits[0i64...t.lits.len], t.ll[0i64...LL_STATES], t.of[0i64...OF_STATES],
+                                            t.ml[0i64...ML_STATES]);
                 }
                 if (derr != CmpStatus.Ok) {
                     drop fail_zstd(st, stream, derr);
                     break fsm;
                 }
+                st.phase = is (st.seq.count > 0i64) : ZstdDecPhase.Sequences : ZstdDecPhase.EmitLiterals;
+            },
+
+            (ZstdDecPhase.Sequences) {
+                int64:at = out_pos - history;
+                int64:before = st.frame_out - at;
+                int64:window_size = st.header.window_size;
+                SeqRun:run = SeqRun{ err: CmpStatus.Ok, pos: 0i64 };
+                if (contiguous) {
+                    // The block still lies just before in_pos.
+                    run = raw run_sequences(
+                        @st.seq, src[(in_pos - st.block_size + st.seq.bits_at)...in_pos], t.ll[0i64...LL_STATES],
+                        t.of[0i64...OF_STATES], t.ml[0i64...ML_STATES], t.lits[0i64...t.lits.len],
+                        dst[history...dst.len], at, before, window_size, st.ring, window, dict);
+                } else {
+                    run = raw run_sequences(
+                        @st.seq, t.block[st.seq.bits_at...st.block_size], t.ll[0i64...LL_STATES],
+                        t.of[0i64...OF_STATES], t.ml[0i64...ML_STATES], t.lits[0i64...t.lits.len],
+                        dst[history...dst.len], at, before, window_size, st.ring, window, dict);
+                }
+                // The room was checked before the copies. The ratio and the work
+                // budget can only be charged now: they refuse the whole run.
+                int64:made = run.pos - at;
+                CmpStatus:qerr = raw cmp_advance(stream, lim, ticks, 0i64, made, 0i64);
+                if (qerr == CmpStatus.Ok) {
+                    out_pos = out_pos + made;
+                    st.frame_out = st.frame_out + made;
+                    qerr = run.err;
+                }
+                if (qerr != CmpStatus.Ok) {
+                    drop fail_zstd(st, stream, qerr);
+                    break fsm;
+                }
+                if ((st.seq.count > 0i64) || (st.seq.lit_run + st.seq.match_run > 0i64)) { break fsm; }
                 st.phase = ZstdDecPhase.EmitLiterals;
             },
 
             (ZstdDecPhase.EmitLiterals) {
-                int64:left = st.lit_len - st.lit_pos;
+                int64:left = st.seq.lit_len - st.seq.lit_pos;
                 if (left > 0i64) {
                     int64:n = raw lesser(left, dst.len - out_pos);
                     if (n <= 0i64) { break fsm; }
-                    if (!(raw emit_run(st, stream, lim, ticks, window,
-                                       lit_buf[st.lit_pos...(st.lit_pos + n)],
-                                       dst, out_pos, 0i64, contiguous))) {
+                    if (!(raw emit_run(st, stream, lim, ticks, t.lits[st.seq.lit_pos...(st.seq.lit_pos + n)],
+                                       dst, out_pos, 0i64))) {
                         break fsm;
                     }
                     out_pos = out_pos + n;
-                    st.lit_pos = st.lit_pos + n;
+                    st.seq.lit_pos = st.seq.lit_pos + n;
                 }
-                if (st.lit_pos == st.lit_len) { st.phase = ZstdDecPhase.BlockEnd; }
+                if (st.seq.lit_pos == st.seq.lit_len) { st.phase = ZstdDecPhase.BlockEnd; }
             },
 
             (ZstdDecPhase.BlockEnd) {
@@ -832,6 +1220,13 @@ func:zstd_dec_core = StepOutcome(ZstdDecState->:st, CmpStream->:stream,
         if (st.header.has_checksum && (out_pos > hashed)) {
             drop xxh64_update(@st.hash, dst[hashed...out_pos]);
         }
+        if ((!contiguous) && (out_pos > history)) {
+            // Matches of later calls find this output in the ring.
+            CmpStatus:aerr = raw ring_append(@st.ring, window, dst[history...out_pos]);
+            if (aerr != CmpStatus.Ok) { drop fail_zstd(st, stream, aerr); }
+            // Never lower the mark: cmp_reset clears the window up to it.
+            if (st.ring.window_have > stream.window_used) { stream.window_used = st.ring.window_have; }
+        }
         // Finish says that src was the last input (blueprint section 3.3).
         if ((stop == StepStatus.NeedsMoreInput) && (flush == FlushMode.Finish)) {
             drop fail_zstd(st, stream, CmpStatus.ErrTruncatedInput);
@@ -843,30 +1238,26 @@ func:zstd_dec_core = StepOutcome(ZstdDecState->:st, CmpStream->:stream,
 };
 
 // Sans-I/O streaming RFC 8878 decoder step. The history is the ring in `window`
-// (see zstd_dec_window_request). huf_table holds ZSTD_HUF_TABLE_SIZE entries,
-// block_buf ZSTD_DEC_BLOCK_BYTES and lit_buf ZSTD_DEC_LIT_BYTES. The caller
-// passes the same storage on every call of one stream.
+// (see zstd_dec_window_request). `dict` is a raw-content dictionary, or empty.
+// The caller passes the same scratch, window and dictionary on every call of one
+// stream. `dst` beyond bytes_written is unspecified.
 pub func:zstd_dec_step = StepOutcome(ZstdDecState->:st, CmpStream->:stream,
                                      CompressLimits:lim, TickBudget->:ticks,
-                                     fixed uint8[]:src, uint8[]:window,
-                                     uint16[]:huf_table, uint8[]:block_buf,
-                                     uint8[]:lit_buf, uint8[]:dst,
+                                     ZstdDecScratch->:scratch, fixed uint8[]:dict,
+                                     fixed uint8[]:src, uint8[]:window, uint8[]:dst,
                                      FlushMode:flush) never fails {
-    pass (raw zstd_dec_core(
-        st, stream, lim, ticks, src, window, huf_table, block_buf, lit_buf, dst, flush, false
-    ));
+    pass (raw zstd_dec_core(st, stream, lim, ticks, scratch, dict, src, window, dst, flush, false));
 };
 
 // One-shot decoder. dst is the whole output and its own history, so no window
 // is allocated, and compressed blocks are read in place.
-pub func:zstd_decode_all = StepOutcome(CompressLimits:lim, fixed uint8[]:src,
+pub func:zstd_decode_all = StepOutcome(CompressLimits:lim, fixed uint8[]:dict, fixed uint8[]:src,
                                        uint8[]:dst) never fails {
-    uint16[2048]:huf_table = [];
-    buffer:lit_buf = buffer_new(ZSTD_DEC_LIT_BYTES);
     uint8[1]:none = [0u8];
-
     CompressLimits:eff = lim;
     if (eff.max_output_bytes > dst.len) { eff.max_output_bytes = dst.len; }
+    // No block is larger than the output, which is checked before its literals are read.
+    ZstdDecScratch:scratch = raw new_scratch(0i64, raw lesser(dst.len, ZSTD_MAX_BLOCK_SIZE));
 
     ZstdDecState:st = raw zstd_dec_init();
     CmpStream:cs = CmpStream{
@@ -875,8 +1266,7 @@ pub func:zstd_decode_all = StepOutcome(CompressLimits:lim, fixed uint8[]:src,
     };
     TickBudget:tb = raw cmp_tick_budget(eff);
     StepOutcome:res = raw zstd_dec_core(
-        @st, @cs, eff, @tb, src, none[0i64...0i64], huf_table[0i64...ZSTD_HUF_TABLE_SIZE],
-        none[0i64...0i64], lit_buf[0i64...ZSTD_DEC_LIT_BYTES], dst, FlushMode.Finish, true
+        @st, @cs, eff, @tb, @scratch, dict, src, none[0i64...0i64], dst, FlushMode.Finish, true
     );
     // Input and output are both complete, so one step ends the stream: each run
     // is checked against dst.len before it is written.
