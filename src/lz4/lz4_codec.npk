@@ -92,7 +92,7 @@ func:decode_sequences = StepOutcome(fixed uint8[]:src, bool:whole, uint8[]:dst, 
             int64:at = in_pos +% lit;
             int64:dist = (src[at] => int64) | ((src[at +% 1i64] => int64) << 8i64);
             int64:pos = op +% lit;
-            int64:n = mcode +% MIN_MATCH;
+            int64:n = mcode +% (MIN_MATCH +% 1i64);
             int64:next = at +% 2i64;
             if (mcode == LONG_LENGTH) {
                 n = n +% (src[next] => int64);
@@ -420,7 +420,7 @@ func:output_room = OutputRoom(Lz4FrameDecState->:st, CmpStream->:stream, Compres
 func:unchecked_room = int64(Lz4FrameDecState->:st, CmpStream->:stream, CompressLimits:lim, int64:space) never fails {
     int64:n = raw lesser(space, (raw output_room(st, stream, lim)).n);
     int64:ratio = lim.max_expansion_ratio;
-    if ((ratio > 0i64) && (stream.total_in < SIZE_MAX / ratio - 1i64)) {
+    if ((ratio >= 0i64) && (stream.total_in < SIZE_MAX / ratio - 1i64)) {
         int64:most = (stream.total_in + 1i64) * ratio;
         if (most < 65535i64) { most = 65535i64; }
         n = raw lesser(n, most - stream.total_out);
