@@ -75,24 +75,23 @@ domains="${domains:-${recorded:-interval $pinned}}"
 version="$(opt --version)"
 [[ " ${version%%$'\n'*} " == *" $llvm "* ]] || die "opt must be LLVM $llvm (set LLVM_BIN)"
 
-# The analyzer writes a text for every operand and matches it with std::regex,
-# which recurses once per character: a long expression overflows a stack of
-# 8 MiB after the analysis is done. The limit holds for this command only.
+# -allow-dbg-mismatch: `name` gives the values debug types that match nothing.
 run_nikos() { # domain, bitcode, database, log
-  (ulimit -S -s 1048576 2>/dev/null || true
-  exec "$analyzer" -allow-dbg-mismatch -d="$1" -a=boa -a=dbz -a=nullity -a=prover \
-    --display-checks=fail --entry-points="$entry" "$2" -o "$3") >"$4" 2>&1 \
+  "$analyzer" -allow-dbg-mismatch -d="$1" -a=boa -a=dbz -a=nullity -a=prover \
+    --display-checks=fail --entry-points="$entry" "$2" -o "$3" >"$4" 2>&1 \
     || { tail -n 20 "$4" >&2; die "ikos-analyzer failed on $name ($1)"; }
 }
 
 python3 -I "$scripts/nikos_gate.py" prepare "$ir" "$work/ready.ll" "$entry"
 opt --passes='function(sroa,early-cse,simplifycfg,lower-switch),dce' "$work/ready.ll" -o "$work/ready.bc"
 "$pp" -opt=basic "$work/ready.bc" -o "$work/plain.bc"
-# One line number per instruction, so that a check has the same name in every run.
-opt --passes=debugify -debugify-level=locations "$work/plain.bc" -o "$work/pp.bc" 2>"$work/debugify.log" \
+# One line number per instruction, so that a check has the same name in every run,
+# and a name per value, which nikos_gate.py needs.
+opt --passes=debugify -debugify-level=location+variables -S "$work/plain.bc" -o "$work/numbered.ll" \
+  2>"$work/debugify.log" \
   || { cat "$work/debugify.log" >&2; die "debugify failed on $name"; }
-llvm-dis "$work/pp.bc" -o "$work/pp.ll"
-python3 -I "$scripts/nikos_gate.py" defined "$work/pp.ll"
+python3 -I "$scripts/nikos_gate.py" name "$work/numbered.ll" "$work/pp.ll"
+opt --passes=verify "$work/pp.ll" -o "$work/pp.bc"
 jobs=() results=()
 for domain in $domains; do
   run_nikos "$domain" "$work/pp.bc" "$work/$domain.db" "$work/$domain.log" &

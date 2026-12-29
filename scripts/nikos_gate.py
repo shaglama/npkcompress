@@ -2,7 +2,7 @@
 """IR preparation and verdict for scripts/verify_nikos.sh.
 
 prepare IN.ll OUT.ll ENTRY   make npkc's IR analyzable by NIKOS
-defined PP.ll                refuse IR in which an undefined value is still used
+name IN.ll OUT.ll            refuse undefined values, and keep the names of the others short
 judge ...                    combine the domains' results and compare with the record
 
 Three things in npkc's output stop NIKOS early, and what it cannot reach it
@@ -33,6 +33,20 @@ Two more hide what npkc's own checks guarantee, so `prepare` states it:
   nothing about a signed value. `i < n` unsigned means `0 <= i < n` signed
   unless n is negative as a signed number, and the block behind the guard starts
   by branching on exactly that. The path for a negative n learns nothing.
+
+NIKOS writes the operands of every check into its database as text: a value with
+a debug name by that name, any other as the whole expression it was computed
+from, with shared parts repeated. That text doubles with every step of a chain
+that uses a value twice (a bit buffer that is shifted by what was read from it),
+and the regular expression NIKOS matches it with recurses per character, so the
+analyzer crashed on the Brotli decoder with 1 GiB of stack. debugify names every
+value, and `name` removes what would change the analysis:
+
+- A debug type overrides the type NIKOS infers from the uses of a value, and
+  debugify calls everything unsigned. A size of 3 bits matches no value, and then
+  NIKOS infers the type as it does without debug information.
+- NIKOS uses a comparison as the condition of a branch only when nothing stands
+  between the two, so an `i1` gets no name.
 
 The record counts unproven places per function. A place is one instruction and
 one kind of check, however many calling contexts reach it.
@@ -204,12 +218,14 @@ def prepare(source: Path, target: Path, entry: str) -> None:
     target.write_text(state_signed(expose_sums("".join(out))))
 
 
-def defined(ir: Path) -> None:
+def name_values(source: Path, target: Path) -> None:
+    text = re.sub(r"^ +#dbg_value\(i1 .*\n", "", source.read_text(), flags=re.M)
     # An insertvalue may start from poison: it fills an aggregate field by field.
-    left = [line.strip() for line in ir.read_text().splitlines()
+    left = [line.strip() for line in text.splitlines()
             if re.match(r"  .*\b(undef|poison)\b", line) and "= insertvalue " not in line]
     if left:
         die(f"{len(left)} uses of an undefined value left, NIKOS would stop there. First: {left[0][:160]}")
+    target.write_text(re.sub(r'^(!\d+ = !DIBasicType\(name: "ty\d+", size: )\d+', r"\g<1>3", text, flags=re.M))
 
 
 def load(path: Path) -> dict:
@@ -318,8 +334,9 @@ def main() -> None:
     p.add_argument("source", type=Path)
     p.add_argument("target", type=Path)
     p.add_argument("entry")
-    d = commands.add_parser("defined")
-    d.add_argument("ir", type=Path)
+    n = commands.add_parser("name")
+    n.add_argument("source", type=Path)
+    n.add_argument("target", type=Path)
     j = commands.add_parser("judge")
     j.add_argument("--record", action="store_true")
     j.add_argument("record_file", type=Path)
@@ -329,8 +346,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "prepare":
         prepare(args.source, args.target, args.entry)
-    elif args.command == "defined":
-        defined(args.ir)
+    elif args.command == "name":
+        name_values(args.source, args.target)
     else:
         judge(args)
 

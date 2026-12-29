@@ -108,6 +108,14 @@ long:
 fine:
   %ok = icmp ult i64 %a, %b"""
 
+# A table entry at an index that has 2^20 terms when it is written out in full.
+CHAIN = "%v0 = call i64 @any(i32 0)\n  " + "".join(
+    f"%s{i} = lshr i64 %v{i}, 1\n  %v{i + 1} = xor i64 %v{i}, %s{i}\n  " for i in range(20)) + """%low = and i64 %v20, 7
+  %at = getelementptr i8, ptr %bytes, i64 %low
+  %entry8 = load i8, ptr %at
+  %entry64 = zext i8 %entry8 to i64
+  """
+
 SAFE, ERROR, UNPROVEN, NO_END = "The program is SAFE", "definite errors, in npk.control", "more unproven places", "never reached"
 IN_LOOP = store("bytes", "%n", "p")
 CONTROLS = {
@@ -129,6 +137,8 @@ CONTROLS = {
     "index_fault": (IN_LOOP, guarded("%ok = icmp ult i64 %a, 9", "%a"), STEP, UNPROVEN),
     "index_negative_length": (IN_LOOP, guarded("%ok = icmp ult i64 %a, -1", "%a"), STEP, UNPROVEN),
     "index_signed_length": (IN_LOOP, guarded(SIGNED_LENGTH, "%a"), STEP, UNPROVEN),
+    "long_expression": (IN_LOOP, CHAIN + "%in = and i64 %entry64, 7\n  " + store("buffer", "%in", "q"), STEP, SAFE),
+    "long_expression_fault": (IN_LOOP, CHAIN + "%past = and i64 %entry64, 15\n  " + store("buffer", "%past", "q"), STEP, UNPROVEN),
     "range_low": (IN_LOOP, guarded(ranged(7), "%a", "rng"), STEP, SAFE),
     "range_high": (IN_LOOP, guarded(ranged(7), "%b", "rng"), STEP, SAFE),
     "range_fault": (IN_LOOP, guarded(ranged(8), "%a", "rng"), STEP, UNPROVEN),
