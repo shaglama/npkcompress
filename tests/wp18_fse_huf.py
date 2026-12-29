@@ -69,7 +69,7 @@ class LibZstdOracle:
     """Authoritative C libzstd 1.5.7 oracle loaded via ctypes."""
 
     def __init__(self) -> None:
-        self.lib = ctypes.CDLL("/usr/lib/x86_64-linux-gnu/libzstd.so.1")
+        self.lib = ctypes.CDLL("libzstd.so.1")
         self.lib.ZSTD_compressBound.argtypes = [ctypes.c_size_t]
         self.lib.ZSTD_compressBound.restype = ctypes.c_size_t
         self.lib.ZSTD_compress.argtypes = [

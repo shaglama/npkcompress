@@ -124,23 +124,49 @@ if [[ ! -x "$T/venv/bin/python" || ! -f "$T/venv/.req-sha" || "$(cat "$T/venv/.r
 fi
 "$T/venv/bin/python" -I -c 'import compression.zstd, PIL, sys; print("[setup] Python", sys.version.split()[0], "Pillow", PIL.__version__)'
 
-# 4. Pinned libbrotli v1.2.1 (fixes CVE-2026-111497 vs Ubuntu 24.04's 1.1.0)
+# 4. Pinned libbrotli v1.2.1 (fixes CVE-2026-111497) and libzstd v1.5.7 (matches RFC 8878 strictness)
+mkdir -p "$T/lib"
 if [[ -f "$T/lib/.brotli-commit" && "$(cat "$T/lib/.brotli-commit")" == "$BROTLI_LIB_COMMIT" && -f "$T/lib/libbrotlidec.so.1" ]]; then
     say "libbrotli v1.2.1 from cache"
 else
-    rm -rf "$T/brotli-src" "$T/brotli-bld" "$T/lib"
+    rm -rf "$T/brotli-src" "$T/brotli-bld" "$T/lib"/libbrotli* "$T/lib/.brotli-commit"
     git init -q "$T/brotli-src"
     git -C "$T/brotli-src" fetch -q --depth 1 "$BROTLI_REPO" "$BROTLI_LIB_COMMIT"
     git -C "$T/brotli-src" checkout -q FETCH_HEAD
     [[ "$(git -C "$T/brotli-src" rev-parse HEAD)" == "$BROTLI_LIB_COMMIT" ]] || die "brotli checkout is not $BROTLI_LIB_COMMIT"
     cmake -S "$T/brotli-src" -B "$T/brotli-bld" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBROTLI_DISABLE_TESTS=ON >/dev/null
     cmake --build "$T/brotli-bld" -j"$(nproc)" --target brotlicommon brotlidec brotlienc >/dev/null
-    mkdir -p "$T/lib"
     cp -a "$T/brotli-bld"/libbrotli*.so* "$T/lib/"
     echo "$BROTLI_LIB_COMMIT" > "$T/lib/.brotli-commit"
     rm -rf "$T/brotli-src" "$T/brotli-bld"
     say "libbrotli v1.2.1 built at $BROTLI_LIB_COMMIT"
 fi
+if [[ -f "$T/lib/.zstd-commit" && "$(cat "$T/lib/.zstd-commit")" == "$ZSTD_LIB_COMMIT" && -f "$T/lib/libzstd.so.1" ]]; then
+    say "libzstd v1.5.7 from cache"
+else
+    rm -rf "$T/zstd-src" "$T/lib"/libzstd* "$T/lib/.zstd-commit"
+    git init -q "$T/zstd-src"
+    git -C "$T/zstd-src" fetch -q --depth 1 "$ZSTD_CORPUS_REPO" "$ZSTD_LIB_COMMIT"
+    git -C "$T/zstd-src" checkout -q FETCH_HEAD
+    [[ "$(git -C "$T/zstd-src" rev-parse HEAD)" == "$ZSTD_LIB_COMMIT" ]] || die "zstd checkout is not $ZSTD_LIB_COMMIT"
+    make -s -j"$(nproc)" -C "$T/zstd-src/lib" libzstd >/dev/null
+    cp -L "$T/zstd-src/lib/libzstd.so.1.5.7" "$T/lib/libzstd.so.1.5.7"
+    ln -sfn libzstd.so.1.5.7 "$T/lib/libzstd.so.1"
+    ln -sfn libzstd.so.1.5.7 "$T/lib/libzstd.so"
+    echo "$ZSTD_LIB_COMMIT" > "$T/lib/.zstd-commit"
+    rm -rf "$T/zstd-src"
+    say "libzstd v1.5.7 built at $ZSTD_LIB_COMMIT"
+fi
+LD_LIBRARY_PATH="$T/lib" "$T/venv/bin/python" -I -c '
+import ctypes, os, sys
+d = sys.argv[1]
+b = ctypes.CDLL(os.path.join(d, "libbrotlidec.so.1")); b.BrotliDecoderVersion.restype = ctypes.c_uint32
+bv = b.BrotliDecoderVersion()
+assert (bv >> 24, (bv >> 12) & 0xfff, bv & 0xfff) == (1, 2, 1), hex(bv)
+z = ctypes.CDLL(os.path.join(d, "libzstd.so.1")); z.ZSTD_versionString.restype = ctypes.c_char_p
+assert z.ZSTD_versionString() == b"1.5.7", z.ZSTD_versionString()
+print("[setup] verified libbrotli 1.2.1 and libzstd 1.5.7 in", d)
+' "$T/lib"
 
 # 5. Z3 4.16.0 (optional, for the z3-obligations job)
 Z3_BIN=""
@@ -181,6 +207,11 @@ if (( WITH_CORPORA )); then
             rm -rf "$T/zstd-corpus-src"
         fi
         "$T/venv/bin/python" -B "$REPO/tests/corpora.py"
+    fi
+    # wp10_zlib_gzip.py reads unpacked PngSuite PNGs alongside the SHA-256-verified tarball.
+    if [[ ! -f "$HOME/.cache/npkcompress/corpora/pngsuite/z00n2c08.png" ]]; then
+        tar -xzf "$HOME/.cache/npkcompress/corpora/pngsuite/PngSuite-2017jul19.tgz" \
+            -C "$HOME/.cache/npkcompress/corpora/pngsuite"
     fi
     say "all corpora.lock entries verified"
 fi
