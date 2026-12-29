@@ -4,13 +4,7 @@ use "../src/brotli/brotli_prefix_ctx.npk".*;
 use "../src/checksum/adler_crc32.npk".*;
 
 func:alloc_u32_table = List<uint32>(int64:cap) never fails {
-    List<uint32>:lst = raw list_init::<uint32>(cap);
-    int64:i = 0i64;
-    while (i < cap) decreases (cap - i) {
-        drop list_push(@lst, 0u32);
-        i = i + 1i64;
-    }
-    pass lst;
+    pass raw filled(cap, 0u32);
 };
 
 func:read_u32_le = int64(fixed uint8[]:b, int64:off) never fails {
@@ -517,16 +511,9 @@ func:run_batch_cases = int32(cstring:in_path, cstring:out_path) never fails {
             int64:alpha = p1;
             int64:nsyms = p2;
             int64:sym_alloc = is (nsyms > 0i64) : nsyms : 1i64;
-            List<uint16>:syms_w = raw list_init::<uint16>(sym_alloc);
-            List<uint16>:syms_1 = raw list_init::<uint16>(sym_alloc);
-            List<uint16>:syms_3 = raw list_init::<uint16>(sym_alloc);
-            int64:si = 0i64;
-            while (si < sym_alloc) decreases (sym_alloc - si) {
-                drop list_push(@syms_w, 0u16);
-                drop list_push(@syms_1, 0u16);
-                drop list_push(@syms_3, 0u16);
-                si = si + 1i64;
-            }
+            List<uint16>:syms_w = raw filled(sym_alloc, 0u16);
+            List<uint16>:syms_1 = raw filled(sym_alloc, 0u16);
+            List<uint16>:syms_3 = raw filled(sym_alloc, 0u16);
 
             PrefixRunRes:rw = raw run_prefix_case_chunked(
                 src, alpha, nsyms, 1048576i64,

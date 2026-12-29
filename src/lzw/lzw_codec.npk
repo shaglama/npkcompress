@@ -2,6 +2,7 @@ mod:lzw_codec;
 
 pub use "../contracts/stream_types.npk".*;
 pub use "../session/cmp_session.npk".*;
+pub use "../session/bit_io.npk".*;
 
 pub fixed int64:LZW_TABLE_CAP = 4096i64;
 pub fixed int64:LZW_STACK_CAP = 4096i64;
@@ -630,12 +631,7 @@ pub func:lzw_gif_decode_all = StepOutcome(CompressLimits:lim, fixed uint8[]:src,
         window_used: 0i64
     };
     TickBudget:ticks = raw cmp_tick_budget(lim);
-    List<LzwEntry>:table = raw list_init::<LzwEntry>(LZW_TABLE_CAP);
-    int64:i = 0i64;
-    while (i < LZW_TABLE_CAP) decreases (LZW_TABLE_CAP - i) {
-        drop list_push(@table, LzwEntry{ prefix: NO_LZW_CODE, first_byte: 0u8, last_byte: 0u8, str_len: 0u16 });
-        i = i + 1i64;
-    }
+    List<LzwEntry>:table = raw filled(LZW_TABLE_CAP, LzwEntry{ prefix: NO_LZW_CODE, first_byte: 0u8, last_byte: 0u8, str_len: 0u16 });
     buffer:rev_stack = buffer_new(LZW_STACK_CAP);
     StepOutcome:out = raw lzw_step(
         @st, @stream, lim, @ticks, src,

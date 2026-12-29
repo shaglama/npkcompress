@@ -20,6 +20,7 @@ fixed int64:LIT_BYTES      = 131104i64;    // one block, and 16-byte copies past
 fixed int64:SIZE_MAX       = 9223372036854775807i64;
 fixed uint64:HASH_MUL      = 61C8864680B583EBhexu64;
 fixed int64:HUGE           = 1073741824i64;   // more than any table or window
+fixed int64:MOST_HASHES    = 1048576i64;   // positions in a table of level 9
 fixed int64:SLOTS          = 64i64;        // symbols kept per sequence table
 fixed int64:NO_TABLE       = -1i64;
 
@@ -92,47 +93,17 @@ pub struct:ZstdEncScratch = {
     sealed List<int16>:norms;               // what each of the six was built from
 };
 
-func:zeros32 = List<uint32>(int64:n) never fails {
-    List<uint32>:table = raw list_init::<uint32>(is (n > 0i64) : n : 1i64);
-    int64:i = 0i64;
-    while (i < n) decreases (n - i) {
-        drop list_push(@table, 0u32);
-        i = i + 1i64;
-    }
-    pass table;
-};
-
 // Levels outside 1 to 9 become the nearest one.
 pub func:zstd_enc_scratch = ZstdEncScratch(int32:level) never fails {
     int32:lvl = is (level < 1i32) : 1i32 : (is (level > 9i32) : 9i32 : level);
     LevelParams:p = raw level_params(lvl);
-    List<Sequence>:seqs = raw list_init::<Sequence>(MAX_SEQS);
-    int64:i = 0i64;
-    while (i < MAX_SEQS) decreases (MAX_SEQS - i) {
-        drop list_push(@seqs, Sequence{ lit_len: 0u32, match_code: 0u32, off_value: 0u32, ll: 0u8, ml: 0u8, of: 0u8 });
-        i = i + 1i64;
-    }
-    int64:n = 6i64 * ZSTD_FSE_MAX_TABLE_SIZE;
-    List<uint16>:states = raw list_init::<uint16>(n);
-    i = 0i64;
-    while (i < n) decreases (n - i) {
-        drop list_push(@states, 0u16);
-        i = i + 1i64;
-    }
-    n = 6i64 * SLOTS;
-    List<FseSymTransform>:syms = raw list_init::<FseSymTransform>(n);
-    List<int16>:norms = raw list_init::<int16>(n);
-    i = 0i64;
-    while (i < n) decreases (n - i) {
-        drop list_push(@syms, FseSymTransform{ delta_nb_bits: 0i64, delta_find_state: 0i64 });
-        drop list_push(@norms, 0i16);
-        i = i + 1i64;
-    }
     ZstdEncScratch:s = ZstdEncScratch{
-        level: lvl, hash: raw zeros32(1i64 << p.hash_log),
-        longs: raw zeros32(is (p.long_log > 0i64) : (1i64 << p.long_log) : 0i64),
-        seqs: move(seqs), lits: buffer_new(LIT_BYTES), stage: buffer_new(STAGE_BYTES),
-        states: move(states), syms: move(syms), norms: move(norms)
+        level: lvl, hash: raw filled_within(MOST_HASHES, 1i64 << p.hash_log, 0u32),
+        longs: raw filled_within(MOST_HASHES, is (p.long_log > 0i64) : (1i64 << p.long_log) : 0i64, 0u32),
+        seqs: raw filled(MAX_SEQS, Sequence{ lit_len: 0u32, match_code: 0u32, off_value: 0u32, ll: 0u8, ml: 0u8, of: 0u8 }),
+        lits: buffer_new(LIT_BYTES), stage: buffer_new(STAGE_BYTES), states: raw filled(6i64 * ZSTD_FSE_MAX_TABLE_SIZE, 0u16),
+        syms: raw filled(6i64 * SLOTS, FseSymTransform{ delta_nb_bits: 0i64, delta_find_state: 0i64 }),
+        norms: raw filled(6i64 * SLOTS, 0i16)
     };
     int64:kind = 0i64;
     while (kind < 3i64) decreases (3i64 - kind) {

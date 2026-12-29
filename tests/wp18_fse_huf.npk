@@ -3,64 +3,23 @@ mod:wp18_fse_huf;
 use "../src/zstd/fse_huf.npk".*;
 
 func:alloc_u16_list = List<uint16>(int64:cap) never fails {
-    List<uint16>:lst = raw list_init::<uint16>(cap);
-    int64:i = 0i64;
-    while (i < cap) decreases (cap - i) {
-        drop list_push(@lst, 0u16);
-        i = i + 1i64;
-    }
-    pass lst;
+    pass raw filled(cap, 0u16);
 };
 
 func:alloc_i16_list = List<int16>(int64:cap) never fails {
-    List<int16>:lst = raw list_init::<int16>(cap);
-    int64:i = 0i64;
-    while (i < cap) decreases (cap - i) {
-        drop list_push(@lst, 0i16);
-        i = i + 1i64;
-    }
-    pass lst;
+    pass raw filled(cap, 0i16);
 };
 
 func:alloc_i64_list = List<int64>(int64:cap) never fails {
-    List<int64>:lst = raw list_init::<int64>(cap);
-    int64:i = 0i64;
-    while (i < cap) decreases (cap - i) {
-        drop list_push(@lst, 0i64);
-        i = i + 1i64;
-    }
-    pass lst;
+    pass raw filled(cap, 0i64);
 };
 
 func:alloc_fse_dtable = List<FseDecodeEntry>(int64:cap) never fails {
-    List<FseDecodeEntry>:lst = raw list_init::<FseDecodeEntry>(cap);
-    FseDecodeEntry:zero_e = FseDecodeEntry{
-        new_state_base: 0u16,
-        symbol: 0u8,
-        nb_bits: 0u8,
-        seq_base: 0u32,
-        seq_extra: 0u8
-    };
-    int64:i = 0i64;
-    while (i < cap) decreases (cap - i) {
-        drop list_push(@lst, zero_e);
-        i = i + 1i64;
-    }
-    pass lst;
+    pass raw filled(cap, FseDecodeEntry{ new_state_base: 0u16, symbol: 0u8, nb_bits: 0u8, seq_base: 0u32, seq_extra: 0u8 });
 };
 
 func:alloc_fse_sym_tt = List<FseSymTransform>(int64:cap) never fails {
-    List<FseSymTransform>:lst = raw list_init::<FseSymTransform>(cap);
-    FseSymTransform:zero_t = FseSymTransform{
-        delta_nb_bits: 0i64,
-        delta_find_state: 0i64
-    };
-    int64:i = 0i64;
-    while (i < cap) decreases (cap - i) {
-        drop list_push(@lst, zero_t);
-        i = i + 1i64;
-    }
-    pass lst;
+    pass raw filled(cap, FseSymTransform{ delta_nb_bits: 0i64, delta_find_state: 0i64 });
 };
 
 func:read_u16_le = int64(fixed uint8[]:b, int64:off) never fails {

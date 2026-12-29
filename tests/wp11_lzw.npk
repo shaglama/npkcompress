@@ -1,7 +1,6 @@
 mod:wp11_lzw;
 
 use "../src/lzw/lzw_codec.npk".*;
-use "../src/session/bit_io.npk".*;
 
 fixed int64:BIG = 9223372036854775807i64;
 
@@ -31,18 +30,7 @@ func:fresh_lzw_stream = CmpStream(CodecKind:kind) pure never fails {
 };
 
 func:alloc_lzw_table = List<LzwEntry>() never fails {
-    List<LzwEntry>:table = raw list_init::<LzwEntry>(LZW_TABLE_CAP);
-    int64:i = 0i64;
-    while (i < LZW_TABLE_CAP) decreases (LZW_TABLE_CAP - i) {
-        drop list_push(@table, LzwEntry{
-            prefix: NO_LZW_CODE,
-            first_byte: 0u8,
-            last_byte: 0u8,
-            str_len: 0u16
-        });
-        i = i + 1i64;
-    }
-    pass table;
+    pass raw filled(LZW_TABLE_CAP, LzwEntry{ prefix: NO_LZW_CODE, first_byte: 0u8, last_byte: 0u8, str_len: 0u16 });
 };
 
 // Fixed NIKOS proof harness exercising GIF LZW decoding, KwKwK, width bump,

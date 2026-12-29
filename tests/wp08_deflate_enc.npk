@@ -28,25 +28,19 @@ func:fresh_enc_stream = CmpStream(int32:level) pure never fails {
     };
 };
 
-// Fixed NIKOS proof harness exercising Levels 0..3 & FastPng, SyncFlush,
-// preset dictionary seeding, invalid level rejection, sticky errors, and
-// round-trip verification through `inflate_all` with heap-backed workspaces.
-pub func:nikos_proof_harness = int32() never fails {
-    buffer:hist_buf = buffer_new(DEFLATE_ENC_HIST_CAP);
-    List<uint32>:sym_buf = raw list_init::<uint32>(DEFLATE_ENC_SYM_CAP);
-    int64:si = 0i64;
-    while (si < DEFLATE_ENC_SYM_CAP) decreases (DEFLATE_ENC_SYM_CAP - si) {
-        drop list_push(@sym_buf, 0u32);
-        si = si + 1i64;
-    }
-    buffer:bit_out = buffer_new(DEFLATE_ENC_BIT_OUT_CAP);
-    List<int64>:hash_buf = raw list_init::<int64>(DEFLATE_ENC_HASH_CAP);
-    int64:hi = 0i64;
-    while (hi < DEFLATE_ENC_HASH_CAP) decreases (DEFLATE_ENC_HASH_CAP - hi) {
-        drop list_push(@hash_buf, 0i64);
-        hi = hi + 1i64;
-    }
+// One of least...most (inclusive), and NIKOS does not know which.
+func:some = int32(int32:least, int32:most) never fails {
+    int32:n = least;
+    while ((n < most) && ((n * n) % 7i32 != 1i32)) decreases (most - n) { n = n + 1i32; }
+    pass n;
+};
 
+// Encodes 24 bytes behind the first `held` bytes of a dictionary, and decodes them.
+func:round_trip = int32(DeflateEncState:start, int32:lvl, int64:held) never fails {
+    buffer:hist_buf = buffer_new(DEFLATE_ENC_HIST_CAP);
+    List<uint32>:sym_buf = raw filled(DEFLATE_ENC_SYM_CAP, 0u32);
+    buffer:bit_out = buffer_new(DEFLATE_ENC_BIT_OUT_CAP);
+    List<int64>:hash_buf = raw filled(DEFLATE_ENC_HASH_CAP, 0i64);
     uint8[24]:sample = [
         65u8, 66u8, 67u8, 68u8, 65u8, 66u8, 67u8, 68u8,
         65u8, 66u8, 67u8, 68u8, 65u8, 66u8, 67u8, 68u8,
@@ -56,78 +50,60 @@ pub func:nikos_proof_harness = int32() never fails {
     uint8[64]:comp = [];
     uint8[32]:round = [];
 
-    // 1. Level 0 (Stored), Level 1, FastPng, Level 2, Level 3 round-trip and bound checks.
-    int64:bound24 = raw deflate_encode_bound(24i64);
-    if (bound24 != 29i64) { pass 1i32; }
-
-    int32:lvl = 0i32;
-    while (lvl <= 3i32) decreases (4i64 - (lvl => int64)) {
-        DeflateEncState:st = raw deflate_enc_init(lvl);
-        drop deflate_enc_reset(@st, hash_buf[0i64...DEFLATE_ENC_HASH_CAP]);
-        CmpStream:cs = raw fresh_enc_stream(lvl);
-        CompressLimits:lim = raw enc_limits(64i64);
-        TickBudget:tb = raw cmp_tick_budget(lim);
-        StepOutcome:er = raw deflate_enc_step(
-            @st, @cs, lim, @tb,
-            sample[0i64...24i64], dict[0i64...0i64],
-            hist_buf[0i64...DEFLATE_ENC_HIST_CAP],
-            sym_buf[0i64...DEFLATE_ENC_SYM_CAP],
-            bit_out[0i64...DEFLATE_ENC_BIT_OUT_CAP],
-            hash_buf[0i64...DEFLATE_ENC_HASH_CAP],
-            comp[0i64...64i64], FlushMode.Finish
-        );
-        if ((er.status != StepStatus.StreamDone) || (er.total_in != 24i64)
-            || (er.total_out <= 0i64) || (er.total_out > bound24)) {
-            pass 2i32;
-        }
-        StepOutcome:dr = raw inflate_all(
-            raw enc_limits(24i64), comp[0i64...er.total_out],
-            dict[0i64...0i64], round[0i64...32i64]
-        );
-        if ((dr.status != StepStatus.StreamDone) || (dr.total_out != 24i64)
-            || (round[0i64] != 65u8) || (round[23i64] != 0u8)) {
-            pass 3i32;
-        }
-        lvl = lvl + 1i32;
-    }
-
-    // 2. FastPng + preset dictionary round-trip.
-    DeflateEncState:pst = raw deflate_enc_init_fast_png();
-    drop deflate_enc_reset(@pst, hash_buf[0i64...DEFLATE_ENC_HASH_CAP]);
-    CmpStream:pcs = raw fresh_enc_stream(1i32);
-    CompressLimits:plim = raw enc_limits(64i64);
-    TickBudget:ptb = raw cmp_tick_budget(plim);
-    StepOutcome:per = raw deflate_enc_step(
-        @pst, @pcs, plim, @ptb,
-        sample[0i64...24i64], dict[0i64...4i64],
+    DeflateEncState:st = start;
+    drop deflate_enc_reset(@st, hash_buf[0i64...DEFLATE_ENC_HASH_CAP]);
+    CmpStream:cs = raw fresh_enc_stream(lvl);
+    CompressLimits:lim = raw enc_limits(64i64);
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    StepOutcome:er = raw deflate_enc_step(
+        @st, @cs, lim, @tb,
+        sample[0i64...24i64], dict[0i64...held],
         hist_buf[0i64...DEFLATE_ENC_HIST_CAP],
         sym_buf[0i64...DEFLATE_ENC_SYM_CAP],
         bit_out[0i64...DEFLATE_ENC_BIT_OUT_CAP],
         hash_buf[0i64...DEFLATE_ENC_HASH_CAP],
         comp[0i64...64i64], FlushMode.Finish
     );
-    if ((per.status != StepStatus.StreamDone) || (per.total_out > bound24)) {
-        pass 4i32;
+    if ((er.status != StepStatus.StreamDone) || (er.total_in != 24i64)
+        || (er.total_out <= 0i64) || (er.total_out > (raw deflate_encode_bound(24i64)))) {
+        pass 1i32;
     }
-    StepOutcome:pdr = raw inflate_all(
-        raw enc_limits(24i64), comp[0i64...per.total_out],
-        dict[0i64...4i64], round[0i64...32i64]
+    StepOutcome:dr = raw inflate_all(
+        raw enc_limits(24i64), comp[0i64...er.total_out],
+        dict[0i64...held], round[0i64...32i64]
     );
-    if ((pdr.status != StepStatus.StreamDone) || (pdr.total_out != 24i64) || (round[4i64] != 65u8)) {
-        pass 5i32;
+    if ((dr.status != StepStatus.StreamDone) || (dr.total_out != 24i64)) { pass 2i32; }
+    int64:i = 0i64;
+    while (i < 24i64) decreases (24i64 - i) {
+        if (round[i] != sample[i]) { pass 2i32; }
+        i = i + 1i64;
     }
+    pass 0i32;
+};
 
-    // 3. Invalid level (-1 and 99) rejected with sticky ErrUnsupportedCodec.
+// NIKOS entry point: Levels 0..3 or FastPng with 0 to 4 bytes of a preset dictionary in
+// one call, and a level that is refused. Each further call would repeat the whole
+// analysis, so the loop over the levels is in `every_level`.
+pub func:nikos_proof_harness = int32() never fails {
+    if ((raw deflate_encode_bound(24i64)) != 29i64) { pass 1i32; }
+    int32:lvl = raw some(0i32, 3i32);
+    DeflateEncState:st = raw deflate_enc_init(lvl);
+    if ((raw some(0i32, 3i32)) == 2i32) { st = raw deflate_enc_init_fast_png(); }
+    int32:rc = raw round_trip(st, lvl, (raw some(0i32, 4i32)) => int64);
+    if (rc != 0i32) { pass (rc + 1i32); }
+
+    // Level -1 rejected with sticky ErrUnsupportedCodec.
+    uint8[4]:src = [65u8, 66u8, 67u8, 68u8];
+    uint8[4]:comp = [];
+    uint32[1]:no_syms = [0u32];
+    int64[1]:no_hashes = [0i64];
+    CompressLimits:lim = raw enc_limits(64i64);
+    TickBudget:tb = raw cmp_tick_budget(lim);
     DeflateEncState:bad_st = raw deflate_enc_init(-1i32);
     CmpStream:bad_cs = raw fresh_enc_stream(-1i32);
     StepOutcome:bad_r = raw deflate_enc_step(
-        @bad_st, @bad_cs, plim, @ptb,
-        sample[0i64...4i64], dict[0i64...0i64],
-        hist_buf[0i64...DEFLATE_ENC_HIST_CAP],
-        sym_buf[0i64...DEFLATE_ENC_SYM_CAP],
-        bit_out[0i64...DEFLATE_ENC_BIT_OUT_CAP],
-        hash_buf[0i64...DEFLATE_ENC_HASH_CAP],
-        comp[0i64...64i64], FlushMode.Finish
+        @bad_st, @bad_cs, lim, @tb, src[0i64...4i64], src[0i64...0i64], src[0i64...0i64], no_syms[0i64...0i64],
+        src[0i64...0i64], no_hashes[0i64...0i64], comp[0i64...4i64], FlushMode.Finish
     );
     if ((bad_r.status != StepStatus.ErrFailed) || (bad_r.err != CmpStatus.ErrUnsupportedCodec)) {
         pass 6i32;
@@ -136,25 +112,30 @@ pub func:nikos_proof_harness = int32() never fails {
     pass 0i32;
 };
 
+func:every_level = int32() never fails {
+    int32:lvl = 0i32;
+    while (lvl <= 3i32) decreases (4i32 - lvl) {
+        if (((raw round_trip(raw deflate_enc_init(lvl), lvl, 0i64)) != 0i32)
+            || ((raw round_trip(raw deflate_enc_init(lvl), lvl, 4i64)) != 0i32)
+            || ((raw round_trip(raw deflate_enc_init_fast_png(), 1i32, lvl => int64)) != 0i32)) {
+            pass (7i32 + lvl);
+        }
+        lvl = lvl + 1i32;
+    }
+    pass (raw round_trip(raw deflate_enc_init_fast_png(), 1i32, 4i64));
+};
+
 // Streaming 1-byte src / 1-byte dst and SyncFlush verification.
 func:streaming_and_sync_tests = int32() never fails {
     int32:rc = raw nikos_proof_harness();
     if (rc != 0i32) { pass rc; }
+    rc = raw every_level();
+    if (rc != 0i32) { pass rc; }
 
     buffer:hist_buf = buffer_new(DEFLATE_ENC_HIST_CAP);
-    List<uint32>:sym_buf = raw list_init::<uint32>(DEFLATE_ENC_SYM_CAP);
-    int64:si = 0i64;
-    while (si < DEFLATE_ENC_SYM_CAP) decreases (DEFLATE_ENC_SYM_CAP - si) {
-        drop list_push(@sym_buf, 0u32);
-        si = si + 1i64;
-    }
+    List<uint32>:sym_buf = raw filled(DEFLATE_ENC_SYM_CAP, 0u32);
     buffer:bit_out = buffer_new(DEFLATE_ENC_BIT_OUT_CAP);
-    List<int64>:hash_buf = raw list_init::<int64>(DEFLATE_ENC_HASH_CAP);
-    int64:hi = 0i64;
-    while (hi < DEFLATE_ENC_HASH_CAP) decreases (DEFLATE_ENC_HASH_CAP - hi) {
-        drop list_push(@hash_buf, 0i64);
-        hi = hi + 1i64;
-    }
+    List<int64>:hash_buf = raw filled(DEFLATE_ENC_HASH_CAP, 0i64);
 
     // 1. SyncFlush test: encode first 32 bytes with SyncFlush, verify streaming inflater
     //    immediately produces all 32 bytes before second half is encoded, then Finish!
@@ -187,12 +168,7 @@ func:streaming_and_sync_tests = int32() never fails {
 
     // Verify inflate_step decodes all 32 bytes immediately from `enc_out[0...s1.bytes_written]`!
     buffer:iwin = buffer_new(DEFLATE_WINDOW_BYTES);
-    List<uint32>:itables = raw list_init::<uint32>(DEFLATE_TABLE_WORDS);
-    int64:ti = 0i64;
-    while (ti < DEFLATE_TABLE_WORDS) decreases (DEFLATE_TABLE_WORDS - ti) {
-        drop list_push(@itables, 0u32);
-        ti = ti + 1i64;
-    }
+    List<uint32>:itables = raw filled(DEFLATE_TABLE_WORDS, 0u32);
     buffer:ilens = buffer_new(DEFLATE_LENS_SCRATCH);
     InflateState:ist = raw inflate_init();
     CmpStream:ics = CmpStream{

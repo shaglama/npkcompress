@@ -19,12 +19,15 @@ pub fixed int64:BROTLI_CAT_DIST = 2i64;
 
 // Layout of BrotliDecScratch.tables. The trees of a meta-block follow the fixed
 // part, each as long as it needs to be, and TREE_AT says where each one starts.
+// A cut that depends on the state is also held against the end of its part. It is
+// never past that, but NIKOS knows no bounds for what the state holds.
 pub fixed int64:BROTLI_BTYPE_TAB_OFF  = 0i64;        // 3 x 632
 pub fixed int64:BROTLI_BLEN_TAB_OFF   = 1896i64;     // 3 x 396
 pub fixed int64:BROTLI_CTXMAP_TAB_OFF = 3084i64;     // 646
 fixed int64:TREE_AT                   = 3730i64;     // 3 x 256
 fixed int64:TREES                     = 4498i64;
 fixed int64:FIRST_TABLE_WORDS         = 7128i64;     // the fixed part and one tree of each category
+fixed int64:MOST_TABLE_WORDS          = 677778i64;   // the fixed part and 256 trees of each category
 
 // Layout of BrotliDecScratch.bytes.
 fixed int64:LENS         = 0i64;        // 704 code lengths
@@ -36,27 +39,20 @@ fixed int64:WORD         = 18624i64;    // 38, a transformed dictionary word
 fixed int64:SCRATCH_BYTES = 18664i64;
 
 // Tables and maps of one stream: 48 KiB at first. `tables` grows with the number
-// of trees, to 2.7 MB when a meta-block has 256 of each kind. They hold data
-// between calls, so a stream keeps its scratch until it ends or is reset.
+// of trees, to 2.7 MB when a meta-block has 256 of each kind. It has the room for
+// that from the start, but memory only for what it holds. They hold data between
+// calls, so a stream keeps its scratch until it ends or is reset.
 pub struct:BrotliDecScratch = {
     sealed List<uint32>:tables;
     sealed buffer:bytes;
 };
 
 pub func:brotli_dec_scratch = BrotliDecScratch() never fails {
-    BrotliDecScratch:t = BrotliDecScratch{
-        tables: raw list_init::<uint32>(FIRST_TABLE_WORDS), bytes: buffer_new(SCRATCH_BYTES)
-    };
-    drop grow_tables(@t, FIRST_TABLE_WORDS);
-    pass t;
+    pass BrotliDecScratch{ tables: raw filled_within(MOST_TABLE_WORDS, FIRST_TABLE_WORDS, 0u32), bytes: buffer_new(SCRATCH_BYTES) };
 };
 
 func:grow_tables = NIL(BrotliDecScratch->:t, int64:need) never fails {
-    int64:i = t.tables.count;
-    while (i < need) decreases (need - i) {
-        drop list_push(@t.tables, 0u32);
-        i = i + 1i64;
-    }
+    while (t.tables.count < need) decreases (need - t.tables.count) { drop list_push(@t.tables, 0u32); }
     pass NIL;
 };
 
@@ -1017,7 +1013,7 @@ func:brotli_dec_core = StepOutcome(BrotliDecState->:st, CmpStream->:stream,
             (BrotliDecPhase.TypeTree) {
                 int64:at = BROTLI_BTYPE_TAB_OFF + st.cat * BROTLI_BLOCK_TYPE_ENOUGH;
                 got = raw brotli_prefix_reader_step(@st.prefix, @st.bb, src, @in_pos, t.bytes[LENS...MODES],
-                                                    t.tables[at...(at + BROTLI_BLOCK_TYPE_ENOUGH)]);
+                                                    t.tables[at...(raw lesser(at + BROTLI_BLOCK_TYPE_ENOUGH, BROTLI_BLEN_TAB_OFF))]);
                 err = st.prefix.err;
                 if (got == BrotliReadStatus.Ok) {
                     err = raw charge(st, stream, lim, ticks, in_pos, @charged, 0i64, st.prefix.meta.entries_used);
@@ -1029,7 +1025,7 @@ func:brotli_dec_core = StepOutcome(BrotliDecState->:st, CmpStream->:stream,
             (BrotliDecPhase.CountTree) {
                 int64:at = BROTLI_BLEN_TAB_OFF + st.cat * BROTLI_BLOCK_COUNT_ENOUGH;
                 got = raw brotli_prefix_reader_step(@st.prefix, @st.bb, src, @in_pos, t.bytes[LENS...MODES],
-                                                    t.tables[at...(at + BROTLI_BLOCK_COUNT_ENOUGH)]);
+                                                    t.tables[at...(raw lesser(at + BROTLI_BLOCK_COUNT_ENOUGH, BROTLI_CTXMAP_TAB_OFF))]);
                 err = st.prefix.err;
                 if (got == BrotliReadStatus.Ok) {
                     err = raw charge(st, stream, lim, ticks, in_pos, @charged, 0i64, st.prefix.meta.entries_used);
@@ -1128,7 +1124,7 @@ func:brotli_dec_core = StepOutcome(BrotliDecState->:st, CmpStream->:stream,
             },
 
             (BrotliDecPhase.Trees) {
-                int64:room = st.next_tree + (raw tree_room(st.cat));
+                int64:room = raw lesser(st.next_tree + (raw tree_room(st.cat)), MOST_TABLE_WORDS);
                 drop grow_tables(t, room);
                 got = raw brotli_prefix_reader_step(@st.prefix, @st.bb, src, @in_pos, t.bytes[LENS...MODES],
                                                     t.tables[st.next_tree...room]);
@@ -1136,7 +1132,8 @@ func:brotli_dec_core = StepOutcome(BrotliDecState->:st, CmpStream->:stream,
                 if (got == BrotliReadStatus.Ok) {
                     int64:size = st.prefix.meta.entries_used;
                     err = raw charge(st, stream, lim, ticks, in_pos, @charged, 0i64, size);
-                    t.tables[TREE_AT + st.cat * 256i64 + st.idx] = st.next_tree =>! uint32;
+                    uint32[]:starts = t.tables[TREE_AT...TREES];
+                    starts[st.cat * 256i64 + st.idx] = st.next_tree =>! uint32;
                     st.next_tree = st.next_tree + size;
                     st.idx = st.idx + 1i64;
                     if (st.idx >= (raw tree_count(st, st.cat))) {
@@ -1204,7 +1201,7 @@ func:brotli_dec_core = StepOutcome(BrotliDecState->:st, CmpStream->:stream,
             },
 
             (*) {
-                CmdRun:run = raw run_commands(st, src, in_pos, t.tables[0i64...t.tables.count],
+                CmdRun:run = raw run_commands(st, src, in_pos, t.tables[0i64...(raw lesser(t.tables.count, MOST_TABLE_WORDS))],
                                               t.bytes[0i64...SCRATCH_BYTES], dst, out_pos, window, commands);
                 commands = commands - run.commands;
                 in_pos = run.in_pos;

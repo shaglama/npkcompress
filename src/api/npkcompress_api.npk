@@ -111,16 +111,6 @@ func:family_of = Family(CodecKind:kind, int32:level) pure never fails {
     }
 };
 
-func:filled<T: Copy> = List<T>(int64:n, T:value) never fails {
-    List<T>:l = raw list_init::<T>(n);
-    int64:i = 0i64;
-    while (i < n) decreases (n - i) {
-        drop list_push(@l, value);
-        i = i + 1i64;
-    }
-    pass l;
-};
-
 func:no_unit = UnitSlot() never fails {
     pass UnitSlot{
         inflate: raw list_init::<InflateUnit>(0i64),

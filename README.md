@@ -86,6 +86,7 @@ Each work package has its own driver, `tests/wpNN_*.py`. It builds at `-O0` and 
 libraries, and runs the NIKOS static analysis. `python3 tests/wp24_api.py --fetch` downloads the fonts and images that
 `tests/corpora.lock` names. The tests themselves never use the network.
 
-NIKOS does not prove everything yet. `tests/nikos_unproven.json` counts the places that it leaves open in each function,
-and one more fails the gate. The session functions of the facade are not analyzed so far, only the codecs behind them.
-At run time the compiler's own check still stands in front of every index.
+NIKOS checks every memory access and division that the harnesses in the drivers' test programs reach.
+`tests/nikos_unproven.json` counts the places that it leaves open in each function. At present there are none, and a new
+one fails the gate. No harness reaches the session functions of the facade, the zlib and gzip encoders and a few
+one-shot functions so far. At run time the compiler's own check still stands in front of every index.

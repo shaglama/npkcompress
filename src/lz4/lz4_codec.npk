@@ -25,13 +25,7 @@ pub fixed int64:LZ4_TABLE_SLOTS = 8192i64;
 pub struct:Lz4HashTable = { sealed List<uint16>:slots; };
 
 pub func:lz4_hash_table = Lz4HashTable() never fails {
-    List<uint16>:slots = raw list_init::<uint16>(LZ4_TABLE_SLOTS);
-    int64:i = 0i64;
-    while (i < LZ4_TABLE_SLOTS) decreases (LZ4_TABLE_SLOTS - i) {
-        drop list_push(@slots, 0u16);
-        i = i + 1i64;
-    }
-    pass Lz4HashTable{ slots: move(slots) };
+    pass Lz4HashTable{ slots: raw filled(LZ4_TABLE_SLOTS, 0u16) };
 };
 
 // Bytes that always suffice for lz4_block_encode, or 0 for a length it refuses.

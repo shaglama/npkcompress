@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """IR preparation and verdict for scripts/verify_nikos.sh.
 
-prepare IN.ll OUT.ll ENTRY   make npkc's IR analyzable by NIKOS
+prepare IN.ll OUT.ll ENTRY   make npkc's IR analyzable by NIKOS. With --run, a program to run instead
+refresh IN.ll OUT.ll         what must not be there while LLVM still optimizes
 name IN.ll OUT.ll            refuse undefined values, and keep the names of the others short
 judge ...                    combine the domains' results and compare with the record
 
@@ -22,7 +23,9 @@ reports as "unreachable", which looks like a pass:
    `prepare` puts an assertion that always holds on the harness's `pass 0i32`,
    and `judge` fails unless every domain reached it.
 
-Two more hide what npkc's own checks guarantee, so `prepare` states it:
+The rest makes up for what the interval domain cannot express. None of it
+changes what the program computes. Where a stated relation is false, the program
+would trap there, so tests/nikos_gate.py runs every test program in this form.
 
 - The sum in the result of an overflow intrinsic is unknown to NIKOS, so a
   checked `i + 1` lost its range and with it every loop index. The sum becomes
@@ -31,8 +34,23 @@ Two more hide what npkc's own checks guarantee, so `prepare` states it:
   anything that this block does not dominate uses the sum.
 - npkc guards an index with an unsigned comparison, from which NIKOS learns
   nothing about a signed value. `i < n` unsigned means `0 <= i < n` signed
-  unless n is negative as a signed number, and the block behind the guard starts
-  by branching on exactly that. The path for a negative n learns nothing.
+  unless n is negative as a signed number. `state_guards` asks the signed
+  questions instead, and NIKOS has to prove that the length is not negative.
+  They are asked about a copy of the index that NIKOS takes for signed
+  (`signed`), and the guarded address is computed from that copy. What NIKOS
+  learns about a value it takes for unsigned, it learns about a temporary.
+- In a slice that was cut from another at an unknown place, NIKOS knows where
+  the slice can start and how long it can be, but not that both together stay
+  within the first one: with 0 <= start <= 70 and length <= 70, an index could
+  reach 139. So every slice (pointer, length) also gets the pointer it was
+  first cut from and its start and stop there, counted in elements:
+  pointer = root + start and length = stop - start. Local variables and
+  parameters carry them along. A slice from anywhere else is its own root. An
+  index i < length means start + i < stop, and a cut low..high means that the
+  new stop, start + high, is not past the old one.
+- What a comparison says about a value just loaded, NIKOS does not apply to the
+  memory cell that it came from, and the next function loads it again. So
+  `refresh` stores the value back behind the branch. LLVM would remove that.
 
 NIKOS writes the operands of every check into its database as text: a value with
 a debug name by that name, any other as the whole expression it was computed
@@ -77,6 +95,12 @@ RANGE = re.compile(
     r"(?P<test>  (?P<x>%\S+) = icmp ule i64 (?P<low>\S+), (?P<high>\S+)\n"
     r"  (?P<y>%\S+) = icmp ule i64 (?P=high), (?P<len>\S+)\n  (?P<flag>%\S+) = and i1 (?P=x), (?P=y)\n)"
     r"  br i1 (?P=flag), label %(?P<ok>rng\.ok\d*), label %(?P<trap>\S+)\n")
+
+NAME = r"%[\w.$]+"
+SLICE = r"\{ ptr, i64 \}"
+PLACE = (("root", "ptr"), ("start", "i64"), ("stop", "i64"))
+DEFINE = re.compile(r'^(?P<head>define [^@\n]*)(?P<name>@(?:"[^"]+"|[\w.$]+))\((?P<params>.*?)\)(?P<rest>[^()\n]*\{)$', re.M)
+CALL = re.compile(r'^(?P<head>  (?:%[\w.$]+ = )?call [^@\n]*)(?P<name>@(?:"[^"]+"|[\w.$]+))\((?P<args>.*)\)(?P<rest>[^()\n]*)$', re.M)
 
 HEAP = """
 declare ptr @malloc(i64)
@@ -164,38 +188,209 @@ def expose_sums(text: str) -> str:
     return re.sub(r"^define .*?^}$", rewrite, text, flags=re.M | re.S)
 
 
-def state_signed(text: str) -> str:
-    """Puts what a passed bounds guard means for signed numbers behind it."""
-    def state(m: re.Match, *facts: tuple[str, str, str]) -> str:
-        ok, facts = m["ok"], [f for f in facts if "%" in f[0] + f[2]]
-        if not facts:
-            return m[0]
-        lines = [f"  br i1 {m['flag']}, label %{ok}.len, label %{m['trap']}", f"{ok}.len:",
-                 f"  %{ok}.neg = icmp slt i64 {m['len']}, 0", f"  br i1 %{ok}.neg, label %{ok}, label %{ok}.0"]
-        for i, (a, relation, b) in enumerate(facts):
-            after = f"{ok}.{i + 1}" if i + 1 < len(facts) else ok
+def signed(name: str, value: str) -> tuple[str, list[str]]:
+    """A copy of `value` under `name`. `refresh` makes it one that NIKOS takes for signed."""
+    return (name, [f"  {name} = call i64 @nikos.signed(i64 {value})"]) if "%" in value else (value, [])
+
+
+def chain(ok: str, trap: str, length: str, steps: list) -> str:
+    """The way from a guard that passed to its block `ok`, instead of npkc's one branch.
+
+    A step is a relation that holds because the guard passed, or a line that
+    defines a value.
+    """
+    lines = [f"  br label %{ok}.0"]
+    if not length.isdigit():
+        lines = [f"  %{ok}.neg = icmp slt i64 {length}, 0", f"  br i1 %{ok}.neg, label %{ok}.minus, label %{ok}.0",
+                 f"{ok}.minus:", f"  call void @{MARK}(i32 0)", f"  br label %{trap}"]
+    lines.append(f"{ok}.0:")
+    count = 0
+    for step in steps:
+        if isinstance(step, str):
+            lines.append(step)
+        elif "%" in step[0] + step[2]:
+            count += 1
             # llvm.sideeffect does nothing, but LLVM does not move it, so it cannot
             # join this branch with the one before into an `or`, from which NIKOS
-            # learns nothing (it then leaves 19 more places in WP-14 unproven).
-            lines += [f"{ok}.{i}:", "  call void @llvm.sideeffect()", f"  %{ok}.true{i} = icmp {relation} i64 {a}, {b}",
-                      f"  br i1 %{ok}.true{i}, label %{after}, label %{m['trap']}"]
-        return m["test"] + "\n".join(lines) + "\n"
-
-    text = INDEX.sub(lambda m: state(m, ("0", "sle", m["low"]), (m["low"], "slt", m["len"])), text)
-    return RANGE.sub(lambda m: state(m, ("0", "sle", m["low"]), (m["low"], "sle", m["high"]),
-                                     (m["high"], "sle", m["len"])), text)
+            # learns nothing.
+            lines += ["  call void @llvm.sideeffect()", f"  %{ok}.true{count} = icmp {step[1]} i64 {step[0]}, {step[2]}",
+                      f"  br i1 %{ok}.true{count}, label %{ok}.{count}, label %{trap}", f"{ok}.{count}:"]
+    return "\n".join([*lines, f"  br label %{ok}"]) + "\n"
 
 
-def prepare(source: Path, target: Path, entry: str) -> None:
+class Slices:
+    """Where each slice of a function lies in the one it was first cut from."""
+
+    def __init__(self, function: str, traced: set[str]):
+        self.head = DEFINE.match(function)
+        self.traced = traced
+        self.part = {m[1]: (m[2], m[3]) for m in re.finditer(rf"^  ({NAME}) = extractvalue {SLICE} ({NAME}), ([01])$", function, re.M)}
+        self.made = {}  # (pointer, length) -> the slice that is made of them
+        for m in re.finditer(rf"^  ({NAME}) = insertvalue {SLICE} zeroinitializer, ptr (\S+), 0\n"
+                             rf"  ({NAME}) = insertvalue {SLICE} \1, i64 (\S+), 1$", function, re.M):
+            self.made[m[2], m[4]] = m[3]
+        self.place = {v: (p, "0", n) for (p, n), v in self.made.items()}
+        self.loaded = set()  # from a variable, together with their places
+        # Variables that are only loaded and stored as a whole.
+        variables = set(re.findall(rf"^  ({NAME}) = alloca {SLICE}$", function, re.M))
+        whole = re.compile(rf"  (?:{NAME} = load {SLICE}|store {SLICE} [^,]+), ptr {NAME}$|  {NAME} = alloca {SLICE}$")
+        for line in function.splitlines():
+            if not whole.match(line):
+                variables -= set(re.findall(NAME, line))
+        self.variables = variables
+
+    def where(self, v: str) -> tuple[str, str, str]:
+        """Root, start and stop of a slice, as operands."""
+        if v == "zeroinitializer":
+            return "null", "0", "0"
+        if not re.fullmatch(NAME, v):
+            die(f"a slice is not in a form nikos_gate.py knows: {v}")
+        return self.place.setdefault(v, (f"{v}.root", f"{v}.start", f"{v}.stop"))
+
+    def carry(self, line: str) -> list[str]:
+        """The line, with the places of the slices in it carried along."""
+        m = re.match(rf"  ({NAME}) = alloca {SLICE}$", line)
+        if m and m[1] in self.variables:
+            return [line] + [f"  {m[1]}.{name} = alloca {kind}" for name, kind in PLACE]
+        m = re.match(rf"  ({NAME}) = load {SLICE}, ptr ({NAME})$", line)
+        if m and m[2] in self.variables:
+            self.loaded.add(m[1])
+            return [line] + [f"  {m[1]}.{name} = load {kind}, ptr {m[2]}.{name}" for name, kind in PLACE]
+        m = re.match(rf"  store {SLICE} (.+), ptr ({NAME})$", line)
+        if m and m[2] in self.variables:
+            return [line] + [f"  store {kind} {at}, ptr {m[2]}.{name}" for (name, kind), at in zip(PLACE, self.where(m[1]))]
+        m = CALL.match(line)
+        if m and m["name"] in self.traced:
+            extra = [f"{kind} {at}" for v in arguments(m["args"]) for (_, kind), at in zip(PLACE, self.where(v))]
+            line = f"{m['head']}{m['name']}({', '.join([m['args'], *extra])}){m['rest']}"
+        return [line]
+
+    def own(self, line: str) -> list[str]:
+        """The line. If it defines a slice from elsewhere whose place was asked for, that too."""
+        m = re.match(rf"  ({NAME}) = ", line)
+        if m and m[1] not in self.loaded and self.place.get(m[1], ("",))[0] == f"{m[1]}.root":
+            return [line, *own_root(m[1])]
+        return [line]
+
+    def parameters(self) -> tuple[str, list[str]]:
+        """The first line of the function, and what has to follow its first label."""
+        slices = arguments(self.head["params"])
+        if self.head["name"] not in self.traced:
+            return self.head[0], [line for v in slices for line in own_root(v)]
+        extra = [f"{kind} {v}.{name}" for v in slices for name, kind in PLACE]
+        return f"{self.head['head']}{self.head['name']}({', '.join([self.head['params'], *extra])}){self.head['rest']}", []
+
+
+def arguments(text: str) -> list[str]:
+    """The slices in a list of parameters or arguments."""
+    return re.findall(rf"{SLICE} (\{{.*?\}}|[^ ,]+)", text)
+
+
+def own_root(v: str) -> list[str]:
+    return [f"  {v}.root = extractvalue {{ ptr, i64 }} {v}, 0", f"  {v}.start = add i64 0, 0",
+            f"  {v}.stop = extractvalue {{ ptr, i64 }} {v}, 1"]
+
+
+def state_function(function: str, traced: set[str]) -> str:
+    slices = Slices(function, traced)
+    addresses = {}  # block behind a guard -> [(base, index, new form)]
+    lengths = set()
+
+    def cut(m: re.Match) -> str:
+        """base[low..high]"""
+        ok, low, high, length = m["ok"], m["low"], m["high"], m["len"]
+        made = re.search(rf"^{re.escape(ok)}:\n  ({NAME}) = getelementptr .+, ptr (\S+), i64 {re.escape(low)}\n"
+                         rf"  ({NAME}) = sub i64 {re.escape(high)}, {re.escape(low)}\n", function, re.M)
+        if not made:
+            die(f"a range guard is not in the form nikos_gate.py knows: {ok}")
+        pointer, base, n = made.groups()
+        root, start, stop = base, "0", length
+        of = slices.part.get(base, ("",))[0]
+        if of and slices.part.get(length) == (of, "1"):
+            root, start, stop = slices.where(of)
+        if (pointer, n) in slices.made:
+            slices.place[slices.made[pointer, n]] = (root, f"%{ok}.start", f"%{ok}.stop")
+        addresses[ok] = [(base, low, rf"\1\2, ptr {root}, i64 %{ok}.start")]
+        lengths.add(f"  {n} = sub i64 {high}, {low}")
+        low, first = signed(f"%{ok}.low", low)
+        high, second = signed(f"%{ok}.high", high)
+        return m["test"] + chain(ok, m["trap"], length, [
+            *first, *second, ("0", "sle", low), (high, "sle", length), (low, "sle", high),
+            f"  %{ok}.start = add nsw i64 {start}, {low}", f"  %{ok}.stop = add nsw i64 {start}, {high}",
+            (f"%{ok}.stop", "sle", stop), ("0", "sle", f"%{ok}.start"), (f"%{ok}.start", "sle", f"%{ok}.stop"),
+            f"  {n} = sub nsw i64 {high}, {low}", ("0", "sle", n), (n, "sle", length)])
+
+    def index(m: re.Match) -> str:
+        """base[low]"""
+        ok, low, length = m["ok"], m["low"], m["len"]
+        at, steps = signed(f"%{ok}.index", low)
+        steps += [("0", "sle", at), (at, "slt", length)]
+        addresses[ok] = [(None, low, rf"\1\2, ptr \3, \4i64 {at}")]
+        of, which = slices.part.get(length, ("", ""))
+        if which == "1" and slices.where(of)[1] != "0":
+            root, start, stop = slices.where(of)
+            steps += [f"  %{ok}.at = add nsw i64 {start}, {at}", (f"%{ok}.at", "slt", stop), ("0", "sle", f"%{ok}.at")]
+            # [1 x T]: with the same type, LLVM would reuse the address of the cut, from before the relations.
+            form = rf"\1[1 x \2], ptr {root}, i64 %{ok}.at"
+            addresses[ok] = [(base, low, form) for base, whose in slices.part.items() if whose == (of, "0")] + addresses[ok]
+        return m["test"] + chain(ok, m["trap"], length, steps) if "%" in low + length else m[0]
+
+    # Outer cuts first: a cut has to know the place of the slice that it cuts.
+    body = INDEX.sub(index, RANGE.sub(cut, function))
+
+    def address(line: str, known: list) -> str:
+        """The same address, computed from the values that the relations are about."""
+        m = re.match(rf"(  {NAME} = getelementptr )(.+), ptr (\S+), (i64 0, )?i64 (\S+)$", line)
+        for base, index, form in known if m else ():
+            if m[5] == index and base in (None, m[3]):
+                return m.expand(form)
+        return line
+
+    out, known, (first, entry) = [], [], slices.parameters()
+    for line in [first, *body.splitlines()[1:]]:
+        label = re.match(r"([\w.]+):", line)
+        if label:
+            known = addresses.get(label[1], [])
+            out += [line, *entry]
+            entry = []
+        elif line not in lengths:
+            out += slices.carry(address(line, known))
+    return "\n".join(line for one in out for line in slices.own(one))
+
+
+def state_guards(text: str, entry: str) -> str:
+    """Restates npkc's bounds guards in terms that the interval domain can use."""
+    # A function that is called through a pointer, or from outside, keeps its parameters.
+    other = CALL.sub(lambda m: m["head"].replace("@", "") + m["args"], re.sub(r"^define .*$", "", text, flags=re.M))
+    kept = set(re.findall(r'@(?:"[^"]+"|[\w.$]+)', other)) | {"@main", f"@{entry}", f'@"{entry}"'}
+    traced = {m["name"] for m in DEFINE.finditer(text) if arguments(m["params"])} - kept
+    return re.sub(r"^define .*?^}$", lambda m: state_function(m[0], traced), text, flags=re.M | re.S)
+
+
+# What stands for NIKOS in a prepared program that is run.
+RUN = """
+define void @__ikos_assert(i32 %holds) {
+  %bad = icmp eq i32 %holds, 0
+  br i1 %bad, label %fail, label %ok
+fail:
+  call void @npk_trap(i32 -9999)
+  unreachable
+ok:
+  ret void
+}
+"""
+
+
+def prepare(source: Path, target: Path, entry: str, run: bool) -> None:
     modelled = set(re.findall(r"^define (?!internal)[^@]*@([\w.]+)\(", HEAP, re.M))
     text = source.read_text()
-    heap = [name for name in modelled if re.search(rf"^declare [^@]*@{name}\(", text, re.M)]
+    heap = [] if run else [name for name in modelled if re.search(rf"^declare [^@]*@{name}\(", text, re.M)]
     if heap and set(heap) != modelled:
         die(f"npkc declares only {sorted(heap)} of the allocator entries modelled in nikos_gate.py")
     out, unknown, marks, function = [], [], 0, ""
     for line in text.splitlines(keepends=True):
         declared = re.match(r"declare [^@]*@([\w.]+)\(", line)
-        if declared and declared[1] in modelled:
+        if heap and declared and declared[1] in modelled:
             continue
         if line.startswith("define"):
             function = re.search(r'@"?([^"(]+)"?\(', line)[1]
@@ -203,19 +398,96 @@ def prepare(source: Path, target: Path, entry: str) -> None:
         slot = re.match(r"  (%\S+) = alloca (i\d+)(?:, align \d+)?\s*$", line)
         if slot:
             name = f"nikos.unknown.{len(unknown)}"
-            unknown.append(f"declare {slot[2]} @{name}() nounwind willreturn memory(none)\n")
+            unknown.append(f"define {slot[2]} @{name}() {{\n  ret {slot[2]} 77\n}}\n" if run else
+                           f"declare {slot[2]} @{name}() nounwind willreturn memory(none)\n")
             out.append(f"  %{name} = call {slot[2]} @{name}()\n  store {slot[2]} %{name}, ptr {slot[1]}\n")
         elif function == entry and re.search(r"= insertvalue \{ i32, i32 \} zeroinitializer, i32 0, 0\s*$", line):
             marks += 1
             out.append(f"  call void @{MARK}(i32 1)\n")
-    if marks != 1:
+    if marks != 1 and not run:
         die(f"{entry} needs exactly one `pass 0i32` (its last statement), found {marks}")
-    out += ["\n", *unknown, f"declare void @{MARK}(i32)\n", "declare void @llvm.sideeffect()\n"]
+    out += ["\n", *unknown, RUN if run else f"declare void @{MARK}(i32)\n", "declare void @llvm.sideeffect()\n",
+            "declare i64 @nikos.signed(i64) nounwind willreturn memory(none)\n"]
     if heap:
         out.append(HEAP)
         if not re.search(r"^declare [^@]*@llvm\.memset\.p0\.i64\(", text, re.M):
             out.append("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n")
-    target.write_text(state_signed(expose_sums("".join(out))))
+    target.write_text(state_guards(expose_sums("".join(out)), entry))
+
+
+KEEPS_MEMORY = re.compile(r"@(?:llvm\.(?:[us](?:add|sub|mul)\.with\.overflow|[us](?:min|max)|fsh[lr]|ct[lt]z|ctpop|sideeffect)\.?|nikos\.unknown\.)")
+
+
+def store_back(function: str) -> str:
+    """Behind a branch on a value that was just loaded, stores it back where it came from.
+
+    Only for a constant place in a variable or behind a parameter, and only
+    while nothing can have written to memory since the load.
+    """
+    lines = function.splitlines()
+    fixed = set(re.findall(rf"\bptr (?:[a-z][\w()]* )*({NAME})", DEFINE.match(lines[0])["params"]))
+    block, blocks, before = "", {"": []}, {"": []}  # the entry block may have no label
+    for line in lines[1:-1]:
+        m = re.match(r"([\w.$]+):(?: *; preds = (.*))?$", line)
+        if m:
+            block = m[1]
+            blocks[block], before[block] = [], (m[2] or "").replace("%", "").split(", ")
+        elif line:
+            blocks[block].append(line)
+            m = re.match(rf"  ({NAME}) = (?:alloca |getelementptr (?:\w+ )*?\S.*, ptr ({NAME})(?:, i\d+ \d+)+$)", line)
+            if m and (m[2] is None or m[2] in fixed):
+                fixed.add(m[1])
+
+    loaded = {}  # block -> {value: (type of what was loaded, its address, fields down to the value)} at its end
+    learned = {}  # (block, successor) -> the values that its branch compares
+
+    def scan(block: str, now: dict) -> None:
+        compared = {}
+        for line in blocks[block]:
+            load = re.match(rf"  ({NAME}) = load (.+), ptr ({NAME}), align \d+$", line)
+            field = re.match(rf"  ({NAME}) = extractvalue .+ ({NAME}), (\d+(?:, \d+)*)$", line)
+            test = re.match(rf"  ({NAME}) = icmp \w+ (\S+) (\S+), (\S+)$", line)
+            branch = re.match(rf"  br i1 ({NAME}), label %(\S+), label %(\S+)$", line)
+            if load and load[3] in fixed:
+                now[load[1]] = (load[2], load[3], ())
+            elif field and field[2] in now:
+                whole, address, fields = now[field[2]]
+                now[field[1]] = (whole, address, (*fields, *field[3].split(", ")))
+            elif test:
+                compared[test[1]] = test[2], (test[3], test[4])
+            elif branch and branch[1] in compared:
+                kind, values = compared[branch[1]]
+                for successor in branch[2], branch[3]:
+                    learned[block, successor] = [(kind, v, *now[v]) for v in dict.fromkeys(values) if v in now]
+            elif re.search(r"\b(?:store|call|atomicrmw|cmpxchg|fence)\b", line) and not KEEPS_MEMORY.search(line):
+                now.clear()
+        loaded[block] = now
+
+    for block in blocks:
+        way = [block]  # back to a block that more than one block leads to
+        while way[-1] not in loaded and len(before[way[-1]]) == 1 and before[way[-1]][0] in blocks and before[way[-1]][0] not in way:
+            way.append(before[way[-1]][0])
+        for at in reversed(way):
+            if at not in loaded:
+                scan(at, dict(loaded.get(before[at][0], {})) if len(before[at]) == 1 else {})
+
+    out, count = [lines[0]], 0
+    for block, body in blocks.items():
+        out += [f"{block}:"] if block else []
+        if len(before[block]) == 1:  # so it has no phi
+            for kind, value, whole, address, fields in learned.get((before[block][0], block), ()):
+                if fields:
+                    count += 1
+                    out.append(f"  %nikos.cell.{count} = getelementptr {whole}, ptr {address}, i32 0" + "".join(f", i32 {f}" for f in fields))
+                    address = f"%nikos.cell.{count}"
+                out.append(f"  store {kind} {value}, ptr {address}")
+        out += body
+    return "\n".join([*out, "}"])
+
+
+def refresh(source: Path, target: Path) -> None:
+    text = re.sub(r"= call i64 @nikos\.signed\(i64 (\S+)\)", r"= add nsw i64 \1, 0", source.read_text())
+    target.write_text(re.sub(r"^define .*?^}$", lambda m: store_back(m[0]), text, flags=re.M | re.S))
 
 
 def name_values(source: Path, target: Path) -> None:
@@ -295,7 +567,9 @@ def judge(args: argparse.Namespace) -> None:
         if any(proven(domain, check) for domain in results):
             continue
         function, kind, line = check[:3]
-        if any(ERROR in result.get(check, ()) for result in results.values()):
+        # state_guards asserts that a length is not negative where it is, so NIKOS
+        # calls the assertion a definite error even if it only cannot exclude that.
+        if kind != ASSERT and any(ERROR in result.get(check, ()) for result in results.values()):
             errors.append(function)
         open_checks += 1
         unproven[function].add((kind, line))
@@ -334,9 +608,11 @@ def main() -> None:
     p.add_argument("source", type=Path)
     p.add_argument("target", type=Path)
     p.add_argument("entry")
-    n = commands.add_parser("name")
-    n.add_argument("source", type=Path)
-    n.add_argument("target", type=Path)
+    p.add_argument("--run", action="store_true")
+    for command in ("refresh", "name"):
+        n = commands.add_parser(command)
+        n.add_argument("source", type=Path)
+        n.add_argument("target", type=Path)
     j = commands.add_parser("judge")
     j.add_argument("--record", action="store_true")
     j.add_argument("record_file", type=Path)
@@ -345,7 +621,9 @@ def main() -> None:
     j.add_argument("results", nargs="+", metavar="DOMAIN=DB")
     args = parser.parse_args()
     if args.command == "prepare":
-        prepare(args.source, args.target, args.entry)
+        prepare(args.source, args.target, args.entry, args.run)
+    elif args.command == "refresh":
+        refresh(args.source, args.target)
     elif args.command == "name":
         name_values(args.source, args.target)
     else:

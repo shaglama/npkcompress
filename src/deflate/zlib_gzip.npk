@@ -666,19 +666,9 @@ pub func:zlib_encode_all_mode = StepOutcome(CompressLimits:lim, int32:level,
     };
     TickBudget:ticks = raw cmp_tick_budget(lim);
     buffer:hist_buf = buffer_new(DEFLATE_ENC_HIST_CAP);
-    List<uint32>:sym_buf = raw list_init::<uint32>(DEFLATE_ENC_SYM_CAP);
-    int64:si = 0i64;
-    while (si < DEFLATE_ENC_SYM_CAP) decreases (DEFLATE_ENC_SYM_CAP - si) {
-        drop list_push(@sym_buf, 0u32);
-        si = si + 1i64;
-    }
+    List<uint32>:sym_buf = raw filled(DEFLATE_ENC_SYM_CAP, 0u32);
     buffer:bit_out = buffer_new(DEFLATE_ENC_BIT_OUT_CAP);
-    List<int64>:hash_buf = raw list_init::<int64>(DEFLATE_ENC_HASH_CAP);
-    int64:hi = 0i64;
-    while (hi < DEFLATE_ENC_HASH_CAP) decreases (DEFLATE_ENC_HASH_CAP - hi) {
-        drop list_push(@hash_buf, 0i64);
-        hi = hi + 1i64;
-    }
+    List<int64>:hash_buf = raw filled(DEFLATE_ENC_HASH_CAP, 0i64);
 
     int64:in_cur = 0i64;
     int64:out_cur = 0i64;
@@ -1761,19 +1751,9 @@ pub func:gzip_encode_all = StepOutcome(CompressLimits:lim, int32:level,
     };
     TickBudget:ticks = raw cmp_tick_budget(lim);
     buffer:hist_buf = buffer_new(DEFLATE_ENC_HIST_CAP);
-    List<uint32>:sym_buf = raw list_init::<uint32>(DEFLATE_ENC_SYM_CAP);
-    int64:si = 0i64;
-    while (si < DEFLATE_ENC_SYM_CAP) decreases (DEFLATE_ENC_SYM_CAP - si) {
-        drop list_push(@sym_buf, 0u32);
-        si = si + 1i64;
-    }
+    List<uint32>:sym_buf = raw filled(DEFLATE_ENC_SYM_CAP, 0u32);
     buffer:bit_out = buffer_new(DEFLATE_ENC_BIT_OUT_CAP);
-    List<int64>:hash_buf = raw list_init::<int64>(DEFLATE_ENC_HASH_CAP);
-    int64:hi = 0i64;
-    while (hi < DEFLATE_ENC_HASH_CAP) decreases (DEFLATE_ENC_HASH_CAP - hi) {
-        drop list_push(@hash_buf, 0i64);
-        hi = hi + 1i64;
-    }
+    List<int64>:hash_buf = raw filled(DEFLATE_ENC_HASH_CAP, 0i64);
 
     int64:in_cur = 0i64;
     int64:out_cur = 0i64;

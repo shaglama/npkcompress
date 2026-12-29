@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Controls for scripts/verify_nikos.sh: planted faults it must report, and correct twins it must accept.
+Then every test program runs with its IR rewritten as the gate rewrites it (see npkc_prepared.py).
 
 Each program has the shape npkc emits for a `decreases` loop: the slot for the
 previous measure is read, under a first-iteration flag, before it was written.
 NIKOS stops there unless the gate prepares the IR, and everything after it then
 counts as unreachable. Nitpick traps before a bad access, so the faults have to
-be written in LLVM IR. The checked sum and the two guards have npkc's shape as
-well, because the gate adds to the IR what they guarantee.
+be written in LLVM IR. The checked sum, the two guards and the slices have npkc's
+shape as well, because the gate adds to the IR what they guarantee.
 """
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -14,7 +15,8 @@ import os
 import subprocess
 import tempfile
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts/verify_nikos.sh"
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts/verify_nikos.sh"
 
 PROGRAM = """
 declare void @npk_trap(i32)
@@ -30,6 +32,7 @@ entry:
   %i = alloca i64
   %previous = alloca i64
   %seen = alloca i8
+  %slice = alloca {{ ptr, i64 }}
   %bytes = alloca [8 x i8]
   store [8 x i8] zeroinitializer, ptr %bytes
   %block = call ptr @npk_alloc_managed(i64 8)
@@ -66,6 +69,51 @@ done:
   %r1 = insertvalue {{ i32, i32 }} %r0, i32 0, 1
   ret {{ i32, i32 }} %r1
 }}
+
+define void @npk.control.put({{ ptr, i64 }} %a0, i64 %a1) {{
+entry:
+  %t0 = alloca {{ ptr, i64 }}
+  store {{ ptr, i64 }} %a0, ptr %t0
+  %t1 = load {{ ptr, i64 }}, ptr %t0
+  %t2 = extractvalue {{ ptr, i64 }} %t1, 0
+  %t3 = extractvalue {{ ptr, i64 }} %t1, 1
+  %t4 = icmp ult i64 %a1, %t3
+  br i1 %t4, label %idx.ok1, label %idx.oob2
+idx.oob2:
+  call void @npk_trap(i32 -4099)
+  unreachable
+idx.ok1:
+  %t5 = getelementptr i8, ptr %t2, i64 %a1
+  store i8 1, ptr %t5
+  ret void
+}}
+
+define {{ {{ ptr, i64 }}, i32 }} @npk.control.same({{ ptr, i64 }} %a0) {{
+entry:
+  %r0 = insertvalue {{ {{ ptr, i64 }}, i32 }} zeroinitializer, {{ ptr, i64 }} %a0, 0
+  %r1 = insertvalue {{ {{ ptr, i64 }}, i32 }} %r0, i32 0, 1
+  ret {{ {{ ptr, i64 }}, i32 }} %r1
+}}
+
+define void @npk.control.set(ptr %a0, i64 %a1) {{
+entry:
+  store i64 %a1, ptr %a0
+  ret void
+}}
+
+define void @npk.control.replace(ptr %a0, {{ ptr, i64 }} %a1) {{
+entry:
+  store {{ ptr, i64 }} %a1, ptr %a0
+  ret void
+}}
+
+define void @npk.control.unguarded(ptr %a0, ptr %a1) {{
+entry:
+  %t0 = load i64, ptr %a1
+  %t1 = getelementptr i8, ptr %a0, i64 %t0
+  store i8 1, ptr %t1
+  ret void
+}}
 """
 
 
@@ -86,8 +134,64 @@ def guarded(test: str, offset: str, kind: str = "idx") -> str:
   {store("bytes", offset, "g")}"""
 
 
-def ranged(length: int) -> str:
-    return f"%x = icmp ule i64 %a, %b\n  %y = icmp ule i64 %b, {length}\n  %ok = and i1 %x, %y"
+def cut(n: int, base: str, length: str, low: str = "", high: str = "", inside: str = "") -> str:
+    """%s<n> = base[low..high], as npkc writes it. Without low and high, unknown ones."""
+    unknown = "" if low else f"%low{n} = call i64 @any(i32 {n})\n  %high{n} = call i64 @any(i32 {n + 10})\n  "
+    low, high = low or f"%low{n}", high or f"%high{n}"
+    return f"""{unknown}%x{n} = icmp ule i64 {low}, {high}
+  %y{n} = icmp ule i64 {high}, {length}
+  %z{n} = and i1 %x{n}, %y{n}
+  br i1 %z{n}, label %rng.ok{n}, label %rng.oob{n}
+rng.oob{n}:
+  call void @npk_trap(i32 -4099)
+  unreachable
+rng.ok{n}:
+  %p{n} = getelementptr i8, ptr {base}, i64 {low}
+  %n{n} = sub i64 {high}, {low}
+  {inside}%f{n} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %p{n}, 0
+  %s{n} = insertvalue {{ ptr, i64 }} %f{n}, i64 %n{n}, 1
+  """
+
+
+def recut(n: int, of: str) -> str:
+    """%s<n> = an unknown part of the slice `of`."""
+    return f"%base{n} = extractvalue {{ ptr, i64 }} {of}, 0\n  %len{n} = extractvalue {{ ptr, i64 }} {of}, 1\n  " + cut(n, f"%base{n}", f"%len{n}")
+
+
+def put(slice: str) -> str:
+    """Through a call, at an unknown index that passes the guard there."""
+    return f"%at = call i64 @any(i32 7)\n  call void @npk.control.put({{ ptr, i64 }} {slice}, i64 %at)"
+
+
+def either(first: str, second: str) -> str:
+    """%s9 = one of two slices, from a variable."""
+    return f"""store {{ ptr, i64 }} {first}, ptr %slice
+  %which = call i64 @any(i32 8)
+  %swap = icmp eq i64 %which, 0
+  br i1 %swap, label %other, label %join
+other:
+  store {{ ptr, i64 }} {second}, ptr %slice
+  br label %join
+join:
+  %s9 = load {{ ptr, i64 }}, ptr %slice
+  """
+
+
+def returned(slice: str) -> str:
+    return f"%back = call {{ {{ ptr, i64 }}, i32 }} @npk.control.same({{ ptr, i64 }} {slice})\n  " \
+           "%s8 = extractvalue { { ptr, i64 }, i32 } %back, 0\n  "
+
+
+def reloaded(between: str = "") -> str:
+    """Tests a value from memory, and a call then loads it again to use it as an index."""
+    return f"""%new = call i64 @any(i32 0)
+  %low4 = and i64 %new, 15
+  call void @npk.control.set(ptr %i, i64 %low4)
+  %e = load i64, ptr %i
+  {between}%fits = icmp slt i64 %e, 8
+  br i1 %fits, label %good_index, label %bad
+good_index:
+  call void @npk.control.unguarded(ptr %buffer, ptr %i)"""
 
 
 STEP = "%next = add i64 %n, 1"
@@ -135,14 +239,30 @@ CONTROLS = {
     "sum_flag_unused": (IN_LOOP, "", CHECKED.replace("i1 %over", "i1 %more"), "not in the form"),
     "index": (IN_LOOP, guarded("%ok = icmp ult i64 %a, 8", "%a"), STEP, SAFE),
     "index_fault": (IN_LOOP, guarded("%ok = icmp ult i64 %a, 9", "%a"), STEP, UNPROVEN),
-    "index_negative_length": (IN_LOOP, guarded("%ok = icmp ult i64 %a, -1", "%a"), STEP, UNPROVEN),
+    "index_negative_length": (IN_LOOP, guarded("%ok = icmp ult i64 %a, -1", "%a"), STEP, NO_END),
     "index_signed_length": (IN_LOOP, guarded(SIGNED_LENGTH, "%a"), STEP, UNPROVEN),
     "long_expression": (IN_LOOP, CHAIN + "%in = and i64 %entry64, 7\n  " + store("buffer", "%in", "q"), STEP, SAFE),
     "long_expression_fault": (IN_LOOP, CHAIN + "%past = and i64 %entry64, 15\n  " + store("buffer", "%past", "q"), STEP, UNPROVEN),
-    "range_low": (IN_LOOP, guarded(ranged(7), "%a", "rng"), STEP, SAFE),
-    "range_high": (IN_LOOP, guarded(ranged(7), "%b", "rng"), STEP, SAFE),
-    "range_fault": (IN_LOOP, guarded(ranged(8), "%a", "rng"), STEP, UNPROVEN),
-    "range_negative_length": (IN_LOOP, guarded(ranged(-1), "%a", "rng"), STEP, UNPROVEN),
+    "range_low": (IN_LOOP, cut(1, "%bytes", "7", inside=store("p1", "0", "g") + "\n  "), STEP, SAFE),
+    "range_high": (IN_LOOP, cut(1, "%bytes", "7", inside=store("bytes", "%high1", "g") + "\n  "), STEP, SAFE),
+    "range_fault": (IN_LOOP, cut(1, "%bytes", "8", inside=store("p1", "0", "g") + "\n  "), STEP, UNPROVEN),
+    "range_negative_length": (IN_LOOP, cut(1, "%bytes", "-1", inside=store("p1", "0", "g") + "\n  "), STEP, NO_END),
+    "range_other_form": (IN_LOOP, cut(1, "%bytes", "7").replace("ptr %bytes, i64 %low1", "ptr %bytes, i64 %high1"), STEP, "not in the form"),
+    # Start and length of a part are both unknown, and only together they stay below 8.
+    "slice": (IN_LOOP, cut(1, "%buffer", "8") + put("%s1"), STEP, SAFE),
+    "slice_fault": (IN_LOOP, cut(1, "%buffer", "9") + put("%s1"), STEP, UNPROVEN),
+    "slice_part": (IN_LOOP, cut(1, "%buffer", "8") + recut(2, "%s1") + put("%s2"), STEP, SAFE),
+    "slice_part_fault": (IN_LOOP, cut(1, "%buffer", "9") + recut(2, "%s1") + put("%s2"), STEP, UNPROVEN),
+    "slice_variable": (IN_LOOP, cut(1, "%buffer", "8") + cut(2, "%block", "8") + either("%s1", "%s2") + put("%s9"), STEP, SAFE),
+    "slice_variable_fault": (IN_LOOP, cut(1, "%buffer", "8") + cut(2, "%block", "9") + either("%s1", "%s2") + put("%s9"), STEP, UNPROVEN),
+    # A variable that is also written through a pointer.
+    "slice_replaced_fault": (IN_LOOP, cut(1, "%buffer", "8") + cut(2, "%block", "9") + "store { ptr, i64 } %s1, ptr %slice\n  "
+                             "call void @npk.control.replace(ptr %slice, { ptr, i64 } %s2)\n  %s9 = load { ptr, i64 }, ptr %slice\n  "
+                             + put("%s9"), STEP, UNPROVEN),
+    "slice_returned": (IN_LOOP, cut(1, "%buffer", "8", "0", "8") + returned("%s1") + put("%s8"), STEP, SAFE),
+    "slice_returned_fault": (IN_LOOP, cut(1, "%buffer", "9", "0", "9") + returned("%s1") + put("%s8"), STEP, UNPROVEN),
+    "reloaded": (IN_LOOP, reloaded(), STEP, SAFE),
+    "reloaded_changed": (IN_LOOP, reloaded("call void @npk.control.set(ptr %i, i64 9)\n  "), STEP, ERROR),
 }
 
 
@@ -153,6 +273,14 @@ def run(work: Path, name: str, ir: str, record: str = "{}") -> subprocess.Comple
     (folder / "record.json").write_text(record)
     return subprocess.run([SCRIPT, folder / "control.ll"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           env={**os.environ, "NIKOS_RECORD": str(folder / "record.json")})
+
+
+def run_prepared(program: Path, work: Path) -> None:
+    subprocess.run([ROOT / "scripts/build.sh", "-o", work / program.stem, program], check=True, capture_output=True,
+                   env={**os.environ, "NPKC": str(ROOT / "tests/npkc_prepared.py")})
+    for level in "O0", "O2":
+        result = subprocess.run([work / program.stem / f"{program.stem}.{level}"], capture_output=True, stdin=subprocess.DEVNULL)
+        assert result.returncode == 0, f"{program.stem}.{level} rewritten for NIKOS: exit code {result.returncode}, {result.stderr[:300]}"
 
 
 def main() -> None:
@@ -168,12 +296,20 @@ def main() -> None:
         runs["no_pass_0"] = pool.submit(run, work, "no_pass_0", no_end)
         expected = {name: c[3] for name, c in CONTROLS.items()}
         expected |= {"recorded": "NOT fully proven", "recorded_error": ERROR, "no_pass_0": "exactly one `pass 0i32`"}
+        wrong = []
         for name, want in expected.items():
             result = runs[name].result()
             passes = want in (SAFE, "NOT fully proven")
-            assert (result.returncode == 0) == passes and want in result.stdout, f"{name}: expected {want!r}, got:\n{result.stdout}"
-            assert want == SAFE or SAFE not in result.stdout, name
-    print(f"NIKOS gate PASS: {len(expected)} controls, planted faults in and after loops, on the stack, on the heap and behind guards, are reported")
+            if (result.returncode == 0) != passes or want not in result.stdout or (want != SAFE and SAFE in result.stdout):
+                wrong.append(f"{name}: expected {want!r}, got:\n{result.stdout}")
+    assert not wrong, "\n".join(wrong)
+    print(f"NIKOS gate: {len(expected)} controls, planted faults in and after loops, on the stack, on the heap,"
+          " behind guards and in slices, are reported")
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(6) as pool:
+        programs = sorted((ROOT / "tests").glob("wp*.npk"))
+        for _ in pool.map(lambda program: run_prepared(program, Path(tmp)), programs):
+            pass
+    print(f"NIKOS gate PASS: {len(programs)} test programs run as before in the form that the gate gives them")
 
 
 if __name__ == "__main__":

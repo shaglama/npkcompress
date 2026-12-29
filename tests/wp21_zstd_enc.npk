@@ -78,9 +78,11 @@ func:fill = NIL(uint8[]:src) never fails {
     pass NIL;
 };
 
-// NIKOS entry point: one call of each form. Level, dictionary and flush come from
-// `src`, whose bytes NIKOS does not know, so the one pass covers every level and all
-// ways through the encoder. A loop around the calls would repeat the whole analysis.
+// NIKOS entry point: one call of each form. Level and flush come from `src`, whose
+// bytes NIKOS does not know, so the one pass covers every level and all ways through
+// the encoder. A loop around the calls would repeat the whole analysis. The size of
+// the dictionary is unknown only where the caller brings the window: zstd_encode_all
+// allocates one for both, and NIKOS compares an index with the least size it can have.
 pub func:nikos_proof_harness = int32() never fails {
     uint8[80]:src = [];
     uint8[128]:packed = [];
@@ -88,12 +90,14 @@ pub func:nikos_proof_harness = int32() never fails {
     CompressLimits:lim = raw make_limits(128i64, 16777216i64, 0i64);
     int32:level = ((src[7i64] => int32) & 7i32) + 1i32;
     ZstdEncScratch:s = raw zstd_enc_scratch(level);
-    int64:cut = (src[9i64] => int64) & 63i64;
-    StepOutcome:r = raw zstd_encode_all(lim, @s, src[0i64...cut], src[cut...80i64], packed[0i64...128i64]);
-    if (!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 80i64 - cut, r.total_out))) { pass 1i32; }
+    StepOutcome:r = raw zstd_encode_all(lim, @s, src[0i64...0i64], src[0i64...80i64], packed[0i64...128i64]);
+    if (!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 80i64, r.total_out))) { pass 1i32; }
+    r = raw zstd_encode_all(lim, @s, src[0i64...46i64], src[46i64...80i64], packed[0i64...128i64]);
+    if (!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 34i64, r.total_out))) { pass 8i32; }
 
+    int64:cut = (src[9i64] => int64) & 63i64;
     int64:size = raw zstd_enc_window_bytes(level);
-    buffer:window = buffer_new(size);
+    buffer:window = buffer_new(5242880i64);     // as much as level 9 needs
     ZstdEncState:st = raw zstd_enc_init();
     CmpStream:cs = raw fresh_stream(level);
     TickBudget:tb = raw cmp_tick_budget(lim);

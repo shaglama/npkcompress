@@ -3,115 +3,43 @@
     "domains": [
       "interval"
     ],
-    "unproven": {
-      "npk.xxhash.read_le32": 4,
-      "npk.xxhash.read_le64": 8,
-      "npk.xxhash.xxh32_finalize": 1,
-      "npk.xxhash.xxh64_finalize": 1
-    }
+    "unproven": {}
   },
   "wp06_huff_tables": {
     "domains": [
       "interval"
     ],
-    "unproven": {
-      "npk.huff_tables.build_canonical_codes": 2,
-      "npk.huff_tables.build_table_core": 4,
-      "npk.huff_tables.encode_leaf_entry": 2,
-      "npk.huff_tables.package_merge_lengths": 18
-    }
+    "unproven": {}
   },
   "wp07_inflate": {
     "domains": [
       "interval"
     ],
-    "unproven": {
-      "npk.huff_tables.build_table_core": 15,
-      "npk.huff_tables.encode_leaf_entry": 2,
-      "npk.inflate.try_decode_sym": 2,
-      "npk.prelude.list_push<uint32>": 1,
-      "npk.ring_window.transfer": 2,
-      "npk_ralloc": 1
-    }
+    "unproven": {}
   },
   "wp08_deflate_enc": {
     "domains": [
       "interval"
     ],
-    "unproven": {
-      "npk.deflate_enc.deflate_enc_reset": 1,
-      "npk.deflate_enc.emit_best_block": 1,
-      "npk.deflate_enc.emit_huffman_tokens": 5,
-      "npk.deflate_enc.emit_stored_subblocks": 1,
-      "npk.deflate_enc.seed_dictionary": 3,
-      "npk.deflate_enc.tokenize_fast_l1": 6,
-      "npk.deflate_enc.tokenize_greedy_chain": 11,
-      "npk.huff_tables.build_canonical_codes": 2,
-      "npk.huff_tables.build_table_core": 11,
-      "npk.huff_tables.encode_leaf_entry": 2,
-      "npk.huff_tables.package_merge_lengths": 27,
-      "npk.inflate.inflate_core": 2,
-      "npk.inflate.pull_bits": 1,
-      "npk.prelude.list_push<int64>": 1,
-      "npk.prelude.list_push<uint32>": 1,
-      "npk_ralloc": 1
-    }
+    "unproven": {}
   },
   "wp09_deflate_enc": {
     "domains": [
       "interval"
     ],
-    "unproven": {
-      "npk.deflate_enc.deflate_enc_reset": 1,
-      "npk.deflate_enc.emit_best_block": 1,
-      "npk.deflate_enc.emit_huffman_tokens": 5,
-      "npk.deflate_enc.emit_stored_subblocks": 1,
-      "npk.deflate_enc.estimate_segment_bits": 1,
-      "npk.deflate_enc.find_lazy_match": 5,
-      "npk.deflate_enc.insert_hash3_range": 4,
-      "npk.deflate_enc.seed_dictionary": 3,
-      "npk.deflate_enc.tokenize_lazy_chain": 7,
-      "npk.deflate_enc.tokens_raw_span": 1,
-      "npk.huff_tables.build_canonical_codes": 2,
-      "npk.huff_tables.build_table_core": 11,
-      "npk.huff_tables.encode_leaf_entry": 2,
-      "npk.huff_tables.package_merge_lengths": 27,
-      "npk.inflate.inflate_core": 2,
-      "npk.inflate.pull_bits": 1,
-      "npk.prelude.list_push<int64>": 1,
-      "npk.prelude.list_push<uint32>": 1,
-      "npk_ralloc": 1
-    }
+    "unproven": {}
   },
   "wp10_zlib_gzip": {
     "domains": [
       "interval"
     ],
-    "unproven": {
-      "npk.adler_crc32.adler32_update": 17,
-      "npk.adler_crc32.crc32_update": 9,
-      "npk.huff_tables.build_table_core": 15,
-      "npk.huff_tables.encode_leaf_entry": 2,
-      "npk.inflate.inflate_core": 5,
-      "npk.inflate.inflate_fast_loop": 5,
-      "npk.inflate.pull_bits": 1,
-      "npk.inflate.try_decode_sym": 2,
-      "npk.prelude.list_push<uint32>": 1,
-      "npk.ring_window.transfer": 2,
-      "npk_ralloc": 1
-    }
+    "unproven": {}
   },
   "wp11_lzw": {
     "domains": [
       "interval"
     ],
-    "unproven": {
-      "npk.lzw_codec.emit_lzw_string": 5,
-      "npk.lzw_codec.init_literal_roots": 1,
-      "npk.lzw_codec.lzw_step": 6,
-      "npk.prelude.list_push<LzwEntry>": 1,
-      "npk_ralloc": 1
-    }
+    "unproven": {}
   },
   "wp13_static_dict": {
     "domains": [
@@ -123,242 +51,55 @@
     "domains": [
       "interval"
     ],
-    "unproven": {
-      "npk.brotli_prefix_ctx.apply_complex_repeat": 2,
-      "npk.brotli_prefix_ctx.brotli_build_codelen_table": 2,
-      "npk.brotli_prefix_ctx.brotli_build_prefix_table": 7,
-      "npk.brotli_prefix_ctx.brotli_build_single_symbol_table": 1,
-      "npk.brotli_prefix_ctx.brotli_ctx_map_reader_step": 1,
-      "npk.brotli_prefix_ctx.brotli_decode_symbol": 2,
-      "npk.brotli_prefix_ctx.brotli_decode_symbol_fast": 2,
-      "npk.brotli_prefix_ctx.brotli_prefix_reader_step": 1,
-      "npk.prelude.list_push<uint32>": 1,
-      "npk_ralloc": 1
-    }
+    "unproven": {}
   },
   "wp15_brotli_dec": {
     "domains": [
       "interval"
     ],
-    "unproven": {
-      "npk.brotli_dec.brotli_dec_core": 1,
-      "npk.brotli_dec.context_literals": 1,
-      "npk.brotli_dec.lookup": 2,
-      "npk.brotli_dec.run_commands": 3,
-      "npk.brotli_prefix_ctx.apply_complex_repeat": 2,
-      "npk.brotli_prefix_ctx.brotli_block_count_base": 1,
-      "npk.brotli_prefix_ctx.brotli_block_count_extra": 1,
-      "npk.brotli_prefix_ctx.brotli_build_codelen_table": 2,
-      "npk.brotli_prefix_ctx.brotli_build_prefix_table": 7,
-      "npk.brotli_prefix_ctx.brotli_build_single_symbol_table": 1,
-      "npk.brotli_prefix_ctx.brotli_ctx_map_reader_step": 2,
-      "npk.brotli_prefix_ctx.brotli_decode_symbol": 2,
-      "npk.brotli_prefix_ctx.brotli_prefix_reader_step": 1,
-      "npk.prelude.list_push<uint32>": 1,
-      "npk.static_dict.brotli_apply_transform": 9,
-      "npk.static_dict.brotli_dict_word_offset": 1,
-      "npk.static_dict.brotli_resolve_static_dict_ref": 1,
-      "npk.static_dict.ferment_at": 6,
-      "npk_ralloc": 1
-    }
+    "unproven": {}
   },
   "wp16_brotli_dec": {
     "domains": [
       "interval"
     ],
-    "unproven": {
-      "npk.brotli_dec.brotli_dec_core": 3,
-      "npk.brotli_dec.context_literals": 2,
-      "npk.brotli_dec.lookup": 2,
-      "npk.brotli_dec.plain_literals": 2,
-      "npk.brotli_dec.refill": 1,
-      "npk.brotli_dec.run_commands": 5,
-      "npk.brotli_prefix_ctx.apply_complex_repeat": 2,
-      "npk.brotli_prefix_ctx.brotli_bit_pull": 1,
-      "npk.brotli_prefix_ctx.brotli_block_count_base": 1,
-      "npk.brotli_prefix_ctx.brotli_block_count_extra": 1,
-      "npk.brotli_prefix_ctx.brotli_build_codelen_table": 2,
-      "npk.brotli_prefix_ctx.brotli_build_prefix_table": 7,
-      "npk.brotli_prefix_ctx.brotli_build_single_symbol_table": 1,
-      "npk.brotli_prefix_ctx.brotli_ctx_map_reader_step": 2,
-      "npk.brotli_prefix_ctx.brotli_decode_symbol": 2,
-      "npk.brotli_prefix_ctx.brotli_prefix_reader_step": 1,
-      "npk.prelude.list_push<uint32>": 1,
-      "npk.ring_window.contiguous_copy_match": 1,
-      "npk.ring_window.transfer": 2,
-      "npk.static_dict.brotli_apply_transform": 9,
-      "npk.static_dict.brotli_dict_word_offset": 1,
-      "npk.static_dict.brotli_resolve_static_dict_ref": 1,
-      "npk.static_dict.ferment_at": 6,
-      "npk_ralloc": 1
-    }
+    "unproven": {}
   },
   "wp18_fse_huf": {
     "domains": [
       "interval"
     ],
-    "unproven": {
-      "npk.bit_io.backward_init": 1,
-      "npk.bit_io.finish_write": 1,
-      "npk.bit_io.flush_bytes": 1,
-      "npk.bit_io.read_word": 1,
-      "npk.bit_io.write_bits": 1,
-      "npk.fse_huf.fse_build_dtable": 7,
-      "npk.fse_huf.fse_compress_huf_weights": 2,
-      "npk.fse_huf.fse_read_ncount": 1,
-      "npk.fse_huf.huf_build_code_lengths_11": 27,
-      "npk.fse_huf.huf_build_dtable_from_weights": 1,
-      "npk.fse_huf.huf_decode_4streams": 5,
-      "npk.fse_huf.huf_encode_literals": 1,
-      "npk.fse_huf.huf_finish_stream": 1,
-      "npk.fse_huf.huf_read_tree": 4,
-      "npk.fse_huf.huf_take_5": 2,
-      "npk.fse_huf.make_fse_entry": 4,
-      "npk.prelude.list_push<FseDecodeEntry>": 1,
-      "npk.prelude.list_push<uint16>": 1,
-      "npk.wp18_fse_huf.nikos_proof_harness": 1,
-      "npk_ralloc": 1
-    }
+    "unproven": {}
   },
   "wp19_zstd_dec": {
     "domains": [
       "interval"
     ],
-    "unproven": {
-      "npk.bit_io.backward_init": 1,
-      "npk.bit_io.read_word": 1,
-      "npk.fse_huf.fse_build_dtable": 7,
-      "npk.fse_huf.fse_build_rle_dtable": 1,
-      "npk.fse_huf.fse_read_ncount": 1,
-      "npk.fse_huf.huf_build_dtable_from_weights": 1,
-      "npk.fse_huf.huf_finish_stream": 2,
-      "npk.fse_huf.huf_read_tree": 4,
-      "npk.fse_huf.huf_take_5": 2,
-      "npk.fse_huf.make_fse_entry": 4,
-      "npk.fse_huf.peek_fwd_bits": 1,
-      "npk.prelude.list_push<FseDecodeEntry>": 1,
-      "npk.prelude.list_push<uint16>": 1,
-      "npk.ring_window.contiguous_copy_match": 1,
-      "npk.ring_window.transfer": 2,
-      "npk.xxhash.read_le64": 8,
-      "npk.xxhash.xxh64_update": 3,
-      "npk.zstd_dec.read_le": 1,
-      "npk.zstd_dec.run_sequences": 3,
-      "npk.zstd_dec.zstd_dec_core": 1,
-      "npk.zstd_dec.zstd_parse_sequence_count": 2,
-      "npk_ralloc": 1
-    }
+    "unproven": {}
   },
   "wp20_zstd_seq": {
     "domains": [
       "interval"
     ],
-    "unproven": {
-      "npk.bit_io.backward_init": 1,
-      "npk.bit_io.read_word": 1,
-      "npk.fse_huf.fse_build_dtable": 7,
-      "npk.fse_huf.fse_build_rle_dtable": 1,
-      "npk.fse_huf.fse_read_ncount": 1,
-      "npk.fse_huf.huf_build_dtable_from_weights": 1,
-      "npk.fse_huf.huf_decode_4streams": 6,
-      "npk.fse_huf.huf_finish_stream": 2,
-      "npk.fse_huf.huf_read_tree": 6,
-      "npk.fse_huf.huf_take_5": 2,
-      "npk.fse_huf.make_fse_entry": 4,
-      "npk.fse_huf.peek_fwd_bits": 1,
-      "npk.prelude.list_push<FseDecodeEntry>": 1,
-      "npk.prelude.list_push<uint16>": 1,
-      "npk.ring_window.contiguous_copy_match": 1,
-      "npk.ring_window.transfer": 2,
-      "npk.xxhash.read_le64": 8,
-      "npk.xxhash.xxh64_update": 3,
-      "npk.zstd_dec.begin_sequences": 1,
-      "npk.zstd_dec.decode_block": 1,
-      "npk.zstd_dec.load_seq_table": 1,
-      "npk.zstd_dec.read_le": 1,
-      "npk.zstd_dec.run_sequences": 3,
-      "npk.zstd_dec.zstd_dec_core": 1,
-      "npk.zstd_dec.zstd_parse_literals_header": 1,
-      "npk.zstd_dec.zstd_parse_sequence_count": 2,
-      "npk_ralloc": 1
-    }
+    "unproven": {}
   },
   "wp21_zstd_enc": {
     "domains": [
       "interval"
     ],
-    "unproven": {
-      "npk.bit_io.common_length": 2,
-      "npk.bit_io.finish_write": 1,
-      "npk.bit_io.flush_bytes": 1,
-      "npk.bit_io.write_bits": 1,
-      "npk.fse_huf.fse_build_ctable": 15,
-      "npk.fse_huf.fse_compress_huf_weights": 2,
-      "npk.fse_huf.fse_init_cstate": 2,
-      "npk.fse_huf.fse_normalize_counts": 1,
-      "npk.fse_huf.huf_build_code_lengths_11": 27,
-      "npk.fse_huf.huf_encode_literals": 9,
-      "npk.fse_huf.huf_encode_stream_slice": 2,
-      "npk.prelude.list_push<FseSymTransform>": 1,
-      "npk.prelude.list_push<Sequence>": 1,
-      "npk.prelude.list_push<int16>": 1,
-      "npk.prelude.list_push<uint16>": 1,
-      "npk.prelude.list_push<uint32>": 1,
-      "npk.ring_window.transfer": 2,
-      "npk.xxhash.read_le64": 8,
-      "npk.xxhash.xxh64_update": 3,
-      "npk.zstd_enc.add_sequence": 1,
-      "npk.zstd_enc.choose_table": 4,
-      "npk.zstd_enc.clear32": 1,
-      "npk.zstd_enc.clear_norm": 1,
-      "npk.zstd_enc.enter_all": 1,
-      "npk.zstd_enc.enter_row": 1,
-      "npk.zstd_enc.parse_fast": 7,
-      "npk.zstd_enc.parse_lazy": 2,
-      "npk.zstd_enc.predefined_norm": 3,
-      "npk.zstd_enc.search": 4,
-      "npk.zstd_enc.table_cost": 1,
-      "npk.zstd_enc.write_block": 1,
-      "npk.zstd_enc.write_sequence_bits": 8,
-      "npk.zstd_enc.write_sequences_section": 1,
-      "npk_buffer_new": 1,
-      "npk_ralloc": 1
-    }
+    "unproven": {}
   },
   "wp22_lz4_block": {
     "domains": [
       "interval"
     ],
-    "unproven": {
-      "npk.lz4_codec.clear_table": 1,
-      "npk.lz4_codec.table_get": 1,
-      "npk.lz4_codec.table_put": 1,
-      "npk.prelude.list_push<uint16>": 1,
-      "npk_ralloc": 1
-    }
+    "unproven": {}
   },
   "wp23_lz4_frame": {
     "domains": [
       "interval"
     ],
-    "unproven": {
-      "npk.bit_io.common_length": 2,
-      "npk.lz4_codec.clear_table": 1,
-      "npk.lz4_codec.decode_sequences": 5,
-      "npk.lz4_codec.encode_block": 6,
-      "npk.lz4_codec.frame_dec_core": 1,
-      "npk.lz4_codec.read_length": 1,
-      "npk.lz4_codec.table_get": 3,
-      "npk.lz4_codec.table_put": 3,
-      "npk.lz4_codec.write_length": 2,
-      "npk.prelude.list_push<uint16>": 1,
-      "npk.ring_window.contiguous_copy_match": 1,
-      "npk.ring_window.transfer": 2,
-      "npk.xxhash.read_le32": 4,
-      "npk.xxhash.xxh32_finalize": 1,
-      "npk.xxhash.xxh32_update": 3,
-      "npk_ralloc": 1
-    }
+    "unproven": {}
   },
   "wp24_api": {
     "domains": [

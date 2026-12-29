@@ -34,12 +34,7 @@ func:fresh_cmp_stream = CmpStream() pure never fails {
 // preset-dictionary paths without large stack allocas in the harness itself.
 pub func:nikos_proof_harness = int32() never fails {
     uint8[64]:win = [];
-    List<uint32>:tables = raw list_init::<uint32>(1572i64);
-    int64:ti = 0i64;
-    while (ti < 1572i64) decreases (1572i64 - ti) {
-        drop list_push(@tables, 0u32);
-        ti = ti + 1i64;
-    }
+    List<uint32>:tables = raw filled(1572i64, 0u32);
     buffer:lens_buf = buffer_new(318i64);
     uint8[16]:out = [];
     uint8[4]:dict = [65u8, 66u8, 67u8, 68u8];

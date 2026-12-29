@@ -32,13 +32,7 @@ func:fresh_brotli_stream = CmpStream() pure never fails {
 };
 
 func:alloc_tables = List<uint32>(int64:cap) never fails {
-    List<uint32>:lst = raw list_init::<uint32>(cap);
-    int64:i = 0i64;
-    while (i < cap) decreases (cap - i) {
-        drop list_push(@lst, 0u32);
-        i = i + 1i64;
-    }
-    pass lst;
+    pass raw filled(cap, 0u32);
 };
 
 func:read_u32_le = int64(fixed uint8[]:b, int64:off) never fails {

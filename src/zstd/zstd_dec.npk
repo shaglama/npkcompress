@@ -34,27 +34,12 @@ pub struct:ZstdDecScratch = {
 };
 
 func:new_seq_table = List<FseDecodeEntry>(int64:n) never fails {
-    List<FseDecodeEntry>:table = raw list_init::<FseDecodeEntry>(n);
-    FseDecodeEntry:zero = FseDecodeEntry{
-        new_state_base: 0u16, symbol: 0u8, nb_bits: 0u8, seq_base: 0u32, seq_extra: 0u8
-    };
-    int64:i = 0i64;
-    while (i < n) decreases (n - i) {
-        drop list_push(@table, zero);
-        i = i + 1i64;
-    }
-    pass table;
+    pass raw filled(n, FseDecodeEntry{ new_state_base: 0u16, symbol: 0u8, nb_bits: 0u8, seq_base: 0u32, seq_extra: 0u8 });
 };
 
 func:new_scratch = ZstdDecScratch(int64:block_bytes, int64:lit_bytes) never fails {
-    List<uint16>:huf = raw list_init::<uint16>(ZSTD_HUF_TABLE_SIZE);
-    int64:i = 0i64;
-    while (i < ZSTD_HUF_TABLE_SIZE) decreases (ZSTD_HUF_TABLE_SIZE - i) {
-        drop list_push(@huf, 0u16);
-        i = i + 1i64;
-    }
     pass ZstdDecScratch{
-        huf: move(huf), ll: raw new_seq_table(LL_STATES), of: raw new_seq_table(OF_STATES),
+        huf: raw filled(ZSTD_HUF_TABLE_SIZE, 0u16), ll: raw new_seq_table(LL_STATES), of: raw new_seq_table(OF_STATES),
         ml: raw new_seq_table(ML_STATES),
         block: buffer_new(block_bytes), lits: buffer_new(lit_bytes + 16i64)
     };

@@ -69,6 +69,21 @@ pub func:copy_match_16 = bool(uint8[]:data, int64:pos, int64:dist, int64:n) neve
     pass true;
 };
 
+// A list of n copies of `value`.
+pub func:filled<T: Copy> = List<T>(int64:n, T:value) never fails {
+    pass raw filled_within(n, n, value);
+};
+
+// The same with room for `room` elements, so the list never moves until it has more.
+// The rest of its block stays untouched, and untouched pages take no memory. With a
+// constant room, NIKOS knows the size of the block even where n is unknown. The loop
+// asks the list for its length, which shows NIKOS that it never outgrows the room.
+pub func:filled_within<T: Copy> = List<T>(int64:room, int64:n, T:value) never fails {
+    List<T>:l = raw list_init::<T>(room);
+    while (l.count < n) decreases (n - l.count) { drop list_push(@l, value); }
+    pass l;
+};
+
 // Internal widths are in 0..64. Never shift by the word size.
 func:low_mask = uint64(int64:n) pure never fails {
     if (n == 64i64) { pass (0u64 -% 1u64); }

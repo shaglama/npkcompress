@@ -18,7 +18,9 @@
 #
 # The passes leave out the blueprint's instcombine (section 2, rule 4). It
 # rewrites `i + 7` as `i | 7`, and NIKOS then loses the relation between i and
-# the length that the bounds check compares it with.
+# the length that the bounds check compares it with. jump-threading is there for
+# `if (a || b) { return }`: npkc keeps such a condition as a flag in memory, and
+# NIKOS would not learn that neither holds behind it.
 #
 # Limit: sroa runs before NIKOS and deletes a store past the end of a stack
 # array that nothing reads. npkc guards every index, so its output has no such
@@ -34,12 +36,14 @@ command -v "$analyzer" >/dev/null || die "ikos-analyzer not found (set IKOS_ANAL
 record_file="${NIKOS_RECORD:-$scripts/../tests/nikos_unproven.json}"
 
 usage="usage: scripts/verify_nikos.sh [--record [--domains a,b]] [program.npk | program.ll] [entry-point]"
-baseline=0 record=() domains=""
+baseline=0 record=() domains="" rewritten=""
 while [[ "${1:-}" == --* ]]; do
   case "$1" in
     # verify_seed.sh additionally needs the original Phase-0 counts for the
     # npkgui roadmap generator.
     --seed) baseline=1 ;;
+    # For tests/npkc_prepared.py: writes the program that NIKOS would analyze, to be run.
+    --rewrite) [[ -n "${2:-}" ]] || die "$usage"; rewritten="$2"; shift ;;
     --record) record=(--record) ;;
     --domains) [[ -n "${2:-}" ]] || die "$usage"; domains="${2//,/ }"; shift ;;
     *) die "$usage" ;;
@@ -59,6 +63,7 @@ name="$(basename "$ir" .ll)"
 entry="${2:-}"
 if [[ -z "$entry" ]]; then
   mapfile -t entries < <(sed -nE 's/^define .*@"?(([A-Za-z0-9_$.:]+\.)?nikos_proof_harness)"?\(.*/\1/p' "$ir")
+  [[ -z "$rewritten" || ${#entries[@]} -gt 0 ]] || entries=(main)     # the facade's CLI has none
   (( ${#entries[@]} == 1 )) || die "$name needs exactly one nikos_proof_harness or an explicit entry point"
   entry="${entries[0]}"
 fi
@@ -82,12 +87,15 @@ run_nikos() { # domain, bitcode, database, log
     || { tail -n 20 "$4" >&2; die "ikos-analyzer failed on $name ($1)"; }
 }
 
-python3 -I "$scripts/nikos_gate.py" prepare "$ir" "$work/ready.ll" "$entry"
-opt --passes='function(sroa,early-cse,simplifycfg,lower-switch),dce' "$work/ready.ll" -o "$work/ready.bc"
+python3 -I "$scripts/nikos_gate.py" prepare ${rewritten:+--run} "$ir" "$work/ready.ll" "$entry"
+opt --passes='function(sroa,early-cse,jump-threading,early-cse,simplifycfg,lower-switch),dce' "$work/ready.ll" -o "$work/ready.bc"
 "$pp" -opt=basic "$work/ready.bc" -o "$work/plain.bc"
+opt -S --passes=verify "$work/plain.bc" -o "$work/plain.ll"
+python3 -I "$scripts/nikos_gate.py" refresh "$work/plain.ll" "$work/fresh.ll"
+[[ -z "$rewritten" ]] || { cp "$work/fresh.ll" "$rewritten"; exit 0; }
 # One line number per instruction, so that a check has the same name in every run,
 # and a name per value, which nikos_gate.py needs.
-opt --passes=debugify -debugify-level=location+variables -S "$work/plain.bc" -o "$work/numbered.ll" \
+opt --passes=debugify -debugify-level=location+variables -S "$work/fresh.ll" -o "$work/numbered.ll" \
   2>"$work/debugify.log" \
   || { cat "$work/debugify.log" >&2; die "debugify failed on $name"; }
 python3 -I "$scripts/nikos_gate.py" name "$work/numbered.ll" "$work/pp.ll"
