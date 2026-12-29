@@ -1,0 +1,688 @@
+mod:npkcompress_cli;
+
+use "../api/npkcompress_api.npk".*;
+
+// Every helper returns a message, empty when all went well. Only main exits.
+
+// x86_64 Linux system calls, with paths as NUL-terminated buffers.
+fixed int64:SYS_READ       = 0i64;
+fixed int64:SYS_WRITE      = 1i64;
+fixed int64:SYS_CLOSE      = 3i64;
+fixed int64:SYS_FSTAT      = 5i64;
+fixed int64:SYS_GETDENTS64 = 217i64;
+fixed int64:SYS_OPENAT     = 257i64;
+fixed int64:SYS_NEWFSTATAT = 262i64;
+fixed int64:SYS_UNLINKAT   = 263i64;
+fixed int64:SYS_READLINKAT = 267i64;
+fixed int64:AT_FDCWD            = -100i64;
+fixed int64:AT_SYMLINK_NOFOLLOW = 256i64;
+fixed int64:OPEN_READ      = 524288i64;     // O_CLOEXEC
+fixed int64:OPEN_DIRECTORY = 589824i64;     // O_CLOEXEC | O_DIRECTORY
+fixed int64:OPEN_NEW       = 524481i64;     // O_CLOEXEC | O_WRONLY | O_CREAT | O_EXCL
+fixed int64:NEW_FILE_MODE  = 420i64;        // 0644
+fixed int64:STAT_BYTES     = 144i64;
+fixed int64:STAT_MODE_AT   = 24i64;
+fixed int64:STAT_SIZE_AT   = 48i64;
+fixed int64:MODE_FORMAT    = 61440i64;      // 0170000
+fixed int64:MODE_FILE      = 32768i64;
+fixed int64:MODE_DIRECTORY = 16384i64;
+fixed int64:MODE_SYMLINK   = 40960i64;
+
+fixed int64:CHUNK       = 262144i64;
+fixed int64:NO_CAP      = 4611686018427387904i64;
+fixed int64:MAX_ENTRIES = 1048576i64;
+fixed int64:BENCH_RUNS  = 5i64;
+
+func:lesser = int64(int64:a, int64:b) pure never fails {
+    pass (is (a < b) : a : b);
+};
+
+func:read_le = int64(fixed uint8[]:b, int64:at, int64:n) never fails {
+    int64:v = 0i64;
+    int64:i = n;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        v = (v << 8i64) | (b[at + i] => int64);
+    }
+    pass v;
+};
+
+// --- Files -----------------------------------------------------------------
+
+func:c_path = buffer(fixed uint8[]:name) never fails {
+    buffer:p = buffer_new(name.len + 1i64);
+    int64:i = 0i64;
+    while (i < name.len) decreases (name.len - i) {
+        p[i] = name[i];
+        i = i + 1i64;
+    }
+    pass p;
+};
+
+func:open_file = int64(uint8[]:path, int64:flags) never fails {
+    Result<int64>:r = sys(SYS_OPENAT, AT_FDCWD, path.ptr, flags, NEW_FILE_MODE);
+    if (r.is_error) { pass -1i64; }
+    pass r.value;
+};
+
+func:close_file = bool(int64:file) never fails {
+    Result<int64>:r = sys(SYS_CLOSE, file);
+    pass (!r.is_error);
+};
+
+func:remove_file = NIL(uint8[]:path) never fails {
+    Result<int64>:r = sys(SYS_UNLINKAT, AT_FDCWD, path.ptr, 0i64);
+    if (r.is_error) { }
+    pass NIL;
+};
+
+// Fills `into` as far as the file goes. -1 on an error.
+func:read_full = int64(int64:file, uint8[]:into) never fails {
+    int64:have = 0i64;
+    while (have < into.len) decreases (into.len - have) {
+        uint8[]:rest = into[have...into.len];
+        Result<int64>:r = sys(SYS_READ, file, rest.ptr, rest.len);
+        if (r.is_error) { pass -1i64; }
+        if (r.value <= 0i64) { break; }
+        have = have + r.value;
+    }
+    pass have;
+};
+
+func:write_full = bool(int64:file, uint8[]:from) never fails {
+    int64:done = 0i64;
+    while (done < from.len) decreases (from.len - done) {
+        uint8[]:rest = from[done...from.len];
+        Result<int64>:r = sys(SYS_WRITE, file, rest.ptr, rest.len);
+        if (r.is_error) { pass false; }
+        if (r.value <= 0i64) { pass false; }
+        done = done + r.value;
+    }
+    pass true;
+};
+
+// The size of an open regular file, -1 for anything else.
+func:file_size = int64(int64:file) never fails {
+    buffer:stat = buffer_new(STAT_BYTES);
+    Result<int64>:r = sys(SYS_FSTAT, file, stat[0i64...STAT_BYTES].ptr);
+    if (r.is_error) { pass -1i64; }
+    if (((raw read_le(stat[0i64...STAT_BYTES], STAT_MODE_AT, 4i64)) & MODE_FORMAT) != MODE_FILE) { pass -1i64; }
+    pass (raw read_le(stat[0i64...STAT_BYTES], STAT_SIZE_AT, 8i64));
+};
+
+func:say = NIL(int64:file, string:text) never fails {
+    string:line = string_concat(text, "\n");
+    buffer:copy = raw c_path(string_bytes(line));
+    discard(raw write_full(file, copy[0i64...line.len]));
+    pass NIL;
+};
+
+// --- Streams ---------------------------------------------------------------
+
+func:error_name = string(CmpStatus:err) never fails {
+    Result<string>:name = err.to_string();
+    if (name.is_error) { pass "unknown error"; }
+    pass move(name.value);
+};
+
+func:make_limits = CompressLimits() pure never fails {
+    pass CompressLimits{ max_output_bytes: NO_CAP, max_window_bytes: 134217728i64, max_expansion_ratio: 0i64,
+                         max_members: NO_CAP, max_header_bytes: 1048576i64, max_ticks: 0i64 };
+};
+
+// Runs `data` through the stream and writes what comes out. `ended` is set
+// when the stream is complete. Bytes after its end are an error.
+func:feed = string(CompressSession->:s, StreamId:id, int64:file, fixed uint8[]:data, uint8[]:out, FlushMode:flush,
+                   bool->:ended) never fails {
+    int64:at = 0i64;
+    int64:rounds = NO_CAP;
+    while (rounds > 0i64) decreases rounds {
+        rounds = rounds - 1i64;
+        StepOutcome:r = raw cmp_step(s, id, data[at...data.len], out, flush);
+        if (r.status == StepStatus.ErrFailed) { pass (raw error_name(r.err)); }
+        at = at + r.bytes_read;
+        if (!(raw write_full(file, out[0i64...r.bytes_written]))) { pass "cannot write the output"; }
+        if (r.status == StepStatus.StreamDone) {
+            <-ended = true;
+            pass (is (at < data.len) : "data after the end of the stream" : "");
+        }
+        if ((r.status == StepStatus.NeedsMoreInput) && (at == data.len)) { pass ""; }
+    }
+    pass "the stream does not end";
+};
+
+func:transcode_open = string(CodecKind:kind, int32:level, int64:from, int64:to) never fails {
+    CompressSession:s = raw cmp_session_new(raw make_limits());
+    StreamId:id = is (level < 0i32) : (raw cmp_open_decoder(@s, kind, NO_DICT))
+                                    : (raw cmp_open_encoder(@s, kind, level, NO_DICT));
+    if (id.i == NO_STREAM.i) { pass "no streaming codec of this kind and level"; }
+    buffer:data = buffer_new(CHUNK);
+    buffer:out = buffer_new(CHUNK);
+    bool:ended = false;
+    int64:rounds = NO_CAP;
+    while (rounds > 0i64) decreases rounds {
+        rounds = rounds - 1i64;
+        int64:n = raw read_full(from, data[0i64...CHUNK]);
+        if (n < 0i64) { pass "cannot read the input"; }
+        if (ended) { pass (is (n > 0i64) : "data after the end of the stream" : ""); }
+        // Before the last chunk, a full one, the end of the file is not known yet.
+        FlushMode:flush = is (n < CHUNK) : FlushMode.Finish : FlushMode.NoFlush;
+        string:bad = raw feed(@s, id, to, data[0i64...n], out[0i64...CHUNK], flush, @ended);
+        if (bad.len > 0i64) { pass bad; }
+        if (n < CHUNK) { pass (is (ended) : "" : "the stream does not end"); }
+    }
+    pass "the input does not end";
+};
+
+// `level` is -1 to decode. The output must be a new file, and goes away again
+// after a failure.
+func:transcode = string(CodecKind:kind, int32:level, uint8[]:source, uint8[]:target) never fails {
+    int64:from = raw open_file(source, OPEN_READ);
+    if (from < 0i64) { pass "cannot open the input"; }
+    int64:to = raw open_file(target, OPEN_NEW);
+    if (to < 0i64) { pass "cannot create the output, or it exists"; }
+    string:bad = raw transcode_open(kind, level, from, to);
+    discard(raw close_file(from));
+    if (!(raw close_file(to)) && (bad.len == 0i64)) { bad = "cannot write the output"; }
+    if (bad.len > 0i64) { drop remove_file(target); }
+    pass bad;
+};
+
+// --- Archives --------------------------------------------------------------
+
+struct:Node = { buffer:name; int64:mode; };     // the name is relative to the root
+
+func:join = buffer(fixed uint8[]:root, fixed uint8[]:name) never fails {
+    if (name.len == 0i64) { pass (raw c_path(root)); }
+    buffer:p = buffer_new(root.len + name.len + 2i64);
+    int64:i = 0i64;
+    while (i < root.len) decreases (root.len - i) {
+        p[i] = root[i];
+        i = i + 1i64;
+    }
+    p[root.len] = 47u8;
+    i = 0i64;
+    while (i < name.len) decreases (name.len - i) {
+        p[root.len + 1i64 + i] = name[i];
+        i = i + 1i64;
+    }
+    pass p;
+};
+
+func:child = buffer(fixed uint8[]:parent, fixed uint8[]:name) never fails {
+    int64:start = is (parent.len == 0i64) : 0i64 : (parent.len + 1i64);
+    buffer:p = buffer_new(start + name.len);
+    int64:i = 0i64;
+    while (i < p.len) decreases (p.len - i) {
+        if (i < parent.len) {
+            p[i] = parent[i];
+        } else {
+            p[i] = is (i < start) : 47u8 : name[i - start];
+        }
+        i = i + 1i64;
+    }
+    pass p;
+};
+
+// Adds what the directory holds to `nodes`, in the order the kernel gives.
+func:list_directory = string(List<Node>->:nodes, fixed uint8[]:root, fixed uint8[]:name) never fails {
+    buffer:path = raw join(root, name);
+    int64:dir = raw open_file(path[0i64...path.len], OPEN_DIRECTORY);
+    if (dir < 0i64) { pass "cannot open a directory"; }
+    buffer:records = buffer_new(32768i64);
+    string:bad = "";
+    int64:rounds = MAX_ENTRIES;
+    while (rounds > 0i64) decreases rounds {
+        rounds = rounds - 1i64;
+        Result<int64>:r = sys(SYS_GETDENTS64, dir, records[0i64...records.len].ptr, records.len);
+        if (r.is_error) { bad = "cannot read a directory"; break; }
+        if (r.value <= 0i64) { break; }
+        // Of a record: its length at 16, two bytes, and the NUL-terminated name at 19.
+        int64:at = 0i64;
+        while (at < r.value) decreases (r.value - at) {
+            int64:size = raw read_le(records[0i64...records.len], at + 16i64, 2i64);
+            int64:n = 0i64;
+            while ((n < size) && (records[at + 19i64 + n] != 0u8)) decreases (size - n) { n = n + 1i64; }
+            bool:dots = ((n <= 2i64) && (records[at + 19i64] == 46u8)
+                         && ((n == 1i64) || (records[at + 20i64] == 46u8)));
+            if (!dots) {
+                buffer:full = raw child(name, records[(at + 19i64)...(at + 19i64 + n)]);
+                drop list_push(nodes, Node{ name: move(full), mode: 0i64 });
+            }
+            at = at + size;
+        }
+    }
+    discard(raw close_file(dir));
+    pass bad;
+};
+
+func:before = bool(fixed uint8[]:a, fixed uint8[]:b) never fails {
+    int64:n = raw lesser(a.len, b.len);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (a[i] != b[i]) { pass (a[i] < b[i]); }
+        i = i + 1i64;
+    }
+    pass (a.len < b.len);
+};
+
+// The numbers of the nodes, by the bytes of their names: a merge sort from
+// runs of one upwards.
+func:sorted = List<int64>(List<Node>->:nodes) never fails {
+    int64:n = (<-nodes).count;
+    List<int64>:order = raw list_init::<int64>(n);
+    List<int64>:next = raw list_init::<int64>(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        drop list_push(@order, i);
+        drop list_push(@next, i);
+        i = i + 1i64;
+    }
+    int64:run = 1i64;
+    while (run < n) decreases (n - run) {
+        int64:start = 0i64;
+        while (start < n) decreases (n - start) {
+            int64:mid = raw lesser(start + run, n);
+            int64:stop = raw lesser(mid + run, n);
+            int64:a = start;
+            int64:b = mid;
+            i = start;
+            while (i < stop) decreases (stop - i) {
+                bool:right = (a == mid);
+                if ((a < mid) && (b < stop)) {
+                    int64:x = order[a];
+                    int64:y = order[b];
+                    right = raw before((<-nodes)[y].name[0i64...(<-nodes)[y].name.len],
+                                       (<-nodes)[x].name[0i64...(<-nodes)[x].name.len]);
+                }
+                if (right) {
+                    next[i] = order[b];
+                    b = b + 1i64;
+                } else {
+                    next[i] = order[a];
+                    a = a + 1i64;
+                }
+                i = i + 1i64;
+            }
+            start = stop;
+        }
+        i = 0i64;
+        while (i < n) decreases (n - i) {
+            order[i] = next[i];
+            i = i + 1i64;
+        }
+        run = run * 2i64;
+    }
+    pass order;
+};
+
+// Finds every entry below the root, and its mode, without following links.
+func:walk = string(List<Node>->:nodes, fixed uint8[]:root) never fails {
+    buffer:top = buffer_new(0i64);
+    string:bad = raw list_directory(nodes, root, top[0i64...0i64]);
+    if (bad.len > 0i64) { pass bad; }
+    buffer:stat = buffer_new(STAT_BYTES);
+    int64:i = 0i64;
+    while ((i < MAX_ENTRIES) && (i < (<-nodes).count)) decreases (MAX_ENTRIES - i) {
+        buffer:name = raw c_path((<-nodes)[i].name[0i64...(<-nodes)[i].name.len]);
+        buffer:path = raw join(root, name[0i64...(name.len - 1i64)]);
+        Result<int64>:r = sys(SYS_NEWFSTATAT, AT_FDCWD, path[0i64...path.len].ptr, stat[0i64...STAT_BYTES].ptr,
+                              AT_SYMLINK_NOFOLLOW);
+        if (r.is_error) { pass "cannot inspect an entry"; }
+        int64:mode = raw read_le(stat[0i64...STAT_BYTES], STAT_MODE_AT, 4i64);
+        (<-nodes)[i].mode = mode;
+        if ((mode & MODE_FORMAT) == MODE_DIRECTORY) {
+            bad = raw list_directory(nodes, root, name[0i64...(name.len - 1i64)]);
+            if (bad.len > 0i64) { pass bad; }
+        }
+        i = i + 1i64;
+    }
+    pass (is (i < (<-nodes).count) : "too many entries" : "");
+};
+
+func:pack_entry = string(CompressSession->:s, StreamId:id, int64:to, fixed uint8[]:root, fixed uint8[]:name,
+                         int64:mode, int64:mtime, uint8[]:data, uint8[]:out) never fails {
+    int64:format = mode & MODE_FORMAT;
+    buffer:path = raw join(root, name);
+    buffer:link = buffer_new(TAR_BLOCK_BYTES);
+    int64:link_len = 0i64;
+    int64:file = -1i64;
+    TarEntry:e = TarEntry{ size: 0i64, mode: 493i64, mtime: mtime, kind: TarKind.File };     // 0755
+    buffer:stored = raw c_path(name);
+    int64:stored_len = name.len;
+    if (format == MODE_FILE) {
+        // Whoever may execute it: all may, as the plan's two normal modes have it.
+        if ((mode & 73i64) == 0i64) { e.mode = NEW_FILE_MODE; }
+        file = raw open_file(path[0i64...path.len], OPEN_READ);
+        if (file < 0i64) { pass "cannot open a file"; }
+        e.size = raw file_size(file);
+        if (e.size < 0i64) { pass "a file changed while it was read"; }
+    } else if (format == MODE_DIRECTORY) {
+        e.kind = TarKind.Directory;
+        stored[name.len] = 47u8;
+        stored_len = name.len + 1i64;
+    } else if (format == MODE_SYMLINK) {
+        e.kind = TarKind.Symlink;
+        Result<int64>:r = sys(SYS_READLINKAT, AT_FDCWD, path[0i64...path.len].ptr, link[0i64...link.len].ptr, link.len);
+        if (r.is_error) { pass "cannot read a symbolic link"; }
+        link_len = r.value;
+    } else {
+        pass "an entry is neither a file, a directory nor a symbolic link";
+    }
+
+    buffer:head = buffer_new(TAR_BLOCK_BYTES);
+    if ((raw tar_write_header(head[0i64...TAR_BLOCK_BYTES], e, stored[0i64...stored_len], link[0i64...link_len])) == 0i64) {
+        pass "an entry does not fit a ustar header";
+    }
+    bool:ended = false;
+    string:bad = raw feed(s, id, to, head[0i64...TAR_BLOCK_BYTES], out, FlushMode.NoFlush, @ended);
+    if ((bad.len > 0i64) || (file < 0i64)) { pass bad; }
+    int64:left = e.size;
+    while (left > 0i64) decreases left {
+        int64:n = raw lesser(left, data.len);
+        if ((raw read_full(file, data[0i64...n])) != n) { pass "a file changed while it was read"; }
+        bad = raw feed(s, id, to, data[0i64...n], out, FlushMode.NoFlush, @ended);
+        if (bad.len > 0i64) { pass bad; }
+        left = left - n;
+    }
+    discard(raw close_file(file));
+    int64:i = 0i64;
+    while (i < TAR_BLOCK_BYTES) decreases (TAR_BLOCK_BYTES - i) {
+        head[i] = 0u8;
+        i = i + 1i64;
+    }
+    pass (raw feed(s, id, to, head[0i64...(raw tar_pad_len(e.size))], out, FlushMode.NoFlush, @ended));
+};
+
+func:pack = string(List<Node>->:nodes, int32:level, int64:mtime, fixed uint8[]:root, int64:to) never fails {
+    CompressSession:s = raw cmp_session_new(raw make_limits());
+    StreamId:id = raw cmp_open_encoder(@s, CodecKind.Zstd, level, NO_DICT);
+    if (id.i == NO_STREAM.i) { pass "the level must be 1 to 9"; }
+    List<int64>:order = raw sorted(nodes);
+    buffer:data = buffer_new(CHUNK);
+    buffer:out = buffer_new(CHUNK);
+    int64:i = 0i64;
+    while (i < order.count) decreases (order.count - i) {
+        int64:k = order[i];
+        string:bad = raw pack_entry(@s, id, to, root, (<-nodes)[k].name[0i64...(<-nodes)[k].name.len],
+                                    (<-nodes)[k].mode, mtime, data[0i64...CHUNK], out[0i64...CHUNK]);
+        if (bad.len > 0i64) {
+            buffer:name = raw c_path((<-nodes)[k].name[0i64...(<-nodes)[k].name.len]);
+            uint8[]:text = name[0i64...(name.len - 1i64)];
+            pass string_concat(string_concat(bad, ": "), string_from_bytes(text.ptr, text.len));
+        }
+        i = i + 1i64;
+    }
+    buffer:tail = buffer_new(2i64 * TAR_BLOCK_BYTES);
+    bool:ended = false;
+    string:bad = raw feed(@s, id, to, tail[0i64...tail.len], out[0i64...CHUNK], FlushMode.Finish, @ended);
+    if ((bad.len == 0i64) && !ended) { pass "the stream does not end"; }
+    pass bad;
+};
+
+func:tar_zst = string(int32:level, int64:mtime, fixed uint8[]:root, uint8[]:target) never fails {
+    List<Node>:nodes = raw list_init::<Node>(64i64);
+    string:bad = raw walk(@nodes, root);
+    if (bad.len > 0i64) { pass bad; }
+    int64:to = raw open_file(target, OPEN_NEW);
+    if (to < 0i64) { pass "cannot create the output, or it exists"; }
+    bad = raw pack(@nodes, level, mtime, root, to);
+    if (!(raw close_file(to)) && (bad.len == 0i64)) { bad = "cannot write the output"; }
+    if (bad.len > 0i64) { drop remove_file(target); }
+    pass bad;
+};
+
+// --- Timing ----------------------------------------------------------------
+
+// One byte longer than the file, so that an empty one can be told from a failure.
+func:load = buffer(uint8[]:path) never fails {
+    int64:file = raw open_file(path, OPEN_READ);
+    if (file < 0i64) { pass buffer_new(0i64); }
+    int64:size = raw file_size(file);
+    buffer:b = buffer_new(size + 1i64);
+    bool:ok = false;
+    if (size >= 0i64) { ok = ((raw read_full(file, b[0i64...(size + 1i64)])) == size); }
+    discard(raw close_file(file));
+    if (!ok) { pass buffer_new(0i64); }
+    pass b;
+};
+
+func:report = NIL(string:what, int64:from, int64:to, int64:ns) never fails {
+    string:a = string_concat(string_concat(what, " "), int_to_string(from));
+    string:b = string_concat(string_concat(" ", int_to_string(to)), " ");
+    drop say(1i64, string_concat(string_concat(a, b), int_to_string(ns)));
+    pass NIL;
+};
+
+func:same_bytes = bool(fixed uint8[]:a, fixed uint8[]:b) never fails {
+    if (a.len != b.len) { pass false; }
+    int64:i = 0i64;
+    while (i < a.len) decreases (a.len - i) {
+        if (a[i] != b[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:bench_decode = string(CodecKind:kind, fixed uint8[]:src, int64:size) never fails {
+    CompressSession:s = raw cmp_session_new(raw make_limits());
+    buffer:dst = buffer_new(size);
+    int64:best = NO_CAP;
+    int64:i = 0i64;
+    while (i < BENCH_RUNS) decreases (BENCH_RUNS - i) {
+        int64:t = mono_now();
+        StepOutcome:r = raw cmp_decode_all(@s, kind, NO_DICT, src, dst[0i64...size]);
+        t = mono_now() - t;
+        if (r.status == StepStatus.ErrFailed) { pass (raw error_name(r.err)); }
+        if (r.bytes_written != size) { pass "the decoded size differs"; }
+        best = raw lesser(best, t);
+        i = i + 1i64;
+    }
+    drop report("decode", src.len, size, best);
+    pass "";
+};
+
+// Encodes the file in pieces of `piece` bytes, each on its own, then decodes
+// them again.
+func:bench_codec = string(CodecKind:kind, int32:level, fixed uint8[]:src, int64:piece) never fails {
+    CompressSession:s = raw cmp_session_new(raw make_limits());
+    int64:pieces = is (src.len == 0i64) : 1i64 : ((src.len + piece - 1i64) / piece);
+    int64:bound = raw cmp_encode_bound(kind, raw lesser(piece, src.len));
+    buffer:packed = buffer_new(pieces * bound);
+    buffer:back = buffer_new(src.len);
+    List<int64>:ends = raw list_init::<int64>(pieces);
+    int64:best = NO_CAP;
+    int64:at = 0i64;
+    int64:i = 0i64;
+    while (i < BENCH_RUNS) decreases (BENCH_RUNS - i) {
+        drop list_clear(@ends);
+        at = 0i64;
+        int64:k = 0i64;
+        int64:t = mono_now();
+        while (k < pieces) decreases (pieces - k) {
+            StepOutcome:r = raw cmp_encode_all(@s, kind, level, NO_DICT,
+                src[(k * piece)...(raw lesser((k + 1i64) * piece, src.len))], packed[at...(at + bound)]);
+            if (r.status == StepStatus.ErrFailed) { pass (raw error_name(r.err)); }
+            at = at + r.bytes_written;
+            drop list_push(@ends, at);
+            k = k + 1i64;
+        }
+        best = raw lesser(best, mono_now() - t);
+        i = i + 1i64;
+    }
+    drop report("encode", src.len, at, best);
+    best = NO_CAP;
+    i = 0i64;
+    while (i < BENCH_RUNS) decreases (BENCH_RUNS - i) {
+        int64:from = 0i64;
+        int64:k = 0i64;
+        int64:t = mono_now();
+        while (k < pieces) decreases (pieces - k) {
+            int64:lo = k * piece;
+            StepOutcome:r = raw cmp_decode_all(@s, kind, NO_DICT, packed[from...ends[k]],
+                                               back[lo...(raw lesser(lo + piece, src.len))]);
+            if (r.status == StepStatus.ErrFailed) { pass (raw error_name(r.err)); }
+            from = ends[k];
+            k = k + 1i64;
+        }
+        best = raw lesser(best, mono_now() - t);
+        i = i + 1i64;
+    }
+    if (!(raw same_bytes(src, back[0i64...src.len]))) { pass "the round trip changed the data"; }
+    drop report("decode", at, src.len, best);
+    pass "";
+};
+
+func:bench_checksum = string(string:name, fixed uint8[]:src) never fails {
+    int64:best = NO_CAP;
+    uint64:sum = 0u64;
+    int64:i = 0i64;
+    while (i < BENCH_RUNS) decreases (BENCH_RUNS - i) {
+        int64:t = mono_now();
+        if (string_equals(name, "crc32")) {
+            sum = (raw crc32_update(CRC32_INIT, src)) => uint64;
+        } else if (string_equals(name, "adler32")) {
+            sum = (raw adler32_update(ADLER32_INIT, src)) => uint64;
+        } else if (string_equals(name, "xxh64")) {
+            sum = raw xxh64(src, 0u64);
+        } else {
+            pass "the checksums are crc32, adler32 and xxh64";
+        }
+        best = raw lesser(best, mono_now() - t);
+        i = i + 1i64;
+    }
+    // The sum in place of an output size, as a signed number.
+    drop report(name, src.len, sum =>! int64, best);
+    pass "";
+};
+
+// --- Command line ----------------------------------------------------------
+
+
+func:usage = string() never fails {
+    pass "usage: npkcompress encode CODEC LEVEL INPUT OUTPUT\n       npkcompress decode CODEC INPUT OUTPUT\n       npkcompress tar-zst LEVEL MTIME DIRECTORY OUTPUT\n       npkcompress bench codec CODEC LEVEL INPUT [PIECE]\n       npkcompress bench decode CODEC INPUT DECODED_SIZE\n       npkcompress bench checksum NAME INPUT\ncodecs: deflate zlib gzip zstd lz4, decode only: brotli lzw-gif, bench codec only: lz4-block";
+};
+
+#[derive(Copy)]
+struct:Codec = { bool:known; CodecKind:kind; };
+
+func:codec_of = Codec(string:name) never fails {
+    if (string_equals(name, "deflate"))   { pass Codec{ known: true, kind: CodecKind.DeflateRaw }; }
+    if (string_equals(name, "zlib"))      { pass Codec{ known: true, kind: CodecKind.Zlib }; }
+    if (string_equals(name, "gzip"))      { pass Codec{ known: true, kind: CodecKind.Gzip }; }
+    if (string_equals(name, "zstd"))      { pass Codec{ known: true, kind: CodecKind.Zstd }; }
+    if (string_equals(name, "lz4"))       { pass Codec{ known: true, kind: CodecKind.Lz4Frame }; }
+    if (string_equals(name, "lz4-block")) { pass Codec{ known: true, kind: CodecKind.Lz4Block }; }
+    if (string_equals(name, "brotli"))    { pass Codec{ known: true, kind: CodecKind.Brotli }; }
+    if (string_equals(name, "lzw-gif"))   { pass Codec{ known: true, kind: CodecKind.LzwGif }; }
+    pass Codec{ known: false, kind: CodecKind.DeflateRaw };
+};
+
+// -1 unless it is a decimal number of at most 18 digits.
+func:number = int64(fixed uint8[]:text) never fails {
+    if ((text.len == 0i64) || (text.len > 18i64)) { pass -1i64; }
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < text.len) decreases (text.len - i) {
+        int64:d = (text[i] => int64) - 48i64;
+        if ((d < 0i64) || (d > 9i64)) { pass -1i64; }
+        v = v * 10i64 + d;
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+func:arg = string(cstring[]:argv, int64:i) never fails {
+    if (i >= argv.len) { pass ""; }
+    pass string_concat(string_from_bytes(argv[i].ptr, argv[i].len), "");
+};
+
+func:level_arg = int32(string:text) never fails {
+    int64:v = raw number(string_bytes(text));
+    pass (is ((v < 0i64) || (v > 99i64)) : 99i32 : (v =>! int32));
+};
+
+func:bench = string(cstring[]:argv) never fails {
+    string:what = raw arg(argv, 2i64);
+    string:name = raw arg(argv, 3i64);
+    bool:pair = string_equals(what, "codec");
+    string:file = raw arg(argv, is (pair) : 5i64 : 4i64);
+    buffer:path = raw c_path(string_bytes(file));
+    buffer:src = raw load(path[0i64...path.len]);
+    if (src.len == 0i64) { pass "cannot read the input"; }
+    int64:n = src.len - 1i64;
+    if (string_equals(what, "checksum")) { pass (raw bench_checksum(name, src[0i64...n])); }
+    Codec:c = raw codec_of(name);
+    if (!c.known) { pass (raw usage()); }
+    if (string_equals(what, "decode")) {
+        string:size = raw arg(argv, 5i64);
+        int64:out = raw number(string_bytes(size));
+        if (out < 0i64) { pass (raw usage()); }
+        pass (raw bench_decode(c.kind, src[0i64...n], out));
+    }
+    if (!pair) { pass (raw usage()); }
+    string:level = raw arg(argv, 4i64);
+    int64:piece = n + 1i64;
+    if (argv.len == 7i64) {
+        string:text = raw arg(argv, 6i64);
+        piece = raw number(string_bytes(text));
+        if (piece <= 0i64) { pass (raw usage()); }
+    }
+    pass (raw bench_codec(c.kind, raw level_arg(level), src[0i64...n], piece));
+};
+
+func:run = string(cstring[]:argv) never fails {
+    string:command = raw arg(argv, 1i64);
+    if (string_equals(command, "bench") && (argv.len >= 5i64) && (argv.len <= 7i64)) { pass (raw bench(argv)); }
+    bool:encode = string_equals(command, "encode");
+    bool:archive = string_equals(command, "tar-zst");
+    if (((encode || archive) && (argv.len != 6i64)) || (string_equals(command, "decode") && (argv.len != 5i64))) {
+        pass (raw usage());
+    }
+    if (!(encode || archive || string_equals(command, "decode"))) { pass (raw usage()); }
+    string:from = raw arg(argv, argv.len - 2i64);
+    string:to = raw arg(argv, argv.len - 1i64);
+    buffer:source = raw c_path(string_bytes(from));
+    buffer:target = raw c_path(string_bytes(to));
+    string:first = raw arg(argv, 2i64);
+    string:second = raw arg(argv, 3i64);
+    if (archive) {
+        int64:mtime = raw number(string_bytes(second));
+        if (mtime < 0i64) { pass (raw usage()); }
+        pass (raw tar_zst(raw level_arg(first), mtime, source[0i64...(source.len - 1i64)], target[0i64...target.len]));
+    }
+    Codec:c = raw codec_of(first);
+    if (!c.known) { pass (raw usage()); }
+    pass (raw transcode(c.kind, is (encode) : (raw level_arg(second)) : -1i32, source[0i64...source.len],
+                        target[0i64...target.len]));
+};
+
+func:main = int32(cstring[]:argv) {
+    string:bad = raw run(argv);
+    if (bad.len > 0i64) {
+        drop say(2i64, string_concat("npkcompress: ", bad));
+        exit 1i32;
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

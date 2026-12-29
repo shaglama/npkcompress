@@ -42,6 +42,7 @@ pub struct:InflateState = {
     sealed int64:bitavail;
     sealed RingWindow:ring;
     sealed bool:window_ready;
+    sealed bool:dict_ready;         // the ring holds the dictionary
     sealed bool:bfinal;
     sealed bool:dist_empty;
     sealed int64:hlit;
@@ -68,6 +69,7 @@ pub func:inflate_init = InflateState() pure never fails {
         bitavail: 0i64,
         ring: EMPTY_RING,
         window_ready: false,
+        dict_ready: false,
         bfinal: false,
         dist_empty: false,
         hlit: 0i64,
@@ -479,8 +481,11 @@ func:inflate_core = StepOutcome(InflateState->:st, CmpStream->:stream, CompressL
                 total_in: stream.total_in, total_out: stream.total_out
             };
         }
+        st.window_ready = true;
+    }
+    if ((!contiguous) && (!st.dict_ready)) {
         if (eff_dict.len > 0i64) {
-            rerr = raw ring_append(@st.ring, window, eff_dict);
+            CmpStatus:rerr = raw ring_append(@st.ring, window, eff_dict);
             if (rerr != CmpStatus.Ok) {
                 drop fail_inflate(st, stream, rerr);
                 pass StepOutcome{
@@ -491,7 +496,7 @@ func:inflate_core = StepOutcome(InflateState->:st, CmpStream->:stream, CompressL
             }
             stream.window_used = st.ring.window_have;
         }
-        st.window_ready = true;
+        st.dict_ready = true;
     }
 
     int64:in_pos = 0i64;

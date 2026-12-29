@@ -1,0 +1,567 @@
+mod:wp24_api;
+
+use "../src/api/npkcompress_api.npk".*;
+
+// A script is a run of records: 10 little-endian uint32 words (operation, eight
+// arguments, payload length), then the payload. Some operations answer with a
+// result: status, error, the rule that was broken (0: none), 0, two uint32 counts, the output's length
+// and the output.
+//
+//   0 session   max output (0: none), max window, ratio, members, ticks
+//   1 dict      kind; payload: the dictionary. Its number counts from 1.
+//   2 open      handle, kind, level + 1 (0: decoder), dictionary, output room; payload: the input
+//   3 steps     handle, count, input chunk, output chunk, 1 if the input ends for good
+//   4 run       handle, input chunk, output chunk, sync period, 1 if the input ends for good -> result
+//   5 reset     handle
+//   6 close     handle
+//   7 all       kind, level + 1 (0: decode), dictionary, output room (4294967295: the encode bound); payload:
+//               the input -> result
+//   9 quota     -> result with the reserved bytes
+//  10 tar       kind, mode, mtime (2 words), size (2 words), path length; payload: path, link -> result
+//  11 sniff     payload: the head -> result with the answer as status
+fixed int64:HEAD_BYTES   = 40i64;
+fixed int64:NO_CAP       = 4611686018427387904i64;
+
+func:read_u32 = int64(fixed uint8[]:b, int64:at) never fails {
+    pass ((b[at] => int64) | ((b[at + 1i64] => int64) << 8i64)
+        | ((b[at + 2i64] => int64) << 16i64) | ((b[at + 3i64] => int64) << 24i64));
+};
+
+func:word = int64(fixed uint8[]:record, int64:i) never fails {
+    pass (raw read_u32(record, i * 4i64));
+};
+
+func:lesser = int64(int64:a, int64:b) pure never fails {
+    pass (is (a < b) : a : b);
+};
+
+func:kind_of = CodecKind(int64:n) pure never fails {
+    pick (n) {
+        (0i64) { pass CodecKind.DeflateRaw; },
+        (1i64) { pass CodecKind.Zlib; },
+        (2i64) { pass CodecKind.Gzip; },
+        (3i64) { pass CodecKind.LzwGif; },
+        (4i64) { pass CodecKind.LzwTiff; },
+        (5i64) { pass CodecKind.Brotli; },
+        (6i64) { pass CodecKind.Zstd; },
+        (7i64) { pass CodecKind.Lz4Block; },
+        (*)    { pass CodecKind.Lz4Frame; }
+    }
+};
+
+func:make_limits = CompressLimits(int64:out, int64:window) pure never fails {
+    pass CompressLimits{ max_output_bytes: out, max_window_bytes: window, max_expansion_ratio: 0i64,
+                         max_members: 1000i64, max_header_bytes: 65536i64, max_ticks: 0i64 };
+};
+
+func:ended = bool(StepOutcome:r, StepStatus:status, CmpStatus:err, int64:n_in, int64:n_out) pure never fails {
+    pass ((r.status == status) && (r.err == err) && (r.total_in == n_in) && (r.total_out == n_out));
+};
+
+// --- NIKOS -------------------------------------------------------------------
+
+// The parts of WP-24 that belong to no codec. The codecs have harnesses of
+// their own. What lies between, cmp_step and the other session functions, is not
+// analyzed: a session reaches every codec at once, and 20 minutes were not enough.
+pub func:nikos_proof_harness = int32() never fails {
+    uint8[512]:block = [];
+    uint8[8]:path = [97u8, 47u8, 98u8, 47u8, 99u8, 46u8, 116u8, 120u8];
+    TarEntry:e = TarEntry{ size: 1025i64, mode: 420i64, mtime: 1000000000i64, kind: TarKind.File };
+    if ((raw tar_write_header(block[0i64...512i64], e, path[0i64...8i64], path[0i64...0i64])) != 512i64) { pass 1i32; }
+    if ((block[0i64] != 97u8) || (block[124i64] != 48u8) || (block[134i64] != 49u8) || (block[257i64] != 117u8)) { pass 2i32; }
+    if (((raw tar_pad_len(1025i64)) != 511i64) || ((raw tar_pad_len(1024i64)) != 0i64)) { pass 3i32; }
+    uint8[4]:head = [40u8, 181u8, 47u8, 253u8];
+    if ((raw cmp_sniff(head[0i64...4i64])) != CodecSniff.Zstd) { pass 4i32; }
+    if ((raw cmp_sniff(head[0i64...3i64])) != CodecSniff.Unknown) { pass 5i32; }
+    if ((raw cmp_encode_bound(CodecKind.Lz4Block, 1000i64)) != 1019i64) { pass 6i32; }
+    pass 0i32;
+};
+
+// --- Calls that a script cannot express --------------------------------------
+
+func:handle_tests = int32() never fails {
+    uint8[64]:out = [];
+    uint8[5]:src = [104u8, 101u8, 108u8, 108u8, 111u8];
+    CompressSession:s = raw cmp_session_new(raw make_limits(NO_CAP, 1048576i64));
+
+    // Handles that name no stream: refused, and nothing is touched.
+    StepOutcome:r = raw cmp_step(@s, NO_STREAM, src[0i64...5i64], out[0i64...64i64], FlushMode.Finish);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrInvalidStream, 0i64, 0i64))) { pass 10i32; }
+    drop cmp_close(@s, NO_STREAM);
+    drop cmp_reset(@s, StreamId{ i: 77i64 });
+    StreamId:a = raw cmp_open_encoder(@s, CodecKind.Zlib, 6i32, NO_DICT);
+    drop cmp_close(@s, a);
+    StreamId:b = raw cmp_open_encoder(@s, CodecKind.Gzip, 1i32, NO_DICT);
+    r = raw cmp_step(@s, a, src[0i64...5i64], out[0i64...64i64], FlushMode.Finish);
+    if ((r.err != CmpStatus.ErrInvalidStream) || (out[0i64] != 0u8) || (a.i == b.i)) { pass 11i32; }
+    drop cmp_close(@s, a);      // closed already: must not close b, which has its slot
+    r = raw cmp_step(@s, b, src[0i64...5i64], out[0i64...64i64], FlushMode.Finish);
+    if ((r.status != StepStatus.StreamDone) || (out[0i64] != 31u8)) { pass 12i32; }
+    // A finished stream stays finished.
+    r = raw cmp_step(@s, b, src[0i64...5i64], out[0i64...64i64], FlushMode.Finish);
+    if ((r.status != StepStatus.StreamDone) || (r.bytes_read != 0i64) || (r.bytes_written != 0i64)) { pass 13i32; }
+
+    // What no open call accepts.
+    if ((raw cmp_open_decoder(@s, CodecKind.Lz4Block, NO_DICT)).i != 0i64) { pass 14i32; }
+    if ((raw cmp_open_decoder(@s, CodecKind.LzwTiff, NO_DICT)).i != 0i64) { pass 15i32; }
+    if ((raw cmp_open_encoder(@s, CodecKind.Brotli, 1i32, NO_DICT)).i != 0i64) { pass 16i32; }
+    if ((raw cmp_open_encoder(@s, CodecKind.LzwGif, 0i32, NO_DICT)).i != 0i64) { pass 17i32; }
+    if ((raw cmp_open_encoder(@s, CodecKind.Lz4Block, 0i32, NO_DICT)).i != 0i64) { pass 18i32; }
+    if ((raw cmp_open_encoder(@s, CodecKind.Lz4Frame, 1i32, NO_DICT)).i != 0i64) { pass 19i32; }
+    if ((raw cmp_open_encoder(@s, CodecKind.Zstd, 0i32, NO_DICT)).i != 0i64) { pass 20i32; }
+    if ((raw cmp_open_encoder(@s, CodecKind.Zstd, 10i32, NO_DICT)).i != 0i64) { pass 21i32; }
+    if ((raw cmp_open_encoder(@s, CodecKind.Zlib, -1i32, NO_DICT)).i != 0i64) { pass 22i32; }
+    // The dictionary of another codec, and one that was never loaded.
+    DictId:d = raw cmp_dict_load(@s, CodecKind.Zlib, src[0i64...5i64]);
+    if ((d.i == 0i64) || ((raw cmp_open_decoder(@s, CodecKind.Zstd, d)).i != 0i64)) { pass 23i32; }
+    if ((raw cmp_open_decoder(@s, CodecKind.Zlib, DictId{ i: 2i64 })).i != 0i64) { pass 24i32; }
+    r = raw cmp_decode_all(@s, CodecKind.Zstd, d, src[0i64...5i64], out[0i64...64i64]);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrInvalidStream, 0i64, 0i64))) { pass 25i32; }
+    r = raw cmp_encode_all(@s, CodecKind.Zlib, 10i32, NO_DICT, src[0i64...5i64], out[0i64...64i64]);
+    if (r.err != CmpStatus.ErrInvalidStream) { pass 26i32; }
+    r = raw cmp_encode_all(@s, CodecKind.Brotli, 1i32, NO_DICT, src[0i64...5i64], out[0i64...64i64]);
+    if (r.err != CmpStatus.ErrUnsupportedCodec) { pass 27i32; }
+    r = raw cmp_decode_all(@s, CodecKind.LzwTiff, NO_DICT, src[0i64...5i64], out[0i64...64i64]);
+    if (r.err != CmpStatus.ErrUnsupportedCodec) { pass 28i32; }
+
+    // Invalid limits: no stream, no dictionary, no one-shot call.
+    CompressLimits:lim = raw make_limits(1i64, 1i64);
+    lim.max_members = 0i64;
+    CompressSession:bad = raw cmp_session_new(lim);
+    if ((raw cmp_open_decoder(@bad, CodecKind.Zlib, NO_DICT)).i != 0i64) { pass 29i32; }
+    if ((raw cmp_dict_load(@bad, CodecKind.Zlib, src[0i64...1i64])).i != 0i64) { pass 30i32; }
+    r = raw cmp_encode_all(@bad, CodecKind.Zlib, 1i32, NO_DICT, src[0i64...5i64], out[0i64...64i64]);
+    if (r.err != CmpStatus.ErrInvalidStream) { pass 31i32; }
+
+    // The stream table holds 64, of any kinds.
+    CompressSession:full = raw cmp_session_new(raw make_limits(NO_CAP, 0i64));
+    int64:i = 0i64;
+    while (i < 64i64) decreases (64i64 - i) {
+        CodecKind:kind = is ((i & 1i64) == 0i64) : CodecKind.LzwGif : CodecKind.Lz4Frame;
+        if ((raw cmp_open_decoder(@full, kind, NO_DICT)).i == 0i64) { pass 32i32; }
+        i = i + 1i64;
+    }
+    if ((raw cmp_open_decoder(@full, CodecKind.LzwGif, NO_DICT)).i != 0i64) { pass 33i32; }
+    pass 0i32;
+};
+
+func:quota_tests = int32() never fails {
+    uint8[64]:out = [];
+    uint8[8]:src = [120u8, 156u8, 3u8, 0u8, 0u8, 0u8, 0u8, 1u8];        // zlib, empty
+    CompressLimits:lim = raw make_limits(NO_CAP, 32768i64 + 100i64);
+    CompressSession:s = raw cmp_session_new(lim);
+    StreamId:a = raw cmp_open_decoder(@s, CodecKind.Zlib, NO_DICT);
+    StreamId:b = raw cmp_open_decoder(@s, CodecKind.Zlib, NO_DICT);
+    if (s.store.reserved_bytes != 0i64) { pass 40i32; }
+    StepOutcome:r = raw cmp_step(@s, a, src[0i64...3i64], out[0i64...64i64], FlushMode.NoFlush);
+    if ((r.status != StepStatus.NeedsMoreInput) || (s.store.reserved_bytes != 32768i64)) { pass 41i32; }
+    // No room for a second window: an error of that stream only, and it stays.
+    r = raw cmp_step(@s, b, src[0i64...8i64], out[0i64...64i64], FlushMode.Finish);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrWindowLimitExceeded, 0i64, 0i64))) { pass 42i32; }
+    r = raw cmp_step(@s, a, src[3i64...8i64], out[0i64...64i64], FlushMode.Finish);
+    if (!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 8i64, 0i64))) { pass 43i32; }
+    drop cmp_close(@s, a);
+    if (s.store.reserved_bytes != 0i64) { pass 44i32; }
+    r = raw cmp_step(@s, b, src[0i64...8i64], out[0i64...64i64], FlushMode.Finish);
+    if (r.err != CmpStatus.ErrWindowLimitExceeded) { pass 45i32; }
+    drop cmp_reset(@s, b);
+    r = raw cmp_step(@s, b, src[0i64...8i64], out[0i64...64i64], FlushMode.Finish);
+    if (!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 8i64, 0i64))) { pass 46i32; }
+    // Dictionaries count too. The working memory of encoders does not.
+    if ((raw cmp_dict_load(@s, CodecKind.Zlib, out[0i64...64i64])).i == 0i64) { pass 47i32; }
+    if ((raw cmp_dict_load(@s, CodecKind.Zlib, out[0i64...64i64])).i != 0i64) { pass 48i32; }
+    StreamId:e = raw cmp_open_encoder(@s, CodecKind.Zlib, 9i32, NO_DICT);
+    r = raw cmp_step(@s, e, src[0i64...8i64], out[0i64...64i64], FlushMode.Finish);
+    if ((r.status != StepStatus.StreamDone) || (s.store.reserved_bytes != 32832i64)) { pass 49i32; }
+    // But the window of a Zstd encoder does.
+    StreamId:z = raw cmp_open_encoder(@s, CodecKind.Zstd, 1i32, NO_DICT);
+    r = raw cmp_step(@s, z, src[0i64...8i64], out[0i64...64i64], FlushMode.Finish);
+    if (r.err != CmpStatus.ErrWindowLimitExceeded) { pass 50i32; }
+
+    // Every session limit reaches the LZ4 block functions, which have none.
+    buffer:big = buffer_new(1000i64);
+    uint8[14]:lz4 = [31u8, 65u8, 1u8, 0u8, 255u8, 255u8, 10u8, 80u8, 66u8, 67u8, 68u8, 69u8, 70u8, 0u8];
+    CompressSession:wide = raw cmp_session_new(raw make_limits(NO_CAP, 0i64));
+    r = raw cmp_decode_all(@wide, CodecKind.Lz4Block, NO_DICT, lz4[0i64...13i64], big[0i64...1000i64]);
+    if (!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 13i64, 545i64))) { pass 51i32; }
+    lim.max_output_bytes = 544i64;
+    CompressSession:low = raw cmp_session_new(lim);
+    buffer:clean = buffer_new(1000i64);
+    r = raw cmp_decode_all(@low, CodecKind.Lz4Block, NO_DICT, lz4[0i64...13i64], clean[0i64...1000i64]);
+    if ((r.err != CmpStatus.ErrOutputLimitExceeded) || (clean[544i64] != 0u8)) { pass 52i32; }
+    lim.max_output_bytes = 545i64;
+    lim.max_ticks = 557i64;
+    CompressSession:busy = raw cmp_session_new(lim);
+    r = raw cmp_decode_all(@busy, CodecKind.Lz4Block, NO_DICT, lz4[0i64...13i64], big[0i64...1000i64]);
+    if (r.err != CmpStatus.ErrTickBudgetExceeded) { pass 53i32; }
+    pass 0i32;
+};
+
+func:helper_tests = int32() never fails {
+    // Lengths no buffer can have must not trap.
+    int64:k = 0i64;
+    while (k < 9i64) decreases (9i64 - k) {
+        CodecKind:kind = raw kind_of(k);
+        int64:most = raw cmp_encode_bound(kind, 9223372036854775807i64);
+        int64:none = raw cmp_encode_bound(kind, -9223372036854775807i64 - 1i64);
+        if (none != (raw cmp_encode_bound(kind, 0i64))) { pass 60i32; }
+        bool:has = ((kind != CodecKind.LzwGif) && (kind != CodecKind.LzwTiff) && (kind != CodecKind.Brotli));
+        if (has != (none > 0i64)) { pass 61i32; }
+        // An LZ4 block has a largest input, 2113929216 bytes.
+        if ((has && (kind != CodecKind.Lz4Block)) != (most > 140737488355328i64)) { pass 62i32; }
+        k = k + 1i64;
+    }
+    uint8[600]:dst = [];
+    uint8[300]:path = [];
+    int64:i = 0i64;
+    while (i < 300i64) decreases (300i64 - i) { path[i] = 97u8; i = i + 1i64; }
+    TarEntry:e = TarEntry{ size: 0i64, mode: 420i64, mtime: 0i64, kind: TarKind.File };
+    if ((raw tar_write_header(dst[0i64...511i64], e, path[0i64...3i64], path[0i64...0i64])) != 0i64) { pass 63i32; }
+    if ((raw tar_write_header(dst[0i64...600i64], e, path[0i64...101i64], path[0i64...0i64])) != 0i64) { pass 64i32; }
+    if (dst[0i64] != 0u8) { pass 65i32; }
+    // Exactly 155 + 100 bytes, and then one more on either side.
+    path[155i64] = 47u8;
+    if ((raw tar_write_header(dst[0i64...600i64], e, path[0i64...256i64], path[0i64...0i64])) != 512i64) { pass 66i32; }
+    if ((dst[99i64] != 97u8) || (dst[499i64] != 97u8) || (dst[500i64] != 0u8) || (dst[512i64] != 0u8)) { pass 67i32; }
+    if ((raw tar_write_header(dst[0i64...600i64], e, path[0i64...257i64], path[0i64...0i64])) != 0i64) { pass 68i32; }
+    path[155i64] = 97u8;
+    path[156i64] = 47u8;
+    if ((raw tar_write_header(dst[0i64...600i64], e, path[0i64...257i64], path[0i64...0i64])) != 0i64) { pass 69i32; }
+    if (((raw tar_pad_len(-1i64)) != 0i64) || ((raw tar_pad_len(9223372036854775807i64)) != 1i64)) { pass 70i32; }
+    pass 0i32;
+};
+
+// --- Scripts -------------------------------------------------------------------
+
+#[derive(Copy)]
+struct:Opened = {
+    StreamId:id;
+    bool:decodes;
+    int64:ahead;            // bytes that may be read before the total counts them
+    int64:from;             // the input is script[from...from + n]
+    int64:n;
+    int64:in_off;
+    int64:room_at;          // the output goes to room_all[room_at...room_at + room]
+    int64:room;
+    int64:out_off;
+    uint8:broken;           // the first rule of cmp_step that did not hold
+    StepOutcome:last;
+};
+
+fixed StepOutcome:NOTHING = StepOutcome{ status: StepStatus.NeedsMoreInput, err: CmpStatus.Ok,
+    bytes_read: 0i64, bytes_written: 0i64, total_in: 0i64, total_out: 0i64 };
+
+func:breaks = NIL(Opened->:h, uint8:rule) never fails {
+    if (h.broken == 0u8) { h.broken = rule; }
+    pass NIL;
+};
+
+// One step, with the checks that hold for every codec.
+func:step_once = NIL(CompressSession->:s, Opened->:h, fixed uint8[]:src, uint8[]:room_all, int64:in_chunk, int64:out_chunk,
+                     int64:goal, bool:last) never fails {
+    int64:take_in = raw lesser(goal - h.in_off, in_chunk);
+    int64:take_out = raw lesser(h.room - h.out_off, out_chunk);
+    bool:at_goal = (h.in_off + take_in == goal);
+    bool:whole = (at_goal && (goal == src.len));
+    FlushMode:flush = FlushMode.NoFlush;
+    if (whole && last) { flush = FlushMode.Finish; }
+    if (at_goal && !whole && !h.decodes) { flush = FlushMode.SyncFlush; }
+    int64:base = h.room_at + h.out_off;
+    StepOutcome:r = raw cmp_step(s, h.id, src[h.in_off...(h.in_off + take_in)], room_all[base...(base + take_out)], flush);
+    if ((r.bytes_read < 0i64) || (r.bytes_read > take_in) || (r.bytes_written < 0i64) || (r.bytes_written > take_out)) {
+        drop breaks(h, 1u8);        // more bytes than there are
+    }
+    h.in_off = h.in_off + r.bytes_read;
+    h.out_off = h.out_off + r.bytes_written;
+    if ((r.total_out != h.out_off) || (r.total_in > h.in_off) || (r.total_in < h.in_off - h.ahead)) { drop breaks(h, 2u8); }
+    if ((r.err == CmpStatus.Ok) != (r.status != StepStatus.ErrFailed)) { drop breaks(h, 3u8); }
+    if ((r.bytes_read == 0i64) && (r.bytes_written == 0i64) && (take_in > 0i64) && (take_out > 0i64)
+        && (r.status == h.last.status) && (r.status != StepStatus.ErrFailed) && (r.status != StepStatus.StreamDone)) {
+        drop breaks(h, 4u8);        // no progress
+    }
+    h.last = r;
+    pass NIL;
+};
+
+// Steps to the end of the stream, or of the input, or of the output room.
+func:run_out = NIL(CompressSession->:s, Opened->:h, fixed uint8[]:src, uint8[]:room_all, int64:in_chunk, int64:out_chunk,
+                   int64:sync, bool:last) never fails {
+    int64:goal = is (sync > 0i64) : (raw lesser(h.in_off + sync, src.len)) : src.len;
+    int64:left = (src.len + h.room) * 2i64 + 1000i64;
+    while (left > 0i64) decreases left {
+        left = left - 1i64;
+        int64:before = h.in_off;
+        drop step_once(s, h, src, room_all, in_chunk, out_chunk, goal, last);
+        StepOutcome:r = h.last;
+        if (r.status == StepStatus.ErrFailed) {
+            // The error stays, and nothing moves any more.
+            StepOutcome:again = raw cmp_step(s, h.id, src, room_all[h.room_at...(h.room_at + h.room)], FlushMode.NoFlush);
+            if ((again.status != StepStatus.ErrFailed) || (again.err != r.err) || (again.bytes_read != 0i64)
+                || (again.bytes_written != 0i64) || (again.total_out != r.total_out)) { drop breaks(h, 5u8); }
+            pass NIL;
+        }
+        if (r.status == StepStatus.StreamDone) { pass NIL; }
+        if ((r.status == StepStatus.HasMoreOutput) && (h.out_off == h.room) && (r.bytes_read == 0i64)
+            && (r.bytes_written == 0i64)) { pass NIL; }
+        if ((r.status == StepStatus.NeedsMoreInput) && (h.in_off == goal)) {
+            if (goal == src.len) {
+                if (last) { drop breaks(h, 6u8); }      // Finish never ends in NeedsMoreInput
+                pass NIL;
+            }
+            goal = raw lesser(goal + sync, src.len);
+        }
+    }
+    drop breaks(h, 7u8);            // no end
+    pass NIL;
+};
+
+// The place of an error in contracts/errors.npk.
+func:err_number = uint8(CmpStatus:err) pure never fails {
+    pick (err) {
+        (CmpStatus.Ok)                            { pass 0u8; },
+        (CmpStatus.ErrInvalidStream)              { pass 1u8; },
+        (CmpStatus.ErrInvalidFlush)               { pass 2u8; },
+        (CmpStatus.ErrUnsupportedCodec)           { pass 3u8; },
+        (CmpStatus.ErrTruncatedInput)             { pass 4u8; },
+        (CmpStatus.ErrInputLimitExceeded)         { pass 5u8; },
+        (CmpStatus.ErrOutputLimitExceeded)        { pass 6u8; },
+        (CmpStatus.ErrWindowLimitExceeded)        { pass 7u8; },
+        (CmpStatus.ErrHeaderLimitExceeded)        { pass 8u8; },
+        (CmpStatus.ErrMemberLimitExceeded)        { pass 9u8; },
+        (CmpStatus.ErrTickBudgetExceeded)         { pass 10u8; },
+        (CmpStatus.ErrCompressionBombDetected)    { pass 11u8; },
+        (CmpStatus.ErrDictionaryRequired)         { pass 12u8; },
+        (CmpStatus.ErrChecksumMismatch)           { pass 13u8; },
+        (CmpStatus.ErrContentSizeMismatch)        { pass 14u8; },
+        (CmpStatus.ErrInvalidHeader)              { pass 15u8; },
+        (CmpStatus.ErrInvalidBlockType)           { pass 16u8; },
+        (CmpStatus.ErrInvalidStoredLength)        { pass 17u8; },
+        (CmpStatus.ErrOversubscribedTree)         { pass 18u8; },
+        (CmpStatus.ErrIncompleteTree)             { pass 19u8; },
+        (CmpStatus.ErrRepeatWithNoPrevCodeLen)    { pass 20u8; },
+        (CmpStatus.ErrCodeLengthOverrun)          { pass 21u8; },
+        (CmpStatus.ErrMissingEndOfBlock)          { pass 22u8; },
+        (CmpStatus.ErrInvalidDeflateSymbol)       { pass 23u8; },
+        (CmpStatus.ErrDistanceInLiteralOnlyBlock) { pass 24u8; },
+        (CmpStatus.ErrDistanceBeforeWindowStart)  { pass 25u8; },
+        (CmpStatus.ErrLzwCodeOutOfRange)          { pass 26u8; },
+        (CmpStatus.ErrUnsupportedBrotliWindow)    { pass 27u8; },
+        (CmpStatus.ErrInvalidBrotliContextMap)    { pass 28u8; },
+        (CmpStatus.ErrInvalidBrotliTransform)     { pass 29u8; },
+        (CmpStatus.ErrCorruptedBackwardBitstream) { pass 30u8; },
+        (CmpStatus.ErrInvalidFseTable)            { pass 31u8; },
+        (CmpStatus.ErrZeroZstdRepeatOffset)       { pass 32u8; },
+        (CmpStatus.ErrBlockSizeExceeded)          { pass 33u8; },
+        (CmpStatus.ErrInvalidLz4Offset)           { pass 34u8; }
+    }
+};
+
+func:status_number = uint8(StepStatus:status) pure never fails {
+    pick (status) {
+        (StepStatus.StreamDone)     { pass 0u8; },
+        (StepStatus.ErrFailed)      { pass 1u8; },
+        (StepStatus.NeedsMoreInput) { pass 2u8; },
+        (StepStatus.HasMoreOutput)  { pass 3u8; }
+    }
+};
+
+struct:Answers = { buffer:bytes; int64:n; };
+
+func:put_u32 = NIL(Answers->:a, int64:v) never fails {
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        a.bytes[a.n] = ((v >> (i * 8i64)) & 255i64) =>! uint8;
+        a.n = a.n + 1i64;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:answer = NIL(Answers->:a, uint8:status, uint8:err, uint8:broken, int64:first, int64:second, fixed uint8[]:out) never fails {
+    a.bytes[a.n] = status;
+    a.bytes[a.n + 1i64] = err;
+    a.bytes[a.n + 2i64] = broken;
+    a.bytes[a.n + 3i64] = 0u8;
+    a.n = a.n + 4i64;
+    drop put_u32(a, first);
+    drop put_u32(a, second);
+    drop put_u32(a, out.len);
+    int64:i = 0i64;
+    int64:n = out.len;
+    while (i < n) decreases (n - i) {
+        a.bytes[a.n + i] = out[i];
+        i = i + 1i64;
+    }
+    a.n = a.n + n;
+    pass NIL;
+};
+
+func:one_shot = StepOutcome(CompressSession->:s, CodecKind:kind, int32:level, DictId:dict, fixed uint8[]:src,
+                            uint8[]:dst) never fails {
+    if (level < 0i32) { pass (raw cmp_decode_all(s, kind, dict, src, dst)); }
+    pass (raw cmp_encode_all(s, kind, level, dict, src, dst));
+};
+
+struct:World = {
+    CompressSession:s;
+    List<DictId>:dicts;
+    List<Opened>:handles;
+    int64:room_used;
+};
+
+func:script_record = NIL(World->:w, Answers->:a, fixed uint8[]:rec, fixed uint8[]:data, int64:data_at,
+                         uint8[]:room_all) never fails {
+    int64:op = raw word(rec, 0i64);
+    int64:p1 = raw word(rec, 1i64);
+    int64:p2 = raw word(rec, 2i64);
+    int64:p3 = raw word(rec, 3i64);
+    int64:p4 = raw word(rec, 4i64);
+    int64:p5 = raw word(rec, 5i64);
+    fixed uint8[1]:none = [0u8];
+    pick (op) {
+        (0i64) {
+            CompressLimits:lim = raw make_limits(is (p1 == 0i64) : NO_CAP : (p1 - 1i64), p2);
+            lim.max_expansion_ratio = p3;
+            lim.max_members = p4;
+            lim.max_ticks = p5;
+            w.s = raw cmp_session_new(lim);
+            drop list_clear(@w.dicts);
+            drop list_push(@w.dicts, NO_DICT);
+            drop list_clear(@w.handles);
+        },
+        (1i64) { drop list_push(@w.dicts, raw cmp_dict_load(@w.s, raw kind_of(p1), data)); },
+        (2i64) {
+            CodecKind:kind = raw kind_of(p2);
+            StreamId:id = is (p3 == 0i64) : (raw cmp_open_decoder(@w.s, kind, w.dicts[p4]))
+                                         : (raw cmp_open_encoder(@w.s, kind, (p3 - 1i64) =>! int32, w.dicts[p4]));
+            // These look for the magic number of another member, which has 2 or 4 bytes.
+            int64:ahead = is (p3 != 0i64) : 0i64 : (is (kind == CodecKind.Gzip) : 1i64
+                : (is ((kind == CodecKind.Lz4Frame) || (kind == CodecKind.Zstd)) : 3i64 : 0i64));
+            Opened:h = Opened{ id: id, decodes: p3 == 0i64, ahead: ahead, from: data_at, n: data.len, in_off: 0i64,
+                               room_at: w.room_used, room: p5, out_off: 0i64, broken: 0u8, last: NOTHING };
+            w.room_used = w.room_used + p5;
+            if (p1 == w.handles.count) { drop list_push(@w.handles, h); } else { w.handles[p1] = h; }
+        },
+        (3i64) {
+            Opened:h = w.handles[p1];
+            int64:i = 0i64;
+            while (i < p2) decreases (p2 - i) {
+                drop step_once(@w.s, @h, data, room_all, p3, p4, data.len, p5 == 1i64);
+                i = i + 1i64;
+            }
+            w.handles[p1] = h;
+        },
+        (4i64) {
+            Opened:h = w.handles[p1];
+            drop run_out(@w.s, @h, data, room_all, p2, p3, p4, p5 == 1i64);
+            w.handles[p1] = h;
+            drop answer(a, raw status_number(h.last.status), raw err_number(h.last.err), h.broken, h.last.total_in,
+                        h.last.total_out, room_all[h.room_at...(h.room_at + h.out_off)]);
+        },
+        (5i64) {
+            Opened:h = w.handles[p1];
+            drop cmp_reset(@w.s, h.id);
+            h.in_off = 0i64;
+            h.out_off = 0i64;
+            h.broken = 0u8;
+            h.last = NOTHING;
+            w.handles[p1] = h;
+        },
+        (6i64) { drop cmp_close(@w.s, w.handles[p1].id); },
+        (7i64) {
+            // Behind the room of the open streams.
+            int64:room = is (p4 == 4294967295i64) : (raw cmp_encode_bound(raw kind_of(p1), data.len)) : p4;
+            uint8[]:dst = room_all[w.room_used...(w.room_used + room)];
+            StepOutcome:r = raw one_shot(@w.s, raw kind_of(p1), (p2 - 1i64) =>! int32, w.dicts[p3], data, dst);
+            drop answer(a, raw status_number(r.status), raw err_number(r.err),
+                        is ((r.bytes_read == r.total_in) && (r.bytes_written == r.total_out)) : 0u8 : 8u8, r.total_in, r.total_out,
+                        dst[0i64...r.bytes_written]);
+        },
+        (9i64) { drop answer(a, 0u8, 0u8, 0u8, w.s.store.reserved_bytes, 0i64, none[0i64...0i64]); },
+        (10i64) {
+            TarKind:kind = is (p1 == 0i64) : TarKind.File : (is (p1 == 1i64) : TarKind.Directory : TarKind.Symlink);
+            TarEntry:e = TarEntry{
+                mode: p2, mtime: p3 | (p4 << 32i64), size: p5 | ((raw word(rec, 6i64)) << 32i64), kind: kind };
+            int64:cut = raw word(rec, 7i64);
+            uint8[512]:block = [];
+            int64:i = 0i64;
+            while (i < 512i64) decreases (512i64 - i) { block[i] = 170u8; i = i + 1i64; }      // a used buffer
+            int64:n = raw tar_write_header(block[0i64...512i64], e, data[0i64...cut], data[cut...data.len]);
+            drop answer(a, 0u8, 0u8, 0u8, n, raw tar_pad_len(e.size), block[0i64...n]);
+        },
+        (11i64) {
+            CodecSniff:g = raw cmp_sniff(data);
+            uint8:n = is (g == CodecSniff.Unknown) : 0u8 : (is (g == CodecSniff.Zlib) : 1u8
+                : (is (g == CodecSniff.Gzip) : 2u8 : (is (g == CodecSniff.Zstd) : 3u8 : 4u8)));
+            drop answer(a, n, 0u8, 0u8, 0i64, 0i64, none[0i64...0i64]);
+        },
+        (*) { drop answer(a, 255u8, 255u8, 0u8, 0i64, 0i64, none[0i64...0i64]); }
+    }
+    pass NIL;
+};
+
+func:run_script = bool(fixed uint8[]:script, cstring:out_path) never fails {
+    // The first word is the room for results, the second that for outputs.
+    if (script.len < 8i64) { pass false; }
+    Answers:a = Answers{ bytes: buffer_new(raw read_u32(script, 0i64)), n: 0i64 };
+    buffer:room_all = buffer_new(raw read_u32(script, 4i64));
+    World:w = World{ s: raw cmp_session_new(raw make_limits(0i64, 0i64)), dicts: raw list_init::<DictId>(4i64),
+                     handles: raw list_init::<Opened>(4i64), room_used: 0i64 };
+    int64:at = 8i64;
+    while (at < script.len) decreases (script.len - at) {
+        fixed uint8[]:rec = script[at...(at + HEAD_BYTES)];
+        int64:op = raw word(rec, 0i64);
+        int64:from = at + HEAD_BYTES;
+        int64:n = raw word(rec, 9i64);
+        // Records that go on with a handle carry no payload: the input is that of `open`.
+        if ((op == 3i64) || (op == 4i64)) {
+            Opened:h = w.handles[raw word(rec, 1i64)];
+            drop script_record(@w, @a, rec, script[h.from...(h.from + h.n)], h.from, room_all[0i64...room_all.len]);
+        } else {
+            drop script_record(@w, @a, rec, script[from...(from + n)], from, room_all[0i64...room_all.len]);
+        }
+        if (op == 0i64) { w.room_used = 0i64; }
+        at = from + n;
+    }
+    uint8[]:done = a.bytes[0i64...a.n];
+    Result<NIL>:wr = write_file(out_path, string_from_bytes(done.ptr, done.len));
+    pass (!wr.is_error);
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 1i64) {
+        int32:rc = raw nikos_proof_harness();
+        if (rc != 0i32) { exit rc; }
+        rc = raw handle_tests();
+        if (rc != 0i32) { exit rc; }
+        rc = raw quota_tests();
+        if (rc != 0i32) { exit rc; }
+        exit (raw helper_tests());
+    }
+    if (argv.len != 3i64) { exit 90i32; }
+    Result<string>:rd = read_file(argv[1i64]);
+    if (rd.is_error) { exit 89i32; }
+    if (!(raw run_script(string_bytes(rd.value), argv[2i64]))) { exit 88i32; }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

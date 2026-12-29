@@ -124,16 +124,16 @@ pub func:nikos_proof_harness = int32() never fails {
 
 func:main = int32(cstring[]:argv) {
     if (argv.len < 0i64) { exit 2i32; }
-    // Runtime smoke test of the real arena. Keep the Phase-0 proof entry
+    // Runtime smoke test of the real stream store. Keep the Phase-0 proof entry
     // independent of the allocator and its original counts reproducible.
     CompressLimits:lim = CompressLimits{ max_output_bytes: 1024i64, max_window_bytes: 32768i64,
         max_expansion_ratio: 0i64, max_members: 1i64, max_header_bytes: 32i64, max_ticks: 0i64 };
-    CompressSession:s = raw cmp_session_new(lim);
-    StreamId:id = raw cmp_open_decoder(@s, CodecKind.Zlib, NO_DICT);
+    StreamStore:s = raw store_new(lim);
+    StreamId:id = raw store_open_decoder(@s, CodecKind.Zlib, NO_DICT);
     if (id.i == NO_STREAM.i) { exit 9i32; }
-    RingId:ring = raw cmp_reserve_window(@s, id, 32768i64);
+    RingId:ring = raw store_reserve_window(@s, id, 32768i64);
     if (ring.i == NO_RING.i) { exit 10i32; }
-    drop cmp_close(@s, id);
+    drop store_close(@s, id);
     if (s.reserved_bytes != 0i64) { exit 11i32; }
     exit (raw nikos_proof_harness());
 };

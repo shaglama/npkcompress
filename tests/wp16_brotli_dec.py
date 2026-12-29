@@ -1089,28 +1089,33 @@ def add_corpus(s: Suite, seeds: list[bytes]) -> tuple[int, int]:
     return len(streams), len(synth)
 
 
+def woff2_stream(font: bytes) -> tuple[bytes, int]:
+    """The Brotli stream of a WOFF2 file, and the length its table directory declares."""
+    tables, packed = struct.unpack_from(">H", font, 12)[0], struct.unpack_from(">I", font, 20)[0]
+    at, total = 48, 0
+    for _ in range(tables):
+        flags = font[at]
+        tag = font[at + 1 : at + 5] if flags & 63 == 63 else {10: b"glyf", 11: b"loca"}.get(flags & 63)
+        at += 5 if flags & 63 == 63 else 1
+        sizes = []
+        for _ in range(1 + ((flags >> 6 != 3) if tag in (b"glyf", b"loca") else flags >> 6 != 0)):
+            n = 0
+            while True:
+                n, at = n << 7 | font[at] & 127, at + 1
+                if font[at - 1] < 128:
+                    break
+            sizes.append(n)
+        total += sizes[-1]
+    return font[at : at + packed], total
+
+
 def add_fonts(s: Suite) -> int:
     """The WOFF2 files of this machine: the use the decoder exists for."""
     seen = set()
     for root in ("/usr/share", "/opt"):
         for path in sorted(Path(root).rglob("*.woff2")):
             font = path.read_bytes()
-            tables, packed = struct.unpack_from(">H", font, 12)[0], struct.unpack_from(">I", font, 20)[0]
-            at, total = 48, 0
-            for _ in range(tables):
-                flags = font[at]
-                tag = font[at + 1 : at + 5] if flags & 63 == 63 else {10: b"glyf", 11: b"loca"}.get(flags & 63)
-                at += 5 if flags & 63 == 63 else 1
-                sizes = []
-                for _ in range(1 + ((flags >> 6 != 3) if tag in (b"glyf", b"loca") else flags >> 6 != 0)):
-                    n = 0
-                    while True:
-                        n, at = n << 7 | font[at] & 127, at + 1
-                        if font[at - 1] < 128:
-                            break
-                    sizes.append(n)
-                total += sizes[-1]
-            stream = font[at : at + packed]
+            stream, total = woff2_stream(font)
             if font[4:8] == b"ttcf" or stream in seen:
                 continue
             seen.add(stream)

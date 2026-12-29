@@ -1,0 +1,125 @@
+mod:tar_ustar;
+
+// POSIX.1-1988 ustar headers for reproducible archives. The owner is always 0:0
+// without names. Fixed times, normal modes and sorted entries are up to the caller.
+
+pub fixed int64:TAR_BLOCK_BYTES = 512i64;
+
+#[derive(Copy)]
+pub enum:TarKind = { File; Directory; Symlink; };
+
+#[derive(Copy)]
+pub struct:TarEntry = {
+    int64:size;             // of the file data that follows, 0 for the other kinds
+    int64:mode;             // permission bits
+    int64:mtime;            // seconds since 1970
+    TarKind:kind;
+};
+
+fixed int64:NAME_BYTES     = 100i64;
+fixed int64:PREFIX_BYTES   = 155i64;
+fixed int64:MODE_AT        = 100i64;
+fixed int64:UID_AT         = 108i64;
+fixed int64:GID_AT         = 116i64;
+fixed int64:SIZE_AT        = 124i64;
+fixed int64:MTIME_AT       = 136i64;
+fixed int64:CHECKSUM_AT    = 148i64;
+fixed int64:TYPE_AT        = 156i64;
+fixed int64:LINK_AT        = 157i64;
+fixed int64:MAGIC_AT       = 257i64;
+fixed int64:PREFIX_AT      = 345i64;
+fixed int64:MAX_7_DIGITS   = 2097151i64;       // 8^7 - 1
+fixed int64:MAX_11_DIGITS  = 8589934591i64;    // 8^11 - 1
+
+// A NUL would end the field for every reader.
+func:storable = bool(fixed uint8[]:text) never fails {
+    int64:i = 0i64;
+    while (i < text.len) decreases (text.len - i) {
+        if (text[i] == 0u8) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// Where the name starts: 0 if the whole path fits, otherwise after the first
+// '/' that leaves a name of 1 to 100 bytes. -1 if there is no such place.
+func:name_start = int64(fixed uint8[]:path) never fails {
+    if (path.len <= NAME_BYTES) { pass 0i64; }
+    int64:cut = path.len - NAME_BYTES - 1i64;
+    if (cut < 1i64) { cut = 1i64; }     // no empty prefix: it would lose the leading '/'
+    while ((cut <= PREFIX_BYTES) && (cut < path.len - 1i64)) decreases (path.len - cut) {
+        if (path[cut] == 47u8) { pass (cut + 1i64); }
+        cut = cut + 1i64;
+    }
+    pass -1i64;
+};
+
+// Copies text[from...to] into a field that is wide enough.
+func:put_text = NIL(uint8[]:dst, int64:at, int64:width, fixed uint8[]:text, int64:from, int64:to) never fails {
+    int64:i = 0i64;
+    while (i < width) decreases (width - i) {
+        if (from + i >= to) { break; }
+        dst[at + i] = text[from + i];
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:put_octal = NIL(uint8[]:dst, int64:at, int64:digits, int64:value) never fails {
+    int64:v = value;
+    int64:i = digits;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        dst[at + i] = (48i64 + (v & 7i64)) =>! uint8;
+        v = v >> 3i64;
+    }
+    pass NIL;
+};
+
+// Fills dst[0...512] and returns 512. Returns 0 and leaves `dst` alone if the
+// entry has no exact ustar form: a path that cannot be split into 155 + 100
+// bytes, a link target above 100 bytes, or a number outside its field.
+pub func:tar_write_header = int64(uint8[]:dst, TarEntry:e, fixed uint8[]:path, fixed uint8[]:link_target) never fails {
+    if ((dst.len < TAR_BLOCK_BYTES) || (path.len == 0i64) || (link_target.len > NAME_BYTES)) { pass 0i64; }
+    if ((e.kind == TarKind.Symlink) != (link_target.len > 0i64)) { pass 0i64; }
+    if ((e.kind != TarKind.File) && (e.size != 0i64)) { pass 0i64; }
+    if ((e.size < 0i64) || (e.size > MAX_11_DIGITS) || (e.mode < 0i64) || (e.mode > MAX_7_DIGITS)
+        || (e.mtime < 0i64) || (e.mtime > MAX_11_DIGITS)) { pass 0i64; }
+    if (!(raw storable(path)) || !(raw storable(link_target))) { pass 0i64; }
+    int64:name = raw name_start(path);
+    if (name < 0i64) { pass 0i64; }
+
+    int64:i = 0i64;
+    while (i < TAR_BLOCK_BYTES) decreases (TAR_BLOCK_BYTES - i) {
+        dst[i] = 0u8;
+        i = i + 1i64;
+    }
+    drop put_text(dst, 0i64, NAME_BYTES, path, name, path.len);
+    drop put_text(dst, PREFIX_AT, PREFIX_BYTES, path, 0i64, name - 1i64);
+    drop put_octal(dst, MODE_AT, 7i64, e.mode);
+    drop put_octal(dst, UID_AT, 7i64, 0i64);
+    drop put_octal(dst, GID_AT, 7i64, 0i64);
+    drop put_octal(dst, SIZE_AT, 11i64, e.size);
+    drop put_octal(dst, MTIME_AT, 11i64, e.mtime);
+    dst[TYPE_AT] = is (e.kind == TarKind.File) : 48u8 : (is (e.kind == TarKind.Directory) : 53u8 : 50u8);
+    drop put_text(dst, LINK_AT, NAME_BYTES, link_target, 0i64, link_target.len);
+    fixed uint8[8]:magic = [117u8, 115u8, 116u8, 97u8, 114u8, 0u8, 48u8, 48u8];     // "ustar", NUL, "00"
+    drop put_text(dst, MAGIC_AT, 8i64, magic[0i64...8i64], 0i64, 8i64);
+
+    // The checksum reads its own field as eight spaces.
+    int64:sum = 8i64 * 32i64;
+    i = 0i64;
+    while (i < TAR_BLOCK_BYTES) decreases (TAR_BLOCK_BYTES - i) {
+        sum = sum + (dst[i] => int64);
+        i = i + 1i64;
+    }
+    drop put_octal(dst, CHECKSUM_AT, 6i64, sum);
+    dst[CHECKSUM_AT + 7i64] = 32u8;
+    pass TAR_BLOCK_BYTES;
+};
+
+// The zero bytes that follow `size` bytes of file data.
+pub func:tar_pad_len = int64(int64:size) pure never fails {
+    if (size <= 0i64) { pass 0i64; }
+    pass ((TAR_BLOCK_BYTES - (size & (TAR_BLOCK_BYTES - 1i64))) & (TAR_BLOCK_BYTES - 1i64));
+};

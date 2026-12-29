@@ -82,7 +82,7 @@ npkcompress/
 │   │   ├── stream_types.npk             # PORT-CMP-01: CodecKind, FlushMode, StepStatus, StepOutcome, CompressLimits, TickBudget, GzipHeaderMeta
 │   │   └── errors.npk                   # PORT-CMP-01: CmpStatus (30+ granular RFC error codes, zero panics)
 │   ├── session/
-│   │   ├── cmp_session.npk              # Single CompressSession arena + quota accounting + pre-zeroed sliding window allocator
+│   │   ├── cmp_session.npk              # StreamStore: the half of a CompressSession that knows no codec (stream table, dictionaries, windows, quota) & the work accounting every codec calls
 │   │   ├── bit_io.npk                   # PORT-CMP-02: 64-bit LSB-first forward BitReader/BitWriter + Zstd sentinel-checked BackwardBitReader!
 │   │   └── ring_window.npk              # PORT-CMP-02: Zero-initialized RingWindow (`window_have` guard, fast RLE dist==1 / dist<16 SIMD/word copy)
 │   ├── checksum/
@@ -107,18 +107,18 @@ npkcompress/
 │   ├── lz4/
 │   │   └── lz4_codec.npk                # PORT-CMP-10: CVE-2021-3520-proof LZ4 Block (last-5-lit / 12-B tail rules) & LZ4 Frame (`0x184D2204`, `XXH32` header/block/content checksums) dec/enc
 │   ├── api/
-│   │   ├── npkcompress_api.npk          # PORT-CMP-11: Unified streaming & one-shot facade (section 3.3). The `PORT-IMG-03` and `PORT-SHAPE-03` adapters call it; they live in `npkimg` and `npktext-shape`, which this repository never imports.
+│   │   ├── npkcompress_api.npk          # PORT-CMP-11: CompressSession and the unified streaming & one-shot facade (section 3.3). The `PORT-IMG-03` and `PORT-SHAPE-03` adapters call it; they live in `npkimg` and `npktext-shape`, which this repository never imports.
 │   │   └── tar_ustar.npk                # PORT-CMP-11: POSIX ustar header writer for the reproducible `.tar.zst` release bundle (section 4.7)
 │   ├── seed/
 │   │   └── npkcompress_seed.npk            # Phase-0 executable contract & NIKOS proof harness
 │   └── bin/
-│       └── npkcompress_cli.npk          # Standalone transcode / verify / benchmark CLI (`deflate`, `zlib`, `gzip`, `lzw`, `brotli`, `zstd`, `lz4`)
+│       └── npkcompress_cli.npk          # CLI: `encode`, `decode`, `tar-zst`, `bench` (`deflate`, `zlib`, `gzip`, `zstd`, `lz4`; decode only: `brotli`, `lzw-gif`; bench only: `lz4-block`)
 └── tests/
     ├── check_npkcompress_plan.py        # Contract, port, and zero-collision track checker
     ├── differential_corpus_oracle.py    # 0-byte-diff round-trip & cross-oracle harness vs the reference zlib, google/brotli, zstd and lz4 that the CI image's Python modules (`zlib`, `brotli`, `zstandard`, `lz4`) link; it prints their versions in its report (Silesia, Canterbury, WOFF2, PngSuite)
     ├── cve_zipbomb_fuzzer.py            # Regression suite: one reproducer the script builds itself for each class of section 4 (CVE-2026-28920, CVE-2026-111497, CVE-2022-37434, CVE-2018-25032, CVE-2021-3520, RUSTSEC-2026-0344), self-built bombs for every codec & mutation fuzzing with a fixed seed
     ├── bench_throughput.py              # AT-CMP-23: times `npkcompress_cli bench` against the same reference modules on the same host and inputs
-    ├── corpora.lock                     # URL + SHA-256 of every external corpus a gate names (section 6, Inputs)
+    ├── corpora.lock                     # URL + SHA-256 of every external corpus a gate names (section 6, Inputs). Started by WP-24 with PngSuite and the fonts, completed by WP-25
     ├── data/                            # Small committed inputs (rfc7932.txt, hand-written edge vectors)
     └── wpNN_*.npk / wpNN_*.py           # Each work package's own test programs and drivers (section 5.2, Test files)
 ```
@@ -127,7 +127,7 @@ npkcompress/
 
 | Port ID | Subsystem Boundary | Owner WP | Contract Surface (`src/` Path) | Downstream Consumers |
 | :--- | :--- | :--- | :--- | :--- |
-| `PORT-CMP-01` | Core `int64` Handles, `CompressLimits`, `TickBudget`, `StepOutcome`, `CmpStatus`, `CompressSession` | `WP-01` | `src/contracts/{handles,stream_types,errors}.npk`, `src/session/cmp_session.npk` | All tracks, `npkimg`, `npktext-shape`, `npkgui` |
+| `PORT-CMP-01` | Core `int64` Handles, `CompressLimits`, `TickBudget`, `StepOutcome`, `CmpStatus`, `CmpStream`, and the `StreamStore` under `CompressSession` | `WP-01` | `src/contracts/{handles,stream_types,errors}.npk`, `src/session/cmp_session.npk` | All tracks, `npkimg`, `npktext-shape`, `npkgui` |
 | `PORT-CMP-02` | 64-Bit Forward LSB `BitIo`, Zstd Sentinel `BackwardBitReader`, and Zero-Init `RingWindow` (`window_have`) | `WP-03` | `src/session/{bit_io,ring_window}.npk` | DEFLATE, LZW, Brotli, Zstd, LZ4 |
 | `PORT-CMP-03` | Pure-Integer Checksums: `Adler-32` (`NMAX=5552`), Slice-by-8 `CRC-32` IEEE, `CRC-16`, `XXH32`, `XXH64` | `WP-05` | `src/checksum/{adler_crc32,xxhash}.npk` | `zlib`, `gzip`, `Zstd`, `LZ4`, `npkimg` (`PORT-IMG-03`), `npkvulkan` (`XXH64` over pipeline-cache blobs) |
 | `PORT-CMP-04` | Sans-I/O RFC 1951 `Inflate` Engine (`ENOUGH` `852`/`592` Kraft Tables + 64-Bit Fast Loop + Tail FSM) | `WP-07` | `src/deflate/{huff_tables,inflate}.npk` | `zlib`/`gzip`, `npkimg`, `npktext-shape` |
@@ -137,26 +137,27 @@ npkcompress/
 | `PORT-CMP-08` | **RFC 7932 `Brotli`** Streaming Decoder (`122,784`-B Dict + 121 Transforms) & Levels `0..6` Encoder | `WP-17` (the decoder, which is all the stack consumes, is complete and frozen at `WP-16`; `WP-17` is deferred) | `src/brotli/{static_dict,brotli_prefix_ctx,brotli_dec,brotli_enc}.npk` | `npktext-shape` (`WOFF2` fonts, `PORT-SHAPE-03`) |
 | `PORT-CMP-09` | **RFC 8878 `Zstandard`** Streaming Decoder (`FSE`+`HUF`, `rep1..3` `ll==0`, Dicts) & Levels `1..9` Encoder | `WP-21` | `src/zstd/{fse_huf,zstd_dec,zstd_enc}.npk` | `npkvulkan` pipeline cache (`PORT-RINT-01`), F4 release bundle (`WP-F4I-17`), `npkg` packages |
 | `PORT-CMP-10` | `LZ4` Block & Frame (`0x184D2204` + `XXH32`) Decoder & Encoder (`CVE-2021-3520` Proof) | `WP-23` (the Block functions of section 3.3 are frozen at `WP-22`) | `src/lz4/lz4_codec.npk` | `npkterm` cold scrollback, `npkvideo` `QOI+LZ4` recorder, `npktest-ui` `.npkreplay` bundles (direct, not through `npkvideo`), `npkvulkan` pipeline cache |
-| `PORT-CMP-11` | Unified Facade (the functions the `PORT-IMG-03` and `PORT-SHAPE-03` adapters call) & ustar Writer | `WP-24` | `src/api/{npkcompress_api,tar_ustar}.npk` | `npkimg`, `npktext-shape`, `npksvg`, `npkterm`, `npkvulkan`, `npkgui` (`PORT-GUI-02`), F4 release bundler, `npkg` |
+| `PORT-CMP-11` | `CompressSession`, Unified Facade (the functions the `PORT-IMG-03` and `PORT-SHAPE-03` adapters call) & ustar Writer | `WP-24` | `src/api/{npkcompress_api,tar_ustar}.npk` | `npkimg`, `npktext-shape`, `npksvg`, `npkterm`, `npkvulkan`, `npkgui` (`PORT-GUI-02`), F4 release bundler, `npkg` |
 
 ### 3.3 Frozen Signatures a Consumer Codes Against
 
 Other repositories import these by relative path from a sibling checkout (`use "../../../npkcompress/src/api/npkcompress_api.npk".*;`): the manifest's `[dependencies]` table resolves nothing yet (BUILD_REFERENCE §3, DEF-100), so all 18 repositories are checked out under one parent directory. No function here traps on untrusted bytes or returns a Nitpick error: a codec failure is `StepStatus.ErrFailed` with `outcome.err` set. Allocation failure is the language's `HeapOom` trap and is bounded by `CompressLimits`.
 
 ```nitpick
-// PORT-CMP-01. One session owns the windows and tables of its open streams. `lim` is fixed for the session's life.
+// PORT-CMP-11, src/api/npkcompress_api.npk. One session owns the windows and tables of its open streams. `lim` is fixed for the session's life.
 pub func:cmp_session_new  = CompressSession(CompressLimits:lim) never fails;
-pub func:cmp_open_decoder = StreamId(CompressSession->:s, CodecKind:kind, DictId:dict) never fails;              // NO_STREAM: stream table full or limits invalid
-pub func:cmp_open_encoder = StreamId(CompressSession->:s, CodecKind:kind, int32:level, DictId:dict) never fails; // level outside the codec's range: NO_STREAM
+pub func:cmp_open_decoder = StreamId(CompressSession->:s, CodecKind:kind, DictId:dict) never fails;              // NO_STREAM: stream table full (64), limits invalid, no such decoder, or a dictionary of another kind
+pub func:cmp_open_encoder = StreamId(CompressSession->:s, CodecKind:kind, int32:level, DictId:dict) never fails; // NO_STREAM also for a level outside the codec's range
 pub func:cmp_step         = StepOutcome(CompressSession->:s, StreamId:id, fixed uint8[]:src, uint8[]:dst, FlushMode:flush) never fails;
 pub func:cmp_reset        = NIL(CompressSession->:s, StreamId:id) never fails;   // same codec, same buffers, a new stream
 pub func:cmp_close        = NIL(CompressSession->:s, StreamId:id) never fails;   // returns the stream's bytes to the session quota
 pub func:cmp_dict_load    = DictId(CompressSession->:s, CodecKind:kind, fixed uint8[]:bytes) never fails;        // copies; NO_DICT when over quota
 
-// PORT-CMP-11. One-shot forms: `dst` is the whole output, so the history is `dst` itself and no window is allocated.
+// One-shot forms: `dst` is the whole output, so the history is `dst` itself and no window is allocated. Where an open call gives NO_STREAM,
+// these give ErrInvalidStream, or ErrUnsupportedCodec for a kind that has no such codec. Lz4Block has only these forms.
 pub func:cmp_decode_all   = StepOutcome(CompressSession->:s, CodecKind:kind, DictId:dict, fixed uint8[]:src, uint8[]:dst) never fails;
 pub func:cmp_encode_all   = StepOutcome(CompressSession->:s, CodecKind:kind, int32:level, DictId:dict, fixed uint8[]:src, uint8[]:dst) never fails;
-pub func:cmp_encode_bound = int64(CodecKind:kind, int64:src_len) never fails;    // a `dst` this long always suffices for cmp_encode_all
+pub func:cmp_encode_bound = int64(CodecKind:kind, int64:src_len) never fails;    // a `dst` this long always suffices for cmp_encode_all; 0: no encoder, or more than an LZ4 block holds
 pub func:cmp_sniff        = CodecSniff(fixed uint8[]:head) never fails;          // advisory: Gzip, Zstd, Lz4Frame by magic, Zlib by its header check, else Unknown
 
 // PORT-CMP-03. Each `*_update` takes the value the previous call returned, so a checksum runs over any chunking.
@@ -228,6 +229,7 @@ Rules every codec keeps behind `cmp_step`:
 - **End of input.** A decoder called with `FlushMode.Finish` is being told that `src` is the last input. If the stream is not complete when `src` is used up, the result is `ErrTruncatedInput`, never `NeedsMoreInput`. An encoder called with `Finish` writes its trailer and ends the stream; `SyncFlush` applies to encoders only.
 - **Progress.** A call consumes at least one byte, produces at least one byte, or returns a status other than the previous one. With `src` empty and `dst` full it returns `HasMoreOutput` or `NeedsMoreInput` without spinning. A caller loop that feeds input and drains output therefore ends.
 - **Errors are sticky.** After `ErrFailed`, every later call on that stream returns the same `err`, consumes nothing and produces nothing, until `cmp_reset`. No error condition is ever reported as `NeedsMoreInput` (section 4.5).
+- **Counts.** `total_in` and `total_out` are the sums of `bytes_read` and `bytes_written` since the stream was opened or reset. The one exception: a `gzip`, Zstd or LZ4 Frame decoder that looks for another member or frame may have read up to `1` byte (`gzip`) or `3` bytes that `total_in` leaves out, for good if no member follows. In a one-shot call sums and totals are equal, also when it fails.
 - **Exact end.** At `StreamDone`, `total_in` counts the bytes up to and including the last byte of the stream's trailer and nothing after it. Whole bytes that the 64-bit bit buffer had loaded ahead are handed back before returning. `npkimg` (data after the `zlib` stream inside `IDAT`), `npkforge` (the next object in a `.git` pack starts at that offset), `gzip` members and `WOFF2` all depend on this.
 - **Checksums.** Every trailer and block checksum a format defines is verified before `StreamDone` is reported: `zlib` Adler-32, `gzip` CRC-32 and `ISIZE` (and `FHCRC` when present), Zstd `XXH64` low 32 bits when `Content_Checksum_Flag` is set, LZ4 Frame header, block and content `XXH32`. A mismatch is `ErrChecksumMismatch`; the bytes already delivered stay delivered, so a caller that cannot tolerate that decodes into a scratch buffer.
 
@@ -365,7 +367,8 @@ pub struct:StepOutcome = {
 
 The F4 capstone's release bundler (`WP-F4I-17`) writes a `.tar.zst`. The Zstd half is `PORT-CMP-09`; the tar half is this file, because without it every archive consumer would write its own header code. It is a writer only. Nothing in the stack reads tar, and the gate checks the output with the system `tar` and Python `tarfile`.
 
-- `tar_write_header` fills one `512`-byte POSIX.1-1988 `ustar` header in `dst`: `name` (100) and `prefix` (155) split at a `/` (a path that cannot be split to fit returns `0`; the bundler's paths are short and it treats `0` as a build error), octal `mode`, `size` and `mtime` fields, `typeflag` (`0` regular file, `5` directory, `2` symbolic link with `linkname`), `magic` `ustar\0`, `version` `00`, and the header checksum (the sum of the 512 bytes with the checksum field read as eight spaces, written as six octal digits, a NUL and a space). A file larger than `8 GiB - 1` does not fit the 11-digit octal size and returns `0`.
+- `TarKind` is `File`, `Directory` or `Symlink`. A directory's path ends with `/`, as the caller passes it.
+- `tar_write_header` fills one `512`-byte POSIX.1-1988 `ustar` header in `dst`: `name` (100) and `prefix` (155) split at the first `/` that leaves a name of `1` to `100` bytes (a path that cannot be split to fit returns `0`, and so does an empty one or one with a NUL; the bundler's paths are short and it treats `0` as a build error), octal `mode`, `size` and `mtime` fields, `typeflag` (`0` regular file, `5` directory, `2` symbolic link with `linkname`), `magic` `ustar\0`, `version` `00`, and the header checksum (the sum of the 512 bytes with the checksum field read as eight spaces, written as six octal digits, a NUL and a space). A file larger than `8 GiB - 1` does not fit the 11-digit octal size and returns `0`.
 - `TarEntry` carries `size`, `mode`, `mtime` and `kind`. For a reproducible archive the writer always stores `uid = gid = 0` and empty `uname` and `gname`; the caller passes one fixed `mtime` for every entry (`SOURCE_DATE_EPOCH`), a `mode` normalised to `0755` or `0644`, and entries sorted by path bytes. The writer checks none of the ordering: it is the caller's contract, and `AT-CMP-24` checks the result.
 - File data follows its header and is padded with `tar_pad_len(size)` zero bytes to a multiple of 512. The archive ends with two 512-byte zero blocks. The bundler streams header, data and padding straight into a `Zstd` encoder stream with `cmp_step`.
 
@@ -414,7 +417,7 @@ The F4 capstone's release bundler (`WP-F4I-17`) writes a `.tar.zst`. The Zstd ha
 | `WP-21` | `Stage 3 / Track E` | `TIER-H` | `src/zstd/zstd_enc.npk` | `PORT-CMP-01..03 -> PORT-CMP-09` | Tiered, deterministic RFC 8878 Zstd encoder: Raw/RLE incompressible fallback, 11-bit `HUF` literals and all four sequence table modes at every level, L1–3 single hash, L4–9 tagged rows + 8-byte hash with lazy matching. Completes and freezes `PORT-CMP-09` (`AT-CMP-17`, `AT-CMP-23`). |
 | `WP-22` | `Stage 2 / Track C` | `TIER-M` | `src/lz4/lz4_codec.npk` (Part 1: LZ4 Block) | `PORT-CMP-01, PORT-CMP-02 -> NONE` | **CVE-2021-3520**-proof contiguous-mode LZ4 Block decoder & fast encoder (`16 KiB` `Lz4HashTable`) that obeys the last-5-literal / 12-byte tail rules; freezes `lz4_block_bound`/`decode`/`encode` of section 3.3 (`AT-CMP-18`, `AT-CMP-23`). |
 | `WP-23` | `Stage 2 / Track C` | `TIER-M` | `src/lz4/lz4_codec.npk` (Part 2: LZ4 Frame) | `PORT-CMP-01..03 -> PORT-CMP-10` | LZ4 Frame (`0x184D2204`) & skippable streaming decoder/encoder with `XXH32` descriptor, block, and content checksum verification (`AT-CMP-18`, `AT-CMP-23`). |
-| `WP-24` | `Stage 4` | `TIER-M` | `src/api/npkcompress_api.npk`, `src/api/tar_ustar.npk`, `src/bin/npkcompress_cli.npk`, `README.md` | `PORT-CMP-01..10 -> PORT-CMP-11` | Streaming and one-shot facade of section 3.3 (dispatch on an explicit `CodecKind`, `cmp_sniff` as a separate helper), the reproducible ustar writer of section 4.7, and the CLI (`encode`, `decode`, `bench`, `tar-zst`) (`AT-CMP-19`, `AT-CMP-20`, `AT-CMP-24`). |
+| `WP-24` | `Stage 4` | `TIER-M` | `src/api/npkcompress_api.npk`, `src/api/tar_ustar.npk`, `src/bin/npkcompress_cli.npk`, `README.md` | `PORT-CMP-01..10 -> PORT-CMP-11` | Streaming and one-shot facade of section 3.3 (dispatch on an explicit `CodecKind`, `cmp_sniff` as a separate helper), the reproducible ustar writer of section 4.7, and the CLI (`encode`, `decode`, `bench`, `tar-zst`) (`AT-CMP-19`, `AT-CMP-20`, `AT-CMP-24`). Its NIKOS harness covers the tar writer, `cmp_sniff` and `cmp_encode_bound`. The session functions are left to `WP-25`: a harness that steps a session reaches every codec at once and did not end within 20 minutes. |
 | `WP-25` | `Stage 4` | `TIER-H` | `tests/differential_corpus_oracle.py`, `tests/cve_zipbomb_fuzzer.py`, `tests/bench_throughput.py`, `tests/corpora.lock`, `tests/data/` | `PORT-CMP-01..11 -> NONE` | Full differential sweep (`Silesia`, `Canterbury`, `PngSuite`, Google Fonts `.woff2`, `zstd` golden tests), CVE/zip-bomb fuzzer, throughput comparison, `npkc --obligations` & NIKOS `SAFE` signoff. Its scripts run every work package's own tests (see the note below) in one sweep and add the cross-codec corpora (`AT-CMP-21`, `AT-CMP-22`, `AT-CMP-23`). |
 
 **Test files.** Every work package also owns the files `tests/wpNN_*` (its own number as the prefix): the `.npk` test programs that call its code and the `.py` drivers that compare their output with the reference modules. A gate is run by the files of the work packages that list it, from the stage in which they land; nothing waits for the Stage 4 CLI. `WP-25`'s scripts call these and do not replace them.

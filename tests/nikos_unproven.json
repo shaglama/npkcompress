@@ -359,5 +359,11 @@
       "npk.xxhash.xxh32_update": 3,
       "npk_ralloc": 1
     }
+  },
+  "wp24_api": {
+    "domains": [
+      "interval"
+    ],
+    "unproven": {}
   }
 }

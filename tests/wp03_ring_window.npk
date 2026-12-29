@@ -179,11 +179,11 @@ func:edge_cases = int32() never fails {
 func:session_test = int32(int64:chunk) never fails {
     CompressLimits:lim = CompressLimits{ max_output_bytes: 4101i64, max_window_bytes: 32i64,
         max_expansion_ratio: 0i64, max_members: 1i64, max_header_bytes: 0i64, max_ticks: chunk };
-    CompressSession:s = raw cmp_session_new(lim);
-    StreamId:id = raw cmp_open_decoder(@s, CodecKind.DeflateRaw, NO_DICT);
-    int64:i = raw cmp_stream_index(@s, id);
+    StreamStore:s = raw store_new(lim);
+    StreamId:id = raw store_open_decoder(@s, CodecKind.DeflateRaw, NO_DICT);
+    int64:i = raw store_index(@s, id);
     if (i < 0i64) { pass 60i32; }
-    if ((raw cmp_reserve_window(@s, id, 32i64)).i == NO_RING.i) { pass 61i32; }
+    if ((raw store_reserve_window(@s, id, 32i64)).i == NO_RING.i) { pass 61i32; }
     RingWindow:rw = EMPTY_RING;
     CmpStatus:err = raw ring_init(@rw, s.windows[i][0i64...32i64], 0i64, 32i64);
     if (err != CmpStatus.Ok) { pass 62i32; }
@@ -210,14 +210,15 @@ func:session_test = int32(int64:chunk) never fails {
         produced = produced + n;
     }
     if ((s.streams[i].total_out != produced) || (s.streams[i].window_used != 32i64)) { pass 67i32; }
-    drop cmp_reset(@s, id);
+    if ((raw ring_reset(@rw, s.windows[i][0i64...32i64])) != CmpStatus.Ok) { pass 71i32; }
+    drop store_reset(@s, id);
     if ((s.streams[i].window_used != 0i64) || (s.reserved_bytes != 32i64)) { pass 68i32; }
     int64:k = 0i64;
     while (k < 32i64) decreases (32i64 - k) {
         if (s.windows[i][k] != 0u8) { pass 69i32; }
         k = k + 1i64;
     }
-    drop cmp_close(@s, id);
+    drop store_close(@s, id);
     if (s.reserved_bytes != 0i64) { pass 70i32; }
     pass 0i32;
 };

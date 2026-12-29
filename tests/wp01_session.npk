@@ -48,112 +48,119 @@ pub func:nikos_proof_harness = int32() never fails {
     pass 0i32;
 };
 
-func:arena_test = int32() never fails {
+func:store_test = int32() never fails {
     CompressLimits:lim = raw limits();
     lim.max_expansion_ratio = BIG;
-    CompressSession:s = raw cmp_session_new(lim);
+    StreamStore:s = raw store_new(lim);
     if (s.lim.max_expansion_ratio != 1048576i64) { pass 20i32; }
     uint8[4]:data = [7u8, 8u8, 9u8, 10u8];
-    DictId:d = raw cmp_dict_load(@s, CodecKind.Zstd, data[0i64...4i64]);
+    DictId:d = raw store_dict_load(@s, CodecKind.Zstd, data[0i64...4i64]);
     data[0i64] = 99u8;
-    if ((d.i != 1i64) || (s.dicts[0i64].data[0i64] != 7u8)) { pass 21i32; }
-    if ((raw cmp_open_decoder(@s, CodecKind.Zlib, d)).i != 0i64) { pass 22i32; }
-    if ((raw cmp_open_decoder(@s, CodecKind.Zstd, DictId{ i: BIG })).i != 0i64) { pass 23i32; }
-    StreamId:a = raw cmp_open_decoder(@s, CodecKind.Zstd, d);
-    StreamId:b = raw cmp_open_encoder(@s, CodecKind.Gzip, 9i32, NO_DICT);
+    if ((d.i != 1i64) || (s.dicts[1i64].data[0i64] != 7u8)) { pass 21i32; }
+    if ((raw store_open_decoder(@s, CodecKind.Zlib, d)).i != 0i64) { pass 22i32; }
+    if ((raw store_open_decoder(@s, CodecKind.Zstd, DictId{ i: BIG })).i != 0i64) { pass 23i32; }
+    StreamId:a = raw store_open_decoder(@s, CodecKind.Zstd, d);
+    StreamId:b = raw store_open_encoder(@s, CodecKind.Gzip, 9i32, NO_DICT);
     if ((a.i == 0i64) || (b.i == 0i64) || (a.i == b.i)) { pass 24i32; }
-    if ((raw cmp_reserve_window(@s, a, 8i64)).i == 0i64) { pass 25i32; }
-    if ((raw cmp_reserve_window(@s, b, 5i64)).i != 0i64) { pass 26i32; }
-    if ((raw cmp_reserve_window(@s, b, 4i64)).i == 0i64) { pass 27i32; }
-    if ((raw cmp_dict_load(@s, CodecKind.Zlib, data[0i64...1i64])).i != 0i64) { pass 28i32; }
+    if ((raw store_reserve_window(@s, a, 8i64)).i == 0i64) { pass 25i32; }
+    if ((raw store_reserve_window(@s, b, 5i64)).i != 0i64) { pass 26i32; }
+    if ((raw store_reserve_window(@s, b, 4i64)).i == 0i64) { pass 27i32; }
+    if ((raw store_dict_load(@s, CodecKind.Zlib, data[0i64...1i64])).i != 0i64) { pass 28i32; }
     if ((s.reserved_bytes != 16i64) || (s.windows[0i64][7i64] != 0u8)) { pass 29i32; }
 
     s.windows[0i64][0i64] = 17u8;
     s.streams[0i64].window_used = 1i64;
-    drop cmp_close(@s, b);
-    if ((raw cmp_reserve_window(@s, a, 12i64)).i != 0i64) { pass 30i32; }
-    drop cmp_reset(@s, a);
-    if ((s.windows[0i64][0i64] != 0u8) || (s.reserved_bytes != 12i64)) { pass 31i32; }
-    if ((raw cmp_reserve_window(@s, a, 12i64)).i == 0i64) { pass 32i32; }
+    drop store_close(@s, b);
+    if ((raw store_reserve_window(@s, a, 12i64)).i != 0i64) { pass 30i32; }
+    drop store_reset(@s, a);        // the window is the codec's to clear
+    if ((s.windows[0i64][0i64] != 17u8) || (s.reserved_bytes != 12i64)) { pass 31i32; }
+    if ((raw store_reserve_window(@s, a, 12i64)).i == 0i64) { pass 32i32; }
     if ((s.reserved_bytes != 16i64) || (s.streams[0i64].dict.i != d.i)) { pass 33i32; }
-    drop cmp_close(@s, a);
-    drop cmp_close(@s, a);
-    StreamId:c = raw cmp_open_decoder(@s, CodecKind.Zstd, d);
-    drop cmp_close(@s, a);
-    if ((c.i == a.i) || (s.reserved_bytes != 4i64) || ((raw cmp_stream_index(@s, c)) != 0i64)) { pass 34i32; }
-    if ((raw cmp_reserve_window(@s, a, 1i64)).i != 0i64) { pass 35i32; }
-    if ((raw cmp_stream_index(@s, StreamId{ i: -1i64 })) != -1i64) { pass 36i32; }
-    if ((raw cmp_reserve_window(@s, c, BIG)).i != 0i64) { pass 37i32; }
-    if ((raw cmp_reserve_window(@s, c, 12i64)).i == 0i64) { pass 38i32; }
+    drop store_close(@s, a);
+    drop store_close(@s, a);
+    StreamId:c = raw store_open_decoder(@s, CodecKind.Zstd, d);
+    drop store_close(@s, a);
+    if ((c.i == a.i) || (s.reserved_bytes != 4i64) || ((raw store_index(@s, c)) != 0i64)) { pass 34i32; }
+    if ((raw store_reserve_window(@s, a, 1i64)).i != 0i64) { pass 35i32; }
+    if ((raw store_index(@s, StreamId{ i: -1i64 })) != -1i64) { pass 36i32; }
+    if ((raw store_reserve_window(@s, c, BIG)).i != 0i64) { pass 37i32; }
+    if ((raw store_reserve_window(@s, c, 12i64)).i == 0i64) { pass 38i32; }
     if (s.windows[0i64][0i64] != 0u8) { pass 39i32; }
     pass 0i32;
 };
 
-func:step_test = int32() never fails {
+func:record_test = int32() never fails {
     CompressLimits:lim = raw limits();
     lim.max_output_bytes = 4i64;
-    CompressSession:s = raw cmp_session_new(lim);
-    StreamId:id = raw cmp_open_decoder(@s, CodecKind.Zlib, NO_DICT);
-    uint8[1]:src = [120u8];
-    uint8[1]:dst = [73u8];
-    StepOutcome:r = raw cmp_step(@s, id, src[0i64...0i64], dst[0i64...1i64], FlushMode.NoFlush);
-    if (r.status != StepStatus.NeedsMoreInput) { pass 40i32; }
-    r = raw cmp_step(@s, id, src[0i64...1i64], dst[0i64...0i64], FlushMode.NoFlush);
-    if (r.status != StepStatus.HasMoreOutput) { pass 41i32; }
-    r = raw cmp_step(@s, id, src[0i64...0i64], dst[0i64...1i64], FlushMode.Finish);
-    if ((r.status != StepStatus.ErrFailed) || (r.err != CmpStatus.ErrTruncatedInput)) { pass 42i32; }
-    r = raw cmp_step(@s, id, src[0i64...1i64], dst[0i64...1i64], FlushMode.NoFlush);
-    if ((r.err != CmpStatus.ErrTruncatedInput) || (r.bytes_read != 0i64) || (r.bytes_written != 0i64)) { pass 43i32; }
-    drop cmp_reset(@s, id);
-    r = raw cmp_step(@s, id, src[0i64...1i64], dst[0i64...1i64], FlushMode.SyncFlush);
-    if (r.err != CmpStatus.ErrInvalidFlush) { pass 44i32; }
-    drop cmp_reset(@s, id);
+    StreamStore:s = raw store_new(lim);
+    StreamId:id = raw store_open_decoder(@s, CodecKind.Zlib, NO_DICT);
     TickBudget:t = raw cmp_tick_budget(lim);
-    if ((raw cmp_advance(@s.streams[0i64], lim, @t, 2i64, 4i64, 0i64)) != CmpStatus.Ok) { pass 45i32; }
-    if ((raw cmp_advance(@s.streams[0i64], lim, @t, 1i64, 1i64, 0i64)) != CmpStatus.ErrOutputLimitExceeded) { pass 46i32; }
-    r = raw cmp_step(@s, id, src[0i64...1i64], dst[0i64...1i64], FlushMode.Finish);
-    if ((r.total_in != 2i64) || (r.total_out != 4i64) || (r.err != CmpStatus.ErrOutputLimitExceeded)) { pass 47i32; }
-    drop cmp_reset(@s, id);
-    r = raw cmp_step(@s, id, src[0i64...0i64], dst[0i64...1i64], FlushMode.NoFlush);
-    if ((r.err != CmpStatus.Ok) || (r.total_in != 0i64) || (r.total_out != 0i64)) { pass 48i32; }
-    drop cmp_close(@s, id);
-    r = raw cmp_step(@s, id, src[0i64...1i64], dst[0i64...1i64], FlushMode.Finish);
-    if ((r.err != CmpStatus.ErrInvalidStream) || (dst[0i64] != 73u8)) { pass 49i32; }
+    if ((raw cmp_advance(@s.streams[0i64], lim, @t, 2i64, 4i64, 0i64)) != CmpStatus.Ok) { pass 40i32; }
+    if ((raw cmp_advance(@s.streams[0i64], lim, @t, 1i64, 1i64, 0i64)) != CmpStatus.ErrOutputLimitExceeded) { pass 41i32; }
+    CmpStream:st = s.streams[0i64];
+    if ((st.total_in != 2i64) || (st.total_out != 4i64) || (st.err != CmpStatus.ErrOutputLimitExceeded)) { pass 42i32; }
+    drop store_reset(@s, id);
+    st = s.streams[0i64];
+    if ((st.total_in != 0i64) || (st.total_out != 0i64) || (st.err != CmpStatus.Ok)) { pass 43i32; }
+    if ((st.id.i != id.i) || (st.level != -1i32) || !st.active) { pass 44i32; }
+    drop store_close(@s, id);
+    drop store_reset(@s, id);
+    if (s.streams[0i64].active) { pass 45i32; }
+    pass 0i32;
+};
+
+func:lookup_test = int32() never fails {
+    CompressLimits:lim = raw limits();
+    StreamStore:s = raw store_new(lim);
+    uint8[2]:data = [1u8, 2u8];
+    DictId:d = raw store_dict_load(@s, CodecKind.Zlib, data[0i64...2i64]);
+    if ((raw store_dict_index(@s, CodecKind.Brotli, NO_DICT)) != 0i64) { pass 60i32; }
+    if ((raw store_dict_index(@s, CodecKind.Zlib, d)) != 1i64) { pass 61i32; }
+    if ((raw store_dict_index(@s, CodecKind.Zstd, d)) != -1i64) { pass 62i32; }
+    if ((raw store_dict_index(@s, CodecKind.Zlib, DictId{ i: 2i64 })) != -1i64) { pass 63i32; }
+    if ((raw store_dict_index(@s, CodecKind.Zlib, DictId{ i: -1i64 })) != -1i64) { pass 64i32; }
+    if ((raw store_dict_load(@s, CodecKind.Gzip, data[0i64...2i64])).i != 0i64) { pass 65i32; }
+    lim.max_ticks = -1i64;
+    StreamStore:bad = raw store_new(lim);
+    if ((raw store_dict_index(@bad, CodecKind.Zlib, NO_DICT)) != -1i64) { pass 66i32; }
+    if (raw level_ok(CodecKind.LzwGif, 0i32)) { pass 67i32; }
+    if (!(raw level_ok(CodecKind.Lz4Block, 0i32)) || (raw level_ok(CodecKind.Lz4Block, 1i32))) { pass 68i32; }
+    if ((raw store_open_encoder(@s, CodecKind.Lz4Block, 0i32, NO_DICT)).i != 0i64) { pass 69i32; }
     pass 0i32;
 };
 
 func:capacity_test = int32() never fails {
     CompressLimits:lim = raw limits();
     lim.max_members = 0i64;
-    CompressSession:invalid = raw cmp_session_new(lim);
-    if ((raw cmp_open_decoder(@invalid, CodecKind.Zstd, NO_DICT)).i != 0i64) { pass 50i32; }
-    CompressSession:s = raw cmp_session_new(raw limits());
-    if ((raw cmp_open_encoder(@s, CodecKind.Zstd, 0i32, NO_DICT)).i != 0i64) { pass 51i32; }
-    if ((raw cmp_open_encoder(@s, CodecKind.Zlib, 10i32, NO_DICT)).i != 0i64) { pass 52i32; }
-    if ((raw cmp_open_encoder(@s, CodecKind.Brotli, 1i32, NO_DICT)).i != 0i64) { pass 53i32; }
-    if ((raw cmp_open_encoder(@s, CodecKind.LzwGif, 0i32, NO_DICT)).i != 0i64) { pass 54i32; }
+    StreamStore:invalid = raw store_new(lim);
+    if ((raw store_open_decoder(@invalid, CodecKind.Zstd, NO_DICT)).i != 0i64) { pass 50i32; }
+    StreamStore:s = raw store_new(raw limits());
+    if ((raw store_open_encoder(@s, CodecKind.Zstd, 0i32, NO_DICT)).i != 0i64) { pass 51i32; }
+    if ((raw store_open_encoder(@s, CodecKind.Zlib, 10i32, NO_DICT)).i != 0i64) { pass 52i32; }
+    if ((raw store_open_encoder(@s, CodecKind.Brotli, 1i32, NO_DICT)).i != 0i64) { pass 53i32; }
+    if ((raw store_open_encoder(@s, CodecKind.LzwGif, 0i32, NO_DICT)).i != 0i64) { pass 54i32; }
     int64:i = 0i64;
     while (i < CMP_MAX_STREAMS) decreases (CMP_MAX_STREAMS - i) {
-        StreamId:id = raw cmp_open_encoder(@s, CodecKind.DeflateRaw, 0i32, NO_DICT);
-        if ((raw cmp_stream_index(@s, id)) != i) { pass 55i32; }
+        StreamId:id = raw store_open_encoder(@s, CodecKind.DeflateRaw, 0i32, NO_DICT);
+        if ((raw store_index(@s, id)) != i) { pass 55i32; }
         i = i + 1i64;
     }
-    if ((raw cmp_open_decoder(@s, CodecKind.Zlib, NO_DICT)).i != 0i64) { pass 56i32; }
+    if ((raw store_open_decoder(@s, CodecKind.Zlib, NO_DICT)).i != 0i64) { pass 56i32; }
     StreamId:last = s.streams[CMP_MAX_STREAMS - 1i64].id;
-    drop cmp_close(@s, last);
-    StreamId:reused = raw cmp_open_decoder(@s, CodecKind.Zlib, NO_DICT);
-    if ((reused.i == last.i) || ((raw cmp_stream_index(@s, reused)) != CMP_MAX_STREAMS - 1i64)) { pass 57i32; }
+    drop store_close(@s, last);
+    StreamId:reused = raw store_open_decoder(@s, CodecKind.Zlib, NO_DICT);
+    if ((reused.i == last.i) || ((raw store_index(@s, reused)) != CMP_MAX_STREAMS - 1i64)) { pass 57i32; }
     lim = raw limits();
     lim.max_window_bytes = CMP_MAX_DICTS + 1i64;
-    CompressSession:ds = raw cmp_session_new(lim);
+    StreamStore:ds = raw store_new(lim);
     uint8[1]:one = [42u8];
     i = 0i64;
     while (i < CMP_MAX_DICTS) decreases (CMP_MAX_DICTS - i) {
-        DictId:d = raw cmp_dict_load(@ds, CodecKind.Zlib, one[0i64...1i64]);
+        DictId:d = raw store_dict_load(@ds, CodecKind.Zlib, one[0i64...1i64]);
         if (d.i != i + 1i64) { pass 58i32; }
         i = i + 1i64;
     }
-    if ((raw cmp_dict_load(@ds, CodecKind.Zlib, one[0i64...1i64])).i != 0i64) { pass 59i32; }
+    if ((raw store_dict_load(@ds, CodecKind.Zlib, one[0i64...1i64])).i != 0i64) { pass 59i32; }
     pass 0i32;
 };
 
@@ -161,9 +168,11 @@ func:main = int32(cstring[]:argv) {
     if (argv.len < 0i64) { exit 90i32; }
     int32:rc = raw nikos_proof_harness();
     if (rc != 0i32) { exit rc; }
-    rc = raw arena_test();
+    rc = raw store_test();
     if (rc != 0i32) { exit rc; }
-    rc = raw step_test();
+    rc = raw record_test();
+    if (rc != 0i32) { exit rc; }
+    rc = raw lookup_test();
     if (rc != 0i32) { exit rc; }
     exit (raw capacity_test());
 };

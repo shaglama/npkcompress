@@ -2,7 +2,7 @@ mod:errors;
 
 // The first error stays on the stream until reset. Ok accompanies all three
 // non-error StepStatus values, including requests for more input or space.
-#[derive(Copy)]
+#[derive(Copy, ToString)]
 pub enum:CmpStatus = {
     Ok;
     ErrInvalidStream;

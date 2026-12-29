@@ -395,7 +395,7 @@ pub func:zlib_decode_all = StepOutcome(CompressLimits:lim, fixed uint8[]:src,
         pass StepOutcome{
             status: StepStatus.ErrFailed, err: ferr,
             bytes_read: trl_off + 4i64, bytes_written: inf.total_out,
-            total_in: stream.total_in, total_out: stream.total_out
+            total_in: trl_off + 4i64, total_out: inf.total_out
         };
     }
 
@@ -1406,7 +1406,7 @@ pub func:gzip_decode_all = StepOutcome(CompressLimits:lim, fixed uint8[]:src,
             pass StepOutcome{
                 status: StepStatus.ErrFailed, err: ha_err,
                 bytes_read: cursor, bytes_written: out_cur,
-                total_in: stream.total_in, total_out: out_cur
+                total_in: cursor, total_out: out_cur
             };
         }
 
@@ -1449,7 +1449,7 @@ pub func:gzip_decode_all = StepOutcome(CompressLimits:lim, fixed uint8[]:src,
             pass StepOutcome{
                 status: StepStatus.ErrFailed, err: ba_err,
                 bytes_read: trl_off + 8i64, bytes_written: out_cur + inf.total_out,
-                total_in: stream.total_in, total_out: stream.total_out
+                total_in: trl_off + 8i64, total_out: out_cur + inf.total_out
             };
         }
 

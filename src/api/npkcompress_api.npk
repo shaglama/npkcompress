@@ -1,0 +1,550 @@
+mod:npkcompress_api;
+
+// The file other repositories import. One CompressSession runs any number of
+// streams of any codec behind one step function, or whole buffers at a time.
+// Everything that section 3.3 of the blueprint lists can be had from here.
+pub use "../contracts/handles.npk".*;
+pub use "../contracts/stream_types.npk".*;
+pub use "../checksum/adler_crc32.npk".{ADLER32_INIT, CRC32_INIT, adler32_update, crc32_update};
+pub use "../checksum/xxhash.npk".{Xxh64State, xxh32, xxh64, xxh64_init, xxh64_update, xxh64_digest};
+pub use "../session/cmp_session.npk".{CmpStream, cmp_tick_budget};
+pub use "../lz4/lz4_codec.npk".{
+    Lz4HashTable, lz4_hash_table, lz4_block_bound, lz4_block_decode, lz4_block_encode,
+    LZ4_DEC_WINDOW_BYTES, LZ4_ENC_BLOCK_BYTES, LZ4_ENC_STAGE_BYTES, Lz4FrameDecState, Lz4FrameEncState,
+    lz4_frame_dec_init, lz4_frame_dec_reset, lz4_frame_dec_step, lz4_frame_decode_all,
+    lz4_frame_enc_init, lz4_frame_enc_step, lz4_frame_encode_bound, lz4_frame_encode_all};
+pub use "../brotli/brotli_dec.npk".{
+    BrotliDecScratch, BrotliDecState, brotli_dec_scratch, brotli_dec_init, brotli_dec_reset,
+    brotli_dec_window_request, brotli_dec_step, brotli_decode_all};
+pub use "../zstd/zstd_dec.npk".{
+    ZstdDecScratch, ZstdDecState, zstd_dec_scratch, zstd_dec_init, zstd_dec_reset,
+    zstd_dec_window_request, zstd_dec_step, zstd_decode_all};
+pub use "../zstd/zstd_enc.npk".{
+    ZstdEncScratch, ZstdEncState, zstd_enc_scratch, zstd_enc_init, zstd_enc_window_bytes,
+    zstd_enc_step, zstd_encode_bound, zstd_encode_all};
+pub use "./tar_ustar.npk".*;
+
+use "../session/cmp_session.npk".*;
+use "../deflate/inflate.npk".*;
+use "../deflate/deflate_enc.npk".*;
+use "../deflate/zlib_gzip.npk".*;
+use "../lzw/lzw_codec.npk".*;
+use "../lz4/lz4_codec.npk".{LZ4_FRAME_MAGIC};
+use "../zstd/zstd_dec.npk".{ZSTD_FRAME_MAGIC};
+
+fixed int64:MAX_LEN = 140737488355328i64;       // no buffer is longer (2^47)
+
+// A codec's state and working memory, for one open stream. Windows are in the
+// store, under the quota.
+struct:InflateUnit = {
+    InflateState:deflate;
+    ZlibDecState:zlib;
+    GzipDecState:gzip;
+    List<uint32>:tables;
+    buffer:lens;
+};
+
+struct:DeflateUnit = {
+    DeflateEncState:deflate;
+    ZlibEncState:zlib;
+    GzipEncState:gzip;
+    buffer:hist;
+    List<uint32>:syms;
+    buffer:bits;
+    List<int64>:hash;
+};
+
+struct:LzwUnit     = { LzwState:st; List<LzwEntry>:table; buffer:rev; };
+struct:BrotliUnit  = { BrotliDecState:st; BrotliDecScratch:scratch; };
+struct:ZstdDecUnit = { ZstdDecState:st; ZstdDecScratch:scratch; };
+struct:ZstdEncUnit = { ZstdEncState:st; ZstdEncScratch:scratch; };
+struct:Lz4DecUnit  = { Lz4FrameDecState:st; };
+struct:Lz4EncUnit  = { Lz4FrameEncState:st; Lz4HashTable:hash; buffer:block; buffer:stage; };
+
+// What belongs to one place in the store: one unit in the list of its codec
+// while a stream is open there, and nothing otherwise.
+struct:UnitSlot = {
+    List<InflateUnit>:inflate;
+    List<DeflateUnit>:deflate;
+    List<LzwUnit>:lzw;
+    List<BrotliUnit>:brotli;
+    List<ZstdDecUnit>:zstd_dec;
+    List<ZstdEncUnit>:zstd_enc;
+    List<Lz4DecUnit>:lz4_dec;
+    List<Lz4EncUnit>:lz4_enc;
+};
+
+struct:CodecUnits = {
+    List<UnitSlot>:slots;
+    List<ZstdEncScratch>:zstd_once; // at most one, kept between calls of cmp_encode_all
+    List<Lz4HashTable>:lz4_once;    // the same
+};
+
+pub struct:CompressSession = {
+    sealed StreamStore:store;
+    hidden CodecUnits:units;
+};
+
+pub func:cmp_session_new = CompressSession(CompressLimits:lim) never fails {
+    pass CompressSession{
+        store: raw store_new(lim),
+        units: CodecUnits{
+            slots: raw list_init::<UnitSlot>(1i64),
+            zstd_once: raw list_init::<ZstdEncScratch>(1i64),
+            lz4_once: raw list_init::<Lz4HashTable>(1i64)
+        }
+    };
+};
+
+#[derive(Copy)]
+enum:Family = { Inflate; Deflate; Lzw; Brotli; ZstdDec; ZstdEnc; Lz4Dec; Lz4Enc; };
+
+// The store has already refused every kind that no family serves.
+func:family_of = Family(CodecKind:kind, int32:level) pure never fails {
+    bool:encoder = (level >= 0i32);
+    pick (kind) {
+        (CodecKind.LzwGif)   { pass Family.Lzw; },
+        (CodecKind.Brotli)   { pass Family.Brotli; },
+        (CodecKind.Zstd)     { pass (is (encoder) : Family.ZstdEnc : Family.ZstdDec); },
+        (CodecKind.Lz4Frame) { pass (is (encoder) : Family.Lz4Enc : Family.Lz4Dec); },
+        (*)                  { pass (is (encoder) : Family.Deflate : Family.Inflate); }
+    }
+};
+
+func:filled<T: Copy> = List<T>(int64:n, T:value) never fails {
+    List<T>:l = raw list_init::<T>(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        drop list_push(@l, value);
+        i = i + 1i64;
+    }
+    pass l;
+};
+
+func:no_unit = UnitSlot() never fails {
+    pass UnitSlot{
+        inflate: raw list_init::<InflateUnit>(0i64),
+        deflate: raw list_init::<DeflateUnit>(0i64),
+        lzw: raw list_init::<LzwUnit>(0i64),
+        brotli: raw list_init::<BrotliUnit>(0i64),
+        zstd_dec: raw list_init::<ZstdDecUnit>(0i64),
+        zstd_enc: raw list_init::<ZstdEncUnit>(0i64),
+        lz4_dec: raw list_init::<Lz4DecUnit>(0i64),
+        lz4_enc: raw list_init::<Lz4EncUnit>(0i64)
+    };
+};
+
+func:new_unit = UnitSlot(CodecKind:kind, int32:level) never fails {
+    UnitSlot:n = raw no_unit();
+    pick (raw family_of(kind, level)) {
+        (Family.Inflate) {
+            drop list_push(@n.inflate, InflateUnit{
+                deflate: raw inflate_init(), zlib: raw zlib_dec_init(), gzip: raw gzip_dec_init(),
+                tables: raw filled(DEFLATE_TABLE_WORDS, 0u32), lens: buffer_new(DEFLATE_LENS_SCRATCH) });
+        },
+        (Family.Deflate) {
+            drop list_push(@n.deflate, DeflateUnit{
+                deflate: raw deflate_enc_init(level), zlib: raw zlib_enc_init(level),
+                gzip: raw gzip_enc_init(level), hist: buffer_new(DEFLATE_ENC_HIST_CAP),
+                syms: raw filled(DEFLATE_ENC_SYM_CAP, 0u32), bits: buffer_new(DEFLATE_ENC_BIT_OUT_CAP),
+                hash: raw filled(DEFLATE_ENC_HASH_CAP, 0i64) });
+        },
+        (Family.Lzw) {
+            LzwEntry:none = LzwEntry{ prefix: 0u16, first_byte: 0u8, last_byte: 0u8, str_len: 0u16 };
+            drop list_push(@n.lzw, LzwUnit{
+                st: raw lzw_gif_open(), table: raw filled(LZW_TABLE_CAP, none), rev: buffer_new(LZW_STACK_CAP) });
+        },
+        (Family.Brotli) {
+            drop list_push(@n.brotli, BrotliUnit{
+                st: raw brotli_dec_init(), scratch: raw brotli_dec_scratch() });
+        },
+        (Family.ZstdDec) {
+            drop list_push(@n.zstd_dec, ZstdDecUnit{
+                st: raw zstd_dec_init(), scratch: raw zstd_dec_scratch() });
+        },
+        (Family.ZstdEnc) {
+            drop list_push(@n.zstd_enc, ZstdEncUnit{
+                st: raw zstd_enc_init(), scratch: raw zstd_enc_scratch(level) });
+        },
+        (Family.Lz4Dec) {
+            drop list_push(@n.lz4_dec, Lz4DecUnit{ st: raw lz4_frame_dec_init() });
+        },
+        (Family.Lz4Enc) {
+            drop list_push(@n.lz4_enc, Lz4EncUnit{
+                st: raw lz4_frame_enc_init(), hash: raw lz4_hash_table(),
+                block: buffer_new(LZ4_ENC_BLOCK_BYTES), stage: buffer_new(LZ4_ENC_STAGE_BYTES) });
+        }
+    }
+    pass n;
+};
+
+func:open_unit = StreamId(CompressSession->:s, StreamId:id, CodecKind:kind, int32:level) never fails {
+    if (id.i == NO_STREAM.i) { pass id; }
+    int64:i = raw store_index(@s.store, id);
+    if (i == s.units.slots.count) {
+        drop list_push(@s.units.slots, raw new_unit(kind, level));
+    } else {
+        s.units.slots[i] = raw new_unit(kind, level);
+    }
+    pass id;
+};
+
+pub func:cmp_open_decoder = StreamId(CompressSession->:s, CodecKind:kind, DictId:dict) never fails {
+    pass (raw open_unit(s, raw store_open_decoder(@s.store, kind, dict), kind, -1i32));
+};
+
+pub func:cmp_open_encoder = StreamId(CompressSession->:s, CodecKind:kind, int32:level, DictId:dict) never fails {
+    pass (raw open_unit(s, raw store_open_encoder(@s.store, kind, level, dict), kind, level));
+};
+
+pub func:cmp_dict_load = DictId(CompressSession->:s, CodecKind:kind, fixed uint8[]:bytes) never fails {
+    pass (raw store_dict_load(@s.store, kind, bytes));
+};
+
+pub func:cmp_close = NIL(CompressSession->:s, StreamId:id) never fails {
+    int64:i = raw store_index(@s.store, id);
+    if (i < 0i64) { pass NIL; }
+    s.units.slots[i] = raw no_unit();
+    drop store_close(@s.store, id);
+    pass NIL;
+};
+
+func:reset_unit = NIL(CodecUnits->:u, StreamStore->:a, int64:i) never fails {
+    CmpStream:st = a.streams[i];
+    int64:n = a.windows[i].len;
+    pick (raw family_of(st.kind, st.level)) {
+        (Family.Inflate) {
+            pick (st.kind) {
+                (CodecKind.Zlib) { drop zlib_dec_reset(@u.slots[i].inflate[0i64].zlib, a.windows[i][0i64...n]); },
+                (CodecKind.Gzip) { drop gzip_dec_reset(@u.slots[i].inflate[0i64].gzip, a.windows[i][0i64...n]); },
+                (*)              { drop inflate_reset(@u.slots[i].inflate[0i64].deflate, a.windows[i][0i64...n]); }
+            }
+        },
+        (Family.Deflate) {
+            pick (st.kind) {
+                (CodecKind.Zlib) { drop zlib_enc_reset(@u.slots[i].deflate[0i64].zlib,
+                                                  u.slots[i].deflate[0i64].hash[0i64...DEFLATE_ENC_HASH_CAP]); },
+                (CodecKind.Gzip) { drop gzip_enc_reset(@u.slots[i].deflate[0i64].gzip,
+                                                  u.slots[i].deflate[0i64].hash[0i64...DEFLATE_ENC_HASH_CAP]); },
+                (*)              { drop deflate_enc_reset(@u.slots[i].deflate[0i64].deflate,
+                                                  u.slots[i].deflate[0i64].hash[0i64...DEFLATE_ENC_HASH_CAP]); }
+            }
+        },
+        (Family.Lzw)     { drop lzw_reset(@u.slots[i].lzw[0i64].st); },
+        (Family.Brotli)  { drop brotli_dec_reset(@u.slots[i].brotli[0i64].st, a.windows[i][0i64...n]); },
+        (Family.ZstdDec) { drop zstd_dec_reset(@u.slots[i].zstd_dec[0i64].st, a.windows[i][0i64...n]); },
+        (Family.ZstdEnc) { u.slots[i].zstd_enc[0i64].st = raw zstd_enc_init(); },
+        (Family.Lz4Dec)  { drop lz4_frame_dec_reset(@u.slots[i].lz4_dec[0i64].st, a.windows[i][0i64...n]); },
+        (Family.Lz4Enc)  { u.slots[i].lz4_enc[0i64].st = raw lz4_frame_enc_init(); }
+    }
+    pass NIL;
+};
+
+pub func:cmp_reset = NIL(CompressSession->:s, StreamId:id) never fails {
+    int64:i = raw store_index(@s.store, id);
+    if (i < 0i64) { pass NIL; }
+    drop reset_unit(@s.units, @s.store, i);
+    drop store_reset(@s.store, id);
+    pass NIL;
+};
+
+// The next functions get their unit as a slice of one element. The compiler
+// refuses a pointer to a list element whose own buffers the callee writes.
+func:step_inflate = StepOutcome(InflateUnit[]:one, CmpStream->:stream, CompressLimits:lim, TickBudget->:ticks,
+                                fixed uint8[]:dict, fixed uint8[]:src, uint8[]:window, uint8[]:dst,
+                                FlushMode:flush) never fails {
+    pick (stream.kind) {
+        (CodecKind.Zlib) {
+            pass (raw zlib_dec_step(@one[0i64].zlib, stream, lim, ticks, src, window, dict,
+                                    one[0i64].tables[0i64...DEFLATE_TABLE_WORDS],
+                                    one[0i64].lens[0i64...DEFLATE_LENS_SCRATCH], dst, flush));
+        },
+        (CodecKind.Gzip) {
+            pass (raw gzip_dec_step(@one[0i64].gzip, stream, lim, ticks, src, window,
+                                    one[0i64].tables[0i64...DEFLATE_TABLE_WORDS],
+                                    one[0i64].lens[0i64...DEFLATE_LENS_SCRATCH], dst, flush));
+        },
+        (*) {
+            pass (raw inflate_step(@one[0i64].deflate, stream, lim, ticks, src, window, dict,
+                                   one[0i64].tables[0i64...DEFLATE_TABLE_WORDS],
+                                   one[0i64].lens[0i64...DEFLATE_LENS_SCRATCH], dst, flush));
+        }
+    }
+};
+
+func:step_deflate = StepOutcome(DeflateUnit[]:one, CmpStream->:stream, CompressLimits:lim, TickBudget->:ticks,
+                                fixed uint8[]:dict, fixed uint8[]:src, uint8[]:dst, FlushMode:flush) never fails {
+    pick (stream.kind) {
+        (CodecKind.Zlib) {
+            pass (raw zlib_enc_step(@one[0i64].zlib, stream, lim, ticks, src, dict,
+                                    one[0i64].hist[0i64...DEFLATE_ENC_HIST_CAP],
+                                    one[0i64].syms[0i64...DEFLATE_ENC_SYM_CAP],
+                                    one[0i64].bits[0i64...DEFLATE_ENC_BIT_OUT_CAP],
+                                    one[0i64].hash[0i64...DEFLATE_ENC_HASH_CAP], dst, flush));
+        },
+        (CodecKind.Gzip) {
+            pass (raw gzip_enc_step(@one[0i64].gzip, stream, lim, ticks, src,
+                                    one[0i64].hist[0i64...DEFLATE_ENC_HIST_CAP],
+                                    one[0i64].syms[0i64...DEFLATE_ENC_SYM_CAP],
+                                    one[0i64].bits[0i64...DEFLATE_ENC_BIT_OUT_CAP],
+                                    one[0i64].hash[0i64...DEFLATE_ENC_HASH_CAP], dst, flush));
+        },
+        (*) {
+            pass (raw deflate_enc_step(@one[0i64].deflate, stream, lim, ticks, src, dict,
+                                       one[0i64].hist[0i64...DEFLATE_ENC_HIST_CAP],
+                                       one[0i64].syms[0i64...DEFLATE_ENC_SYM_CAP],
+                                       one[0i64].bits[0i64...DEFLATE_ENC_BIT_OUT_CAP],
+                                       one[0i64].hash[0i64...DEFLATE_ENC_HASH_CAP], dst, flush));
+        }
+    }
+};
+
+func:step_lzw = StepOutcome(LzwUnit[]:one, CmpStream->:stream, CompressLimits:lim, TickBudget->:ticks,
+                            fixed uint8[]:src, uint8[]:dst, FlushMode:flush) never fails {
+    pass (raw lzw_step(@one[0i64].st, stream, lim, ticks, src, one[0i64].table[0i64...LZW_TABLE_CAP],
+                       one[0i64].rev[0i64...LZW_STACK_CAP], dst, flush));
+};
+
+func:step_brotli = StepOutcome(BrotliUnit[]:one, CmpStream->:stream, CompressLimits:lim, TickBudget->:ticks,
+                               fixed uint8[]:src, uint8[]:window, uint8[]:dst, FlushMode:flush) never fails {
+    pass (raw brotli_dec_step(@one[0i64].st, stream, lim, ticks, @one[0i64].scratch, src, window, dst, flush));
+};
+
+func:step_zstd_dec = StepOutcome(ZstdDecUnit[]:one, CmpStream->:stream, CompressLimits:lim, TickBudget->:ticks,
+                                 fixed uint8[]:dict, fixed uint8[]:src, uint8[]:window, uint8[]:dst,
+                                 FlushMode:flush) never fails {
+    pass (raw zstd_dec_step(@one[0i64].st, stream, lim, ticks, @one[0i64].scratch, dict, src, window, dst, flush));
+};
+
+func:step_zstd_enc = StepOutcome(ZstdEncUnit[]:one, CmpStream->:stream, CompressLimits:lim, TickBudget->:ticks,
+                                 fixed uint8[]:dict, fixed uint8[]:src, uint8[]:window, uint8[]:dst,
+                                 FlushMode:flush) never fails {
+    pass (raw zstd_enc_step(@one[0i64].st, stream, lim, ticks, @one[0i64].scratch, dict, src, window, dst, flush));
+};
+
+func:step_lz4_enc = StepOutcome(Lz4EncUnit[]:one, CmpStream->:stream, CompressLimits:lim, TickBudget->:ticks,
+                                fixed uint8[]:src, uint8[]:dst, FlushMode:flush) never fails {
+    pass (raw lz4_frame_enc_step(@one[0i64].st, stream, lim, ticks, @one[0i64].hash, src,
+                                 one[0i64].block[0i64...LZ4_ENC_BLOCK_BYTES],
+                                 one[0i64].stage[0i64...LZ4_ENC_STAGE_BYTES], dst, flush));
+};
+
+func:step_unit = StepOutcome(CodecUnits->:u, StreamStore->:a, int64:i, TickBudget->:ticks,
+                             fixed uint8[]:src, uint8[]:dst, FlushMode:flush) never fails {
+    CmpStream:st = a.streams[i];
+    int64:n = a.windows[i].len;
+    int64:d = st.dict.i;
+    int64:m = a.dicts[d].data.len;
+    pick (raw family_of(st.kind, st.level)) {
+        (Family.Inflate) {
+            pass (raw step_inflate(u.slots[i].inflate[0i64...1i64], @a.streams[i], a.lim, ticks,
+                                   a.dicts[d].data[0i64...m], src, a.windows[i][0i64...n], dst, flush));
+        },
+        (Family.Deflate) {
+            pass (raw step_deflate(u.slots[i].deflate[0i64...1i64], @a.streams[i], a.lim, ticks,
+                                   a.dicts[d].data[0i64...m], src, dst, flush));
+        },
+        (Family.Lzw) {
+            pass (raw step_lzw(u.slots[i].lzw[0i64...1i64], @a.streams[i], a.lim, ticks, src, dst, flush));
+        },
+        (Family.Brotli) {
+            pass (raw step_brotli(u.slots[i].brotli[0i64...1i64], @a.streams[i], a.lim, ticks, src,
+                                  a.windows[i][0i64...n], dst, flush));
+        },
+        (Family.ZstdDec) {
+            pass (raw step_zstd_dec(u.slots[i].zstd_dec[0i64...1i64], @a.streams[i], a.lim, ticks,
+                                    a.dicts[d].data[0i64...m], src, a.windows[i][0i64...n], dst, flush));
+        },
+        (Family.ZstdEnc) {
+            pass (raw step_zstd_enc(u.slots[i].zstd_enc[0i64...1i64], @a.streams[i], a.lim, ticks,
+                                    a.dicts[d].data[0i64...m], src, a.windows[i][0i64...n], dst, flush));
+        },
+        (Family.Lz4Dec) {
+            pass (raw lz4_frame_dec_step(@u.slots[i].lz4_dec[0i64].st, @a.streams[i], a.lim, ticks, src,
+                                         a.windows[i][0i64...n], dst, flush));
+        },
+        (Family.Lz4Enc) {
+            pass (raw step_lz4_enc(u.slots[i].lz4_enc[0i64...1i64], @a.streams[i], a.lim, ticks, src, dst, flush));
+        }
+    }
+};
+
+// The window a stream needs before its first step. Brotli and Zstd decoders
+// name theirs when they have read enough of the stream.
+func:first_window = int64(CmpStream:st) never fails {
+    pick (raw family_of(st.kind, st.level)) {
+        (Family.Inflate) { pass DEFLATE_WINDOW_BYTES; },
+        (Family.ZstdEnc) { pass (raw zstd_enc_window_bytes(st.level)); },
+        (Family.Lz4Dec)  { pass LZ4_DEC_WINDOW_BYTES; },
+        (*)              { pass 0i64; }
+    }
+};
+
+func:window_request = int64(CodecUnits->:u, CmpStream:st, int64:i) never fails {
+    pick (raw family_of(st.kind, st.level)) {
+        (Family.Brotli)  { pass (raw brotli_dec_window_request(@u.slots[i].brotli[0i64].st)); },
+        (Family.ZstdDec) { pass (raw zstd_dec_window_request(@u.slots[i].zstd_dec[0i64].st)); },
+        (*)              { pass 0i64; }
+    }
+};
+
+func:refused = StepOutcome(CmpStatus:err) pure never fails {
+    pass StepOutcome{ status: StepStatus.ErrFailed, err: err, bytes_read: 0i64, bytes_written: 0i64,
+                      total_in: 0i64, total_out: 0i64 };
+};
+
+pub func:cmp_step = StepOutcome(CompressSession->:s, StreamId:id, fixed uint8[]:src, uint8[]:dst,
+                                FlushMode:flush) never fails {
+    int64:i = raw store_index(@s.store, id);
+    if (i < 0i64) { pass (raw refused(CmpStatus.ErrInvalidStream)); }
+    int64:want = raw first_window(s.store.streams[i]);
+    TickBudget:ticks = raw cmp_tick_budget(s.store.lim);
+    int64:in_pos = 0i64;
+    int64:out_pos = 0i64;
+
+    // Go round again only with a larger window, which the quota bounds.
+    int64:room = s.store.lim.max_window_bytes;
+    while (true) decreases room {
+        if (want > s.store.windows[i].len) {
+            if ((raw store_reserve_window(@s.store, id, want)).i == NO_RING.i) {
+                // The codec reports this like any earlier failure of the stream.
+                s.store.streams[i].err = CmpStatus.ErrWindowLimitExceeded;
+            }
+        }
+        StepOutcome:r = raw step_unit(@s.units, @s.store, i, @ticks, src[in_pos...src.len], dst[out_pos...dst.len],
+                                      flush);
+        in_pos = in_pos + r.bytes_read;
+        out_pos = out_pos + r.bytes_written;
+        r.bytes_read = in_pos;
+        r.bytes_written = out_pos;
+        if (r.status != StepStatus.HasMoreOutput) { pass r; }
+        want = raw window_request(@s.units, s.store.streams[i], i);
+        if (want <= s.store.windows[i].len) { pass r; }
+        room = room - 1i64;
+    }
+};
+
+// Calls a codec that needs none of the session's streams. Where an open call
+// would answer NO_STREAM, these answer ErrInvalidStream, or ErrUnsupportedCodec
+// for a kind that has no such codec.
+pub func:cmp_decode_all = StepOutcome(CompressSession->:s, CodecKind:kind, DictId:dict, fixed uint8[]:src,
+                                      uint8[]:dst) never fails {
+    int64:d = raw store_dict_index(@s.store, kind, dict);
+    if (d < 0i64) { pass (raw refused(CmpStatus.ErrInvalidStream)); }
+    CompressLimits:lim = s.store.lim;
+    int64:m = s.store.dicts[d].data.len;
+    pick (kind) {
+        (CodecKind.DeflateRaw) { pass (raw inflate_all(lim, src, s.store.dicts[d].data[0i64...m], dst)); },
+        (CodecKind.Zlib)       { pass (raw zlib_decode_all(lim, src, s.store.dicts[d].data[0i64...m], dst)); },
+        (CodecKind.Gzip)       { pass (raw gzip_decode_all(lim, src, dst)); },
+        (CodecKind.LzwGif)     { pass (raw lzw_gif_decode_all(lim, src, dst)); },
+        (CodecKind.Brotli)     { pass (raw brotli_decode_all(lim, src, dst)); },
+        (CodecKind.Zstd)       { pass (raw zstd_decode_all(lim, s.store.dicts[d].data[0i64...m], src, dst)); },
+        (CodecKind.Lz4Frame)   { pass (raw lz4_frame_decode_all(lim, src, dst)); },
+        (CodecKind.Lz4Block)   { pass (raw within_limits(lim, raw lz4_block_decode(src, raw capped(dst, lim)))); },
+        (*)                    { pass (raw refused(CmpStatus.ErrUnsupportedCodec)); }
+    }
+};
+
+// The LZ4 block functions know no limits but the length of dst.
+func:capped = uint8[](uint8[]:dst, CompressLimits:lim) never fails {
+    pass (is (dst.len > lim.max_output_bytes) : dst[0i64...lim.max_output_bytes] : dst);
+};
+
+func:within_limits = StepOutcome(CompressLimits:lim, StepOutcome:r) never fails {
+    if (r.status == StepStatus.ErrFailed) { pass r; }
+    CmpStream:st = CmpStream{ id: NO_STREAM, active: true, kind: CodecKind.Lz4Block, level: 0i32, dict: NO_DICT,
+                              err: CmpStatus.Ok, total_in: 0i64, total_out: 0i64, window_used: 0i64 };
+    TickBudget:ticks = raw cmp_tick_budget(lim);
+    CmpStatus:err = raw cmp_advance(@st, lim, @ticks, r.bytes_read, r.bytes_written, 0i64);
+    if (err != CmpStatus.Ok) { pass (raw refused(err)); }
+    pass r;
+};
+
+func:zstd_once = StepOutcome(ZstdEncScratch[]:one, CompressLimits:lim, fixed uint8[]:dict, fixed uint8[]:src,
+                             uint8[]:dst) never fails {
+    pass (raw zstd_encode_all(lim, @one[0i64], dict, src, dst));
+};
+
+func:lz4_once = StepOutcome(Lz4HashTable[]:one, CompressLimits:lim, CodecKind:kind, fixed uint8[]:src,
+                            uint8[]:dst) never fails {
+    if (kind == CodecKind.Lz4Frame) { pass (raw lz4_frame_encode_all(lim, @one[0i64], src, dst)); }
+    pass (raw within_limits(lim, raw lz4_block_encode(@one[0i64], src, raw capped(dst, lim))));
+};
+
+func:encode_unit = StepOutcome(CodecUnits->:u, StreamStore->:a, CodecKind:kind, int32:level, int64:d,
+                               fixed uint8[]:src, uint8[]:dst) never fails {
+    int64:m = a.dicts[d].data.len;
+    if (kind == CodecKind.Zstd) {
+        if (u.zstd_once.count == 0i64) {
+            drop list_push(@u.zstd_once, raw zstd_enc_scratch(level));
+        } else if (u.zstd_once[0i64].level != level) {
+            u.zstd_once[0i64] = raw zstd_enc_scratch(level);
+        }
+        pass (raw zstd_once(u.zstd_once[0i64...1i64], a.lim, a.dicts[d].data[0i64...m], src, dst));
+    }
+    if (u.lz4_once.count == 0i64) { drop list_push(@u.lz4_once, raw lz4_hash_table()); }
+    pass (raw lz4_once(u.lz4_once[0i64...1i64], a.lim, kind, src, dst));
+};
+
+pub func:cmp_encode_all = StepOutcome(CompressSession->:s, CodecKind:kind, int32:level, DictId:dict,
+                                      fixed uint8[]:src, uint8[]:dst) never fails {
+    int64:d = raw store_dict_index(@s.store, kind, dict);
+    if (d < 0i64) { pass (raw refused(CmpStatus.ErrInvalidStream)); }
+    CompressLimits:lim = s.store.lim;
+    int64:m = s.store.dicts[d].data.len;
+    pick (kind) {
+        (CodecKind.LzwGif)  { pass (raw refused(CmpStatus.ErrUnsupportedCodec)); },
+        (CodecKind.LzwTiff) { pass (raw refused(CmpStatus.ErrUnsupportedCodec)); },
+        (CodecKind.Brotli)  { pass (raw refused(CmpStatus.ErrUnsupportedCodec)); },
+        (*)                 { }
+    }
+    if (!(raw level_ok(kind, level))) { pass (raw refused(CmpStatus.ErrInvalidStream)); }
+    pick (kind) {
+        (CodecKind.DeflateRaw) {
+            pass (raw deflate_encode_all(lim, level, src, s.store.dicts[d].data[0i64...m], dst));
+        },
+        (CodecKind.Zlib)       { pass (raw zlib_encode_all(lim, level, src, s.store.dicts[d].data[0i64...m], dst)); },
+        (CodecKind.Gzip)       { pass (raw gzip_encode_all(lim, level, src, dst)); },
+        (*)                    { pass (raw encode_unit(@s.units, @s.store, kind, level, d, src, dst)); }
+    }
+};
+
+// 0 for the kinds that have no encoder, and for more than an LZ4 block can hold.
+pub func:cmp_encode_bound = int64(CodecKind:kind, int64:src_len) pure never fails {
+    int64:n = is (src_len < 0i64) : 0i64 : (is (src_len > MAX_LEN) : MAX_LEN : src_len);
+    pick (kind) {
+        (CodecKind.DeflateRaw) { pass (raw deflate_encode_bound(n)); },
+        (CodecKind.Zlib)       { pass (raw zlib_encode_bound(n, true)); },
+        (CodecKind.Gzip)       { pass (raw gzip_encode_bound(n)); },
+        (CodecKind.Zstd)       { pass (raw zstd_encode_bound(n)); },
+        (CodecKind.Lz4Block)   { pass (raw lz4_block_bound(n)); },
+        (CodecKind.Lz4Frame)   { pass (raw lz4_frame_encode_bound(n)); },
+        (*)                    { pass 0i64; }
+    }
+};
+
+#[derive(Copy)]
+pub enum:CodecSniff = { Unknown; Zlib; Gzip; Zstd; Lz4Frame; };
+
+// A guess for callers that accept several containers. Raw DEFLATE, Brotli and LZ4
+// blocks have no mark, and one in about 1000 pairs of random bytes is a Zlib header.
+pub func:cmp_sniff = CodecSniff(fixed uint8[]:head) never fails {
+    if (head.len >= 4i64) {
+        uint32:magic = (head[0i64] => uint32) | ((head[1i64] => uint32) << 8u32)
+                       | ((head[2i64] => uint32) << 16u32) | ((head[3i64] => uint32) << 24u32);
+        if ((magic => int64) == ZSTD_FRAME_MAGIC) { pass CodecSniff.Zstd; }
+        if ((magic => int64) == LZ4_FRAME_MAGIC) { pass CodecSniff.Lz4Frame; }
+    }
+    if ((head.len >= 3i64) && (head[0i64] == 31u8) && (head[1i64] == 139u8) && (head[2i64] == 8u8)) {
+        pass CodecSniff.Gzip;
+    }
+    if (head.len >= 2i64) {
+        int64:cmf = head[0i64] => int64;
+        int64:flg = head[1i64] => int64;
+        if (((cmf & 15i64) == 8i64) && (cmf < 128i64) && ((cmf * 256i64 + flg) % 31i64 == 0i64)) {
+            pass CodecSniff.Zlib;
+        }
+    }
+    pass CodecSniff.Unknown;
+};

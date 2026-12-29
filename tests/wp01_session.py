@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the WP-01 arena tests and verify the budget harness with NIKOS."""
+"""Run the WP-01 stream store tests and verify the budget harness with NIKOS."""
 
 from pathlib import Path
 import subprocess

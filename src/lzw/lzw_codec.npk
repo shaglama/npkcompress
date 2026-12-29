@@ -297,6 +297,13 @@ func:emit_lzw_string = CmpStatus(LzwState->:st, fixed LzwEntry[]:table,
     pass CmpStatus.Ok;
 };
 
+// A string is charged as a whole. What still waits on the stack has not been
+// written, so the caller's total leaves it out.
+func:lzw_outcome = StepOutcome(LzwState:st, CmpStream:stream, StepStatus:status, int64:n_in, int64:n_out) pure never fails {
+    pass StepOutcome{ status: status, err: stream.err, bytes_read: n_in, bytes_written: n_out,
+                      total_in: stream.total_in, total_out: stream.total_out - st.stack_top };
+};
+
 // Sans-I/O streaming 12-bit LZW decoder step (`PORT-CMP-07`).
 pub func:lzw_step = StepOutcome(LzwState->:st, CmpStream->:stream, CompressLimits:lim,
                                 TickBudget->:ticks, fixed uint8[]:src,
@@ -305,43 +312,23 @@ pub func:lzw_step = StepOutcome(LzwState->:st, CmpStream->:stream, CompressLimit
     if (stream.err != CmpStatus.Ok) {
         st.last_err = stream.err;
         st.phase = LzwPhase.Failed;
-        pass StepOutcome{
-            status: StepStatus.ErrFailed, err: stream.err,
-            bytes_read: 0i64, bytes_written: 0i64,
-            total_in: stream.total_in, total_out: stream.total_out
-        };
+        pass (raw lzw_outcome(<-st, <-stream, StepStatus.ErrFailed, 0i64, 0i64));
     }
     if (st.phase == LzwPhase.Failed) {
         CmpStatus:sticky = is (st.last_err != CmpStatus.Ok) : st.last_err : CmpStatus.ErrInvalidHeader;
         stream.err = sticky;
-        pass StepOutcome{
-            status: StepStatus.ErrFailed, err: sticky,
-            bytes_read: 0i64, bytes_written: 0i64,
-            total_in: stream.total_in, total_out: stream.total_out
-        };
+        pass (raw lzw_outcome(<-st, <-stream, StepStatus.ErrFailed, 0i64, 0i64));
     }
     if (flush == FlushMode.SyncFlush) {
         drop fail_lzw(st, stream, CmpStatus.ErrInvalidFlush);
-        pass StepOutcome{
-            status: StepStatus.ErrFailed, err: stream.err,
-            bytes_read: 0i64, bytes_written: 0i64,
-            total_in: stream.total_in, total_out: stream.total_out
-        };
+        pass (raw lzw_outcome(<-st, <-stream, StepStatus.ErrFailed, 0i64, 0i64));
     }
     if (st.phase == LzwPhase.Done) {
-        pass StepOutcome{
-            status: StepStatus.StreamDone, err: CmpStatus.Ok,
-            bytes_read: 0i64, bytes_written: 0i64,
-            total_in: stream.total_in, total_out: stream.total_out
-        };
+        pass (raw lzw_outcome(<-st, <-stream, StepStatus.StreamDone, 0i64, 0i64));
     }
     if ((table.len < LZW_TABLE_CAP) || (rev_stack.len < LZW_STACK_CAP)) {
         drop fail_lzw(st, stream, CmpStatus.ErrWindowLimitExceeded);
-        pass StepOutcome{
-            status: StepStatus.ErrFailed, err: stream.err,
-            bytes_read: 0i64, bytes_written: 0i64,
-            total_in: stream.total_in, total_out: stream.total_out
-        };
+        pass (raw lzw_outcome(<-st, <-stream, StepStatus.ErrFailed, 0i64, 0i64));
     }
 
     int64:in_pos = 0i64;
@@ -623,24 +610,9 @@ pub func:lzw_step = StepOutcome(LzwState->:st, CmpStream->:stream, CompressLimit
     }
 
     if (st.phase == LzwPhase.Failed) {
-        pass StepOutcome{
-            status: StepStatus.ErrFailed,
-            err: stream.err,
-            bytes_read: committed_in,
-            bytes_written: out_pos,
-            total_in: stream.total_in,
-            total_out: stream.total_out
-        };
+        pass (raw lzw_outcome(<-st, <-stream, StepStatus.ErrFailed, committed_in, out_pos));
     }
-
-    pass StepOutcome{
-        status: stop_status,
-        err: CmpStatus.Ok,
-        bytes_read: in_pos,
-        bytes_written: out_pos,
-        total_in: stream.total_in,
-        total_out: stream.total_out
-    };
+    pass (raw lzw_outcome(<-st, <-stream, stop_status, in_pos, out_pos));
 };
 
 // One-shot GIF Table-Based Image Data decoder (`src` begins with `min_code_size` byte).
