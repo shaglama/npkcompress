@@ -178,6 +178,21 @@ func:quota_tests = int32() never fails {
     r = raw cmp_step(@s, z, src[0i64...8i64], out[0i64...64i64], FlushMode.Finish);
     if (r.err != CmpStatus.ErrWindowLimitExceeded) { pass 50i32; }
 
+    // A session without a quota has streams that need no window, and refuses the others.
+    CompressSession:none = raw cmp_session_new(raw make_limits(NO_CAP, 0i64));
+    uint8[10]:zstd = [40u8, 181u8, 47u8, 253u8, 0u8, 0u8, 9u8, 0u8, 0u8, 33u8];     // one byte, window 1 KiB
+    uint8[5]:brotli = [139u8, 0u8, 128u8, 33u8, 3u8];
+    StreamId:zd = raw cmp_open_decoder(@none, CodecKind.Zstd, NO_DICT);
+    r = raw cmp_step(@none, zd, zstd[0i64...10i64], out[0i64...64i64], FlushMode.Finish);
+    if ((r.status != StepStatus.ErrFailed) || (r.err != CmpStatus.ErrWindowLimitExceeded)) { pass 54i32; }
+    StreamId:bd = raw cmp_open_decoder(@none, CodecKind.Brotli, NO_DICT);
+    r = raw cmp_step(@none, bd, brotli[0i64...5i64], out[0i64...64i64], FlushMode.Finish);
+    if ((r.status != StepStatus.ErrFailed) || (r.err != CmpStatus.ErrWindowLimitExceeded)) { pass 55i32; }
+    StreamId:ld = raw cmp_open_decoder(@none, CodecKind.LzwGif, NO_DICT);
+    uint8[5]:gif = [2u8, 2u8, 68u8, 1u8, 0u8];
+    r = raw cmp_step(@none, ld, gif[0i64...5i64], out[0i64...64i64], FlushMode.Finish);
+    if ((r.status != StepStatus.StreamDone) || (r.total_out != 1i64)) { pass 56i32; }
+
     // Every session limit reaches the LZ4 block functions, which have none.
     buffer:big = buffer_new(1000i64);
     uint8[14]:lz4 = [31u8, 65u8, 1u8, 0u8, 255u8, 255u8, 10u8, 80u8, 66u8, 67u8, 68u8, 69u8, 70u8, 0u8];

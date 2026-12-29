@@ -212,13 +212,7 @@ func:same_start = bool(uint64:a, uint64:b) pure never fails {
 
 // Do the 4 bytes at `a` and at `b` agree? Both lie inside `data`.
 func:same_word = bool(fixed uint8[]:data, int64:a, int64:b) never fails {
-    fixed uint8[]:x = data[a...(a +% 4i64)];
-    fixed uint8[]:y = data[b...(b +% 4i64)];
-    uint32:u = 0u32;
-    uint32:v = 0u32;
-    discard(mmov((@u) =>! wild uint8->, x.ptr, x.len));
-    discard(mmov((@v) =>! wild uint8->, y.ptr, y.len));
-    pass (u == v);
+    pass ((raw load_le32(data, a)) == (raw load_le32(data, b)));
 };
 
 // `drop_bits` shifts out the bytes that do not count.
@@ -298,21 +292,14 @@ func:worth = int64(Match:m, Parse->:out) never fails {
 // Rows hold positions modulo 2^24, more than any window, above 8 bits of hash.
 fixed int64:ROW_SPAN = 16777216i64;
 
-// Puts a position at the front of its row. The last one drops out. The lengths are
-// constants so that LLVM moves the entries in registers instead of calling memmove.
+// Puts a position at the front of its row. The last one drops out.
 func:enter_row = NIL(uint32[]:rows, int64:row, int64:row_log, uint32:entry) never fails {
     if (row_log == 2i64) {
-        fixed uint32[]:a = rows[row...(row +% 3i64)];
-        uint32[]:b = rows[(row +% 1i64)...(row +% 4i64)];
-        discard(mmov(b.ptr =>! wild uint8->, a.ptr =>! wild uint8->, 12i64));
+        drop shift_up(rows, row, 3i64);
     } else if (row_log == 3i64) {
-        fixed uint32[]:a = rows[row...(row +% 7i64)];
-        uint32[]:b = rows[(row +% 1i64)...(row +% 8i64)];
-        discard(mmov(b.ptr =>! wild uint8->, a.ptr =>! wild uint8->, 28i64));
+        drop shift_up(rows, row, 7i64);
     } else if (row_log == 4i64) {
-        fixed uint32[]:a = rows[row...(row +% 15i64)];
-        uint32[]:b = rows[(row +% 1i64)...(row +% 16i64)];
-        discard(mmov(b.ptr =>! wild uint8->, a.ptr =>! wild uint8->, 60i64));
+        drop shift_up(rows, row, 15i64);
     }
     rows[row] = entry;
     pass NIL;

@@ -3,7 +3,6 @@
 
 import ctypes
 import hashlib
-import os
 from pathlib import Path
 import random
 import re
@@ -26,24 +25,10 @@ NDBITS = (
 
 
 def locate_rfc7932_txt(repo_root: Path) -> Path:
-    """Locate `rfc7932.txt`: prefers `tests/data/rfc7932.txt` (WP-25) and falls back to the offline corpus cache."""
-    candidates = [
-        repo_root / "tests/data/rfc7932.txt",
-        Path(os.environ.get("NPKCOMPRESS_CORPORA", Path.home() / ".cache/npkcompress/corpora"))
-        / "brotli/rfc7932.txt",
-        Path(os.environ.get("NPKCOMPRESS_CORPORA", Path.home() / ".cache/npkcompress/corpora"))
-        / "rfc7932.txt",
-    ]
-    for path in candidates:
-        if path.is_file():
-            sha = hashlib.sha256(path.read_bytes()).hexdigest()
-            assert sha == EXPECTED_RFC7932_SHA256, f"Unexpected rfc7932.txt SHA-256 at {path}: {sha}"
-            return path
-    print(
-        "AT-CMP-11 SKIPPED: rfc7932.txt not found in tests/data/ or ~/.cache/npkcompress/corpora/",
-        file=sys.stderr,
-    )
-    sys.exit(1)
+    path = repo_root / "tests/data/rfc7932.txt"
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert sha == EXPECTED_RFC7932_SHA256, f"Unexpected rfc7932.txt SHA-256 at {path}: {sha}"
+    return path
 
 
 def unescape_rfc_c_string(lit: str) -> bytes:

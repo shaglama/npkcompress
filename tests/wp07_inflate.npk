@@ -171,7 +171,8 @@ func:budget_and_api_tests = int32() never fails {
     if ((sf.status != StepStatus.ErrFailed) || (sf.err != CmpStatus.ErrInvalidFlush)) {
         pass 24i32;
     }
-    pass 0i32;
+    buffer:room = buffer_new(4096i64);
+    pass (raw small_window_test(win[0i64...win.len], room[0i64...room.len], tables[0i64...1572i64], lens_buf[0i64...318i64]));
 };
 
 #[derive(Copy)]
@@ -257,6 +258,27 @@ func:run_streamed = RunResult(fixed uint8[]:src, uint8[]:dst_buf, uint8[]:win,
         total_in: cs.total_in,
         total_out: cs.total_out
     };
+};
+
+// 1,291 times 'A', then a distance of 1,025. A window of 1 KiB never reaches that far,
+// whether or not the bytes in question are still in the output buffer.
+func:small_window_test = int32(uint8[]:win, uint8[]:out, uint32[]:tables, uint8[]:lens_buf) never fails {
+    uint8[37]:src = [115u8, 28u8, 5u8, 163u8, 96u8, 20u8, 140u8, 130u8, 81u8, 0u8, 44u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    int64[2]:pieces = [1i64, 37i64];
+    int64[2]:sizes = [1024i64, 2048i64];
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        int64:size = sizes[i / 2i64];
+        RunResult:r = raw run_streamed(src[0i64...37i64], out[0i64...4096i64], win[0i64...size], tables, lens_buf,
+                                       pieces[i % 2i64], is (i % 2i64 == 0i64) : 1i64 : 4096i64, true);
+        if (size == 1024i64) {
+            if ((r.err != CmpStatus.ErrDistanceBeforeWindowStart) || (r.total_out != 1291i64)) { pass 25i32; }
+        } else if ((r.status != StepStatus.StreamDone) || (r.total_out != 1294i64)) {
+            pass 26i32;
+        }
+        i = i + 1i64;
+    }
+    pass 0i32;
 };
 
 // External test pack protocol from wp07_inflate.py:

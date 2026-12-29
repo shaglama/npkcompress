@@ -19,6 +19,11 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/verify_nikos.sh"
 
 PROGRAM = """
+%npk.control.Range = type {{ i64, i64 }}
+%npk.control.State = type {{ i64, %npk.control.Range, {{ ptr, i64 }} }}
+
+@npk.control.word = constant [8 x i8] c"question"
+
 declare void @npk_trap(i32)
 declare ptr @npk_alloc(i64)
 declare ptr @npk_alloc_managed(i64)
@@ -93,6 +98,28 @@ entry:
   %r0 = insertvalue {{ {{ ptr, i64 }}, i32 }} zeroinitializer, {{ ptr, i64 }} %a0, 0
   %r1 = insertvalue {{ {{ ptr, i64 }}, i32 }} %r0, i32 0, 1
   ret {{ {{ ptr, i64 }}, i32 }} %r1
+}}
+
+define %npk.control.State @npk.control.fresh() {{
+entry:
+  ret %npk.control.State zeroinitializer
+}}
+
+define i64 @npk.control.total(%npk.control.State %a0) {{
+entry:
+  %t0 = extractvalue %npk.control.State %a0, 0
+  %t1 = extractvalue %npk.control.State %a0, 1, 1
+  %t2 = extractvalue %npk.control.State %a0, 2, 1
+  %t3 = add i64 %t0, %t1
+  %t4 = add i64 %t3, %t2
+  ret i64 %t4
+}}
+
+define i64 @npk.control.total_at(ptr %a0) {{
+entry:
+  %t0 = load %npk.control.State, ptr %a0
+  %t1 = call i64 @npk.control.total(%npk.control.State %t0)
+  ret i64 %t1
 }}
 
 define void @npk.control.set(ptr %a0, i64 %a1) {{
@@ -194,6 +221,42 @@ good_index:
   call void @npk.control.unguarded(ptr %buffer, ptr %i)"""
 
 
+def zeros(way: str, offset: int) -> str:
+    """A store at `offset` plus the sum of the fields of a struct that is all zero."""
+    state, one = "%npk.control.State", "{ i64 1, %npk.control.Range zeroinitializer, { ptr, i64 } zeroinitializer }"
+    total = f"%total = call i64 @npk.control.total({state} "
+    code = {
+        "argument": total + "zeroinitializer)",
+        "part": total + one + ")",
+        "returned": f"%z = call {state} @npk.control.fresh()\n  {total}%z)",
+        "stored": f"%state = call ptr @npk_alloc(i64 40)\n  store {state} zeroinitializer, ptr %state\n  "
+                  "%total = call i64 @npk.control.total_at(ptr %state)",
+        "inserted": f"%z = insertvalue {{ i32, {state} }} undef, {state} zeroinitializer, 1\n  "
+                    f"%z1 = extractvalue {{ i32, {state} }} %z, 1\n  {total}%z1)",
+        "variable": f"%which = call i64 @any(i32 8)\n  %swap = icmp eq i64 %which, 0\n  br i1 %swap, label %other, label %join\n"
+                    f"other:\n  call void @npk.control.set(ptr %i, i64 0)\n  br label %join\n"
+                    f"join:\n  %z = phi {state} [ zeroinitializer, %done ], [ {one}, %other ]\n  {total}%z)"}[way]
+    return f"{code}\n  %at = add i64 %total, {offset}\n  {store('buffer', '%at', 'q')}"
+
+
+def string(offset: int, start: str = "@npk.control.word") -> str:
+    """Loads a byte of a string from a variable, as the derived `to_string` makes it."""
+    text = f"{{ {{ ptr, i64 }} {{ ptr {start}, i64 %d }}, i32 0 }}"
+    return f"""%which = call i64 @any(i32 8)
+  %swap = icmp eq i64 %which, 0
+  br i1 %swap, label %other, label %join
+other:
+  call void @npk.control.set(ptr %i, i64 0)
+  br label %join
+join:
+  %z = phi {{ {{ ptr, i64 }}, i32 }} [ {text % 8}, %done ], [ {text % 7}, %other ]
+  %chars = extractvalue {{ {{ ptr, i64 }}, i32 }} %z, 0, 0
+  %at = getelementptr i8, ptr %chars, i64 {offset}
+  %char = load i8, ptr %at
+  %code = zext i8 %char to i64
+  call void @npk.control.set(ptr %i, i64 %code)"""
+
+
 STEP = "%next = add i64 %n, 1"
 CHECKED = """%sum = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %n, i64 1)
   %next = extractvalue { i64, i1 } %sum, 0
@@ -264,6 +327,13 @@ CONTROLS = {
     "reloaded": (IN_LOOP, reloaded(), STEP, SAFE),
     "reloaded_changed": (IN_LOOP, reloaded("call void @npk.control.set(ptr %i, i64 9)\n  "), STEP, ERROR),
 }
+INSIDE = "getelementptr inbounds nuw (i8, ptr @npk.control.word, i64 3)"
+CONTROLS |= {"string": (IN_LOOP, string(7), STEP, SAFE), "string_fault": (IN_LOOP, string(8), STEP, ERROR),
+             "string_inside": (IN_LOOP, string(4, INSIDE), STEP, SAFE), "string_inside_fault": (IN_LOOP, string(5, INSIDE), STEP, ERROR)}
+for way, most, fault in (("argument", 7, ERROR), ("part", 6, ERROR), ("returned", 7, ERROR), ("stored", 7, ERROR), ("inserted", 7, ERROR),
+                         ("variable", 6, UNPROVEN)):
+    CONTROLS[f"zeros_{way}"] = (IN_LOOP, zeros(way, most), STEP, SAFE)
+    CONTROLS[f"zeros_{way}_fault"] = (IN_LOOP, zeros(way, most + 1), STEP, fault)
 
 
 def run(work: Path, name: str, ir: str, record: str = "{}") -> subprocess.CompletedProcess:

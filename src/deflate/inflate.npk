@@ -279,155 +279,149 @@ func:fail_inflate = NIL(InflateState->:st, CmpStream->:stream, CmpStatus:err) ne
     pass NIL;
 };
 
-// 64-bit fast inner loop: runs while at least 8 input bytes and 258 output
-// bytes are available, handling literals and length+distance matches inline
-// and handing EOB or errors back to the single outer FSM.
+// Where a subtable pointer leads with the bits that follow the root bits. An index
+// outside the table traps like any other.
+func:sub_index = int64(uint32:entry, uint64:bits) pure never fails {
+    uint64:mask = (1u64 << ((raw huff_extra(entry)) => uint64)) -% 1u64;
+    pass (((raw huff_val(entry)) => int64) +% ((bits & mask) =>! int64));
+};
+
+func:entry_extra = int64(uint32:entry, uint64:bits) pure never fails {
+    pass ((bits & ((1u64 << ((raw huff_extra(entry)) => uint64)) -% 1u64)) =>! int64);
+};
+
+// Input for one run of the fast loop. Limits are checked between runs.
+fixed int64:FAST_INPUT = 65536i64;
+// One round reads up to 7 bytes twice, from 8-byte words, and emits up to two literals and a match.
+fixed int64:ROUND_INPUT  = 16i64;
+fixed int64:ROUND_OUTPUT = 260i64;
+// Extra bits and codes of the longest match: 15 + 5 + 15 + 13.
+fixed int64:MATCH_BITS = 48i64;
+
+// Decodes literals and matches while no limit, no end of a buffer and no end of a block
+// is near. Those are left to the FSM, which goes symbol by symbol. So is a table entry
+// that cannot be. Counters and window are brought up to date once, at the end.
+//
+// The bits of `bitbuf` from `avail` up are not zero here. They repeat the bytes at
+// in_pos, so the next refill can lay the same bits over them.
 func:inflate_fast_loop = NIL(InflateState->:st, CmpStream->:stream, CompressLimits:lim,
                              TickBudget->:ticks, fixed uint8[]:src, int64->:in_pos_ptr,
                              int64->:committed_in, uint8[]:window, fixed uint8[]:dict,
                              fixed uint32[]:lit_tbl, fixed uint32[]:dist_tbl,
                              uint8[]:dst, int64->:out_pos_ptr, bool:contiguous) never fails {
     int64:in_pos = <-in_pos_ptr;
-    int64:out_pos = <-out_pos_ptr;
+    int64:in_stop = is (src.len - in_pos > FAST_INPUT) : (in_pos + FAST_INPUT) : src.len;
+
+    // `out` begins with the history that is in dst. What precedes it is in the dictionary or the ring.
+    int64:base = is (contiguous) : 0i64 : <-out_pos_ptr;
+    uint8[]:out = dst[base...dst.len];
+    int64:start = <-out_pos_ptr - base;
+    int64:pos = start;
+    int64:free = raw cmp_free_output(stream, lim, ticks, in_stop - <-committed_in);
+    int64:out_stop = is (out.len - pos > free) : (pos + free) : out.len;
+    RingWindow:ring = st.ring;
+    int64:reach = DEFLATE_WINDOW_BYTES;
+    if ((!contiguous) && (ring.cap_mask < reach)) { reach = ring.cap_mask + 1i64; }
+
     uint64:bitbuf = st.bitbuf;
     int64:avail = st.bitavail;
+    CmpStatus:fault = CmpStatus.Ok;
 
-    while ((src.len - in_pos >= 8i64) && (dst.len - out_pos >= 258i64))
-        decreases ((src.len - in_pos) * 8i64 + avail + (dst.len - out_pos)) {
-        if (avail < 48i64) {
-            BitValue:w = raw load_le64(src, in_pos);
-            if (!w.ok) { break; }
-            if (avail == 0i64) {
-                bitbuf = w.value;
-                avail = 64i64;
-                in_pos = in_pos + 8i64;
-            } else {
-                int64:step_bytes = (63i64 - avail) >> 3i64;
-                int64:added_bits = step_bytes << 3i64;
-                uint64:mask = (1u64 << (added_bits =>! uint64)) - 1u64;
-                bitbuf = bitbuf | ((w.value & mask) << (avail =>! uint64));
-                avail = avail + added_bits;
-                in_pos = in_pos + step_bytes;
-            }
+    while ((in_stop - in_pos >= ROUND_INPUT) && (out_stop - pos >= ROUND_OUTPUT))
+        decreases ((in_stop - in_pos) * 8i64 + avail + (out_stop - pos)) {
+        if (avail < MATCH_BITS) {
+            bitbuf = bitbuf | ((raw load_le64(src, in_pos)).value << (avail =>! uint64));
+            in_pos = in_pos +% ((63i64 -% avail) >> 3i64);
+            avail = avail | 56i64;
         }
-
         uint32:entry = lit_tbl[(bitbuf =>! int64) & 511i64];
-        uint32:flags = raw huff_flags(entry);
-        if (flags == HUFF_FLAG_SUBTABLE) {
-            int64:sub_base = (raw huff_val(entry)) => int64;
-            int64:sub_bits = (raw huff_extra(entry)) => int64;
-            int64:sub_size = 1i64 << sub_bits;
-            if ((sub_bits < 1i64) || (sub_bits > 6i64)
-                || (sub_base < 0i64) || (sub_base > lit_tbl.len - sub_size)) {
-                break;
+
+        // Three codes of up to 15 bits fit into what a refill leaves.
+        if ((raw huff_flags(entry)) == HUFF_FLAG_LITERAL) {
+            out[pos] = entry =>! uint8;
+            pos = pos +% 1i64;
+            bitbuf = bitbuf >> ((raw huff_bits(entry)) => uint64);
+            avail = avail -% ((raw huff_bits(entry)) => int64);
+            entry = lit_tbl[(bitbuf =>! int64) & 511i64];
+            if ((raw huff_flags(entry)) == HUFF_FLAG_LITERAL) {
+                out[pos] = entry =>! uint8;
+                pos = pos +% 1i64;
+                bitbuf = bitbuf >> ((raw huff_bits(entry)) => uint64);
+                avail = avail -% ((raw huff_bits(entry)) => int64);
+                entry = lit_tbl[(bitbuf =>! int64) & 511i64];
+                if ((raw huff_flags(entry)) == HUFF_FLAG_LITERAL) {
+                    out[pos] = entry =>! uint8;
+                    pos = pos +% 1i64;
+                    bitbuf = bitbuf >> ((raw huff_bits(entry)) => uint64);
+                    avail = avail -% ((raw huff_bits(entry)) => int64);
+                    continue;
+                }
             }
-            int64:sub_idx = ((bitbuf >> 9u64) =>! int64) & (sub_size - 1i64);
-            entry = lit_tbl[sub_base + sub_idx];
-            flags = raw huff_flags(entry);
+            if (avail < MATCH_BITS) {
+                bitbuf = bitbuf | ((raw load_le64(src, in_pos)).value << (avail =>! uint64));
+                in_pos = in_pos +% ((63i64 -% avail) >> 3i64);
+                avail = avail | 56i64;
+            }
         }
 
-        int64:code_bits = (raw huff_bits(entry)) => int64;
-        if ((code_bits <= 0i64) || (code_bits > 15i64) || (avail < code_bits)) { break; }
-
-        if (flags == HUFF_FLAG_LITERAL) {
-            int64:next_avail = avail - code_bits;
-            CmpStatus:berr = raw charge_step(stream, lim, ticks, in_pos, next_avail, committed_in, 1i64, 0i64);
-            bitbuf = bitbuf >> (code_bits =>! uint64);
-            avail = next_avail;
-            if (berr != CmpStatus.Ok) {
-                drop fail_inflate(st, stream, berr);
-                break;
+        if ((raw huff_flags(entry)) == HUFF_FLAG_SUBTABLE) {
+            entry = lit_tbl[(raw sub_index(entry, bitbuf >> 9u64))];
+            if ((raw huff_flags(entry)) == HUFF_FLAG_LITERAL) {
+                out[pos] = entry =>! uint8;
+                pos = pos +% 1i64;
+                bitbuf = bitbuf >> ((raw huff_bits(entry)) => uint64);
+                avail = avail -% ((raw huff_bits(entry)) => int64);
+                continue;
             }
-            dst[out_pos] = entry =>! uint8;
-            if (!contiguous) {
-                CmpStatus:werr = raw ring_append(@st.ring, window, dst[out_pos...(out_pos + 1i64)]);
-                if (werr != CmpStatus.Ok) {
-                    drop fail_inflate(st, stream, werr);
-                    break;
-                }
-                stream.window_used = st.ring.window_have;
-            }
-            out_pos = out_pos + 1i64;
-        } else if (flags == HUFF_FLAG_LENGTH) {
-            if (st.dist_empty) {
-                bitbuf = bitbuf >> (code_bits =>! uint64);
-                avail = avail - code_bits;
-                drop fail_inflate(st, stream, CmpStatus.ErrDistanceInLiteralOnlyBlock);
-                break;
-            }
-            uint64:b1 = bitbuf >> (code_bits =>! uint64);
-            int64:a1 = avail - code_bits;
-            int64:len_extra = (raw huff_extra(entry)) => int64;
-            if (a1 < len_extra + 15i64) { break; }
-            int64:match_len = ((raw huff_val(entry)) => int64) + ((raw low_bits(b1, len_extra)) =>! int64);
-            b1 = b1 >> (len_extra =>! uint64);
-            a1 = a1 - len_extra;
-
-            uint32:dentry = dist_tbl[(b1 =>! int64) & 63i64];
-            uint32:dflags = raw huff_flags(dentry);
-            if (dflags == HUFF_FLAG_SUBTABLE) {
-                int64:ds_base = (raw huff_val(dentry)) => int64;
-                int64:ds_bits = (raw huff_extra(dentry)) => int64;
-                int64:ds_size = 1i64 << ds_bits;
-                if ((ds_bits < 1i64) || (ds_bits > 9i64)
-                    || (ds_base < 0i64) || (ds_base > dist_tbl.len - ds_size)) {
-                    break;
-                }
-                int64:ds_idx = ((b1 >> 6u64) =>! int64) & (ds_size - 1i64);
-                dentry = dist_tbl[ds_base + ds_idx];
-                dflags = raw huff_flags(dentry);
-            }
-            int64:dbits = (raw huff_bits(dentry)) => int64;
-            if ((dbits <= 0i64) || (dbits > 15i64) || (a1 < dbits)) { break; }
-            if (dflags != HUFF_FLAG_DIST) {
-                bitbuf = b1 >> (dbits =>! uint64);
-                avail = a1 - dbits;
-                drop fail_inflate(st, stream, CmpStatus.ErrInvalidDeflateSymbol);
-                break;
-            }
-            b1 = b1 >> (dbits =>! uint64);
-            a1 = a1 - dbits;
-            int64:d_extra = (raw huff_extra(dentry)) => int64;
-            if (a1 < d_extra) { break; }
-            int64:dist = ((raw huff_val(dentry)) => int64) + ((raw low_bits(b1, d_extra)) =>! int64);
-            b1 = b1 >> (d_extra =>! uint64);
-            a1 = a1 - d_extra;
-
-            bitbuf = b1;
-            avail = a1;
-
-            int64:max_hist = is (contiguous) : (out_pos + dict.len) : st.ring.window_have;
-            if ((dist <= 0i64) || (dist > DEFLATE_WINDOW_BYTES) || (dist > max_hist)) {
-                drop fail_inflate(st, stream, CmpStatus.ErrDistanceBeforeWindowStart);
-                break;
-            }
-            CmpStatus:m_berr = raw charge_step(stream, lim, ticks, in_pos, avail, committed_in, match_len, 0i64);
-            if (m_berr != CmpStatus.Ok) {
-                drop fail_inflate(st, stream, m_berr);
-                break;
-            }
-            CmpStatus:cerr = CmpStatus.Ok;
-            if (contiguous) {
-                cerr = raw contiguous_copy_match(dst, out_pos, dict, dist, match_len);
-            } else {
-                cerr = raw ring_copy_match(@st.ring, window, dst[out_pos...(out_pos + match_len)], dist, match_len);
-                stream.window_used = st.ring.window_have;
-            }
-            if (cerr != CmpStatus.Ok) {
-                drop fail_inflate(st, stream, cerr);
-                break;
-            }
-            out_pos = out_pos + match_len;
-        } else {
-            // EOB or ILLEGAL: hand unconsumed bits to the outer FSM.
+        }
+        if ((raw huff_flags(entry)) != HUFF_FLAG_LENGTH) { break; }
+        if (st.dist_empty) {
+            fault = CmpStatus.ErrDistanceInLiteralOnlyBlock;
             break;
         }
+
+        uint64:bits = bitbuf >> ((raw huff_bits(entry)) => uint64);
+        int64:used = (raw huff_bits(entry)) => int64;
+        int64:match_len = ((raw huff_val(entry)) => int64) +% (raw entry_extra(entry, bits));
+        bits = bits >> ((raw huff_extra(entry)) => uint64);
+        used = used +% ((raw huff_extra(entry)) => int64);
+
+        entry = dist_tbl[(bits =>! int64) & 63i64];
+        if ((raw huff_flags(entry)) == HUFF_FLAG_SUBTABLE) { entry = dist_tbl[(raw sub_index(entry, bits >> 6u64))]; }
+        if ((raw huff_flags(entry)) != HUFF_FLAG_DIST) {
+            fault = CmpStatus.ErrInvalidDeflateSymbol;
+            break;
+        }
+        bits = bits >> ((raw huff_bits(entry)) => uint64);
+        used = used +% ((raw huff_bits(entry)) => int64);
+        int64:dist = ((raw huff_val(entry)) => int64) +% (raw entry_extra(entry, bits));
+        used = used +% ((raw huff_extra(entry)) => int64);
+
+        // Both ways to copy refuse a distance that leads before all history.
+        if ((dist <= 0i64) || (dist > reach)) {
+            fault = CmpStatus.ErrDistanceBeforeWindowStart;
+        } else if (contiguous && (dist > pos)) {
+            fault = raw contiguous_copy_match(out, pos, dict, dist, match_len);
+        } else if (!(raw copy_match(out, pos, dist, match_len, ring, window))) {
+            fault = CmpStatus.ErrDistanceBeforeWindowStart;
+        }
+        if (fault != CmpStatus.Ok) { break; }
+        bitbuf = bits >> ((raw huff_extra(entry)) => uint64);
+        avail = avail -% used;
+        pos = pos + match_len;
     }
 
-    st.bitbuf = bitbuf;
+    st.bitbuf = raw low_bits(bitbuf, avail);
     st.bitavail = avail;
     <-in_pos_ptr = in_pos;
-    <-out_pos_ptr = out_pos;
+    <-out_pos_ptr = base + pos;
+    CmpStatus:err = raw charge_step(stream, lim, ticks, in_pos, avail, committed_in, pos - start, 0i64);
+    if ((err == CmpStatus.Ok) && (!contiguous) && (pos > 0i64)) {
+        err = raw ring_append(@st.ring, window, out[0i64...pos]);
+        stream.window_used = st.ring.window_have;
+    }
+    if (err == CmpStatus.Ok) { err = fault; }
+    if (err != CmpStatus.Ok) { drop fail_inflate(st, stream, err); }
     pass NIL;
 };
 

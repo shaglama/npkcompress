@@ -1,5 +1,5 @@
-# External corpora: SHA-256, URL, and the file's place below ~/.cache/npkcompress/corpora.
-# tests/wp24_api.py --fetch gets what is missing. No gate uses the network.
+# External corpora: SHA-256, URL, and the place below ~/.cache/npkcompress/corpora.
+# tests/corpora.py describes the format and downloads what is missing. No gate uses the network.
 0294b244c95a8342c01b00010cf34abdcabc7c6a34fd0fe1bd963917537bfdc8  http://www.schaik.com/pngsuite/PngSuite-2017jul19.tgz  pngsuite/PngSuite-2017jul19.tgz
 6e441a6c94788318fa02b6d0a633aa29eebe27b69c6567eb1e59b4edc68ed70e  https://cdn.jsdelivr.net/npm/@fontsource/inter@5.3.2/files/inter-cyrillic-400-normal.woff  fonts/inter-cyrillic-400-normal.woff
 f0bb586459ce8f09b238285040f17e3e9e9538b2c5a7aae0775194e33c36c3c3  https://cdn.jsdelivr.net/npm/@fontsource/inter@5.3.2/files/inter-cyrillic-400-normal.woff2  fonts/inter-cyrillic-400-normal.woff2
@@ -60,3 +60,35 @@ daeaf53a3887e551d8212d225dd1ca63b3a9eadda0290dc4a8814e1d439840ad  https://cdn.js
 5725eacca97303d8bce26f76cfcaee4393295bbf93c1eb6c3e5e4f260b2da189  https://cdn.jsdelivr.net/npm/@fontsource/roboto@5.3.1/files/roboto-latin-ext-400-normal.woff2  fonts/roboto-latin-ext-400-normal.woff2
 f2ea9c12d2fe9bd3a9589b02ad2c0909da88f30938c91adc838c4f4098f9f9e0  https://cdn.jsdelivr.net/npm/@fontsource-variable/source-serif-4@5.3.2/files/source-serif-4-latin-opsz-normal.woff2  fonts/source-serif-4-latin-opsz-normal.woff2
 b4f56ddc9873487f1c9a3ad5bbce31982fe89b951f57e4604f62b4c8a540fb19  https://cdn.jsdelivr.net/npm/@fontsource-variable/source-serif-4@5.3.2/files/source-serif-4-latin-wght-italic.woff2  fonts/source-serif-4-latin-wght-italic.woff2
+7467306ee0feed4971260f3c87421154a05be571d944e9cb021a5713700c38f0  https://web.archive.org/web/20261208120527id_/https://corpus.canterbury.ac.nz/resources/cantrbry.tar.gz#alice29.txt  canterbury/alice29.txt
+eaa3526fe53859f34ecdf255712f9ecf0b2c903451d4755b2edaa2e2599cb0fc  https://web.archive.org/web/20261208120527id_/https://corpus.canterbury.ac.nz/resources/cantrbry.tar.gz#asyoulik.txt  canterbury/asyoulik.txt
+e0cd21cef5b6c4069461e949be100080c3ce887de6f1dd8626c480528efaaf61  https://web.archive.org/web/20261208120527id_/https://corpus.canterbury.ac.nz/resources/cantrbry.tar.gz#cp.html  canterbury/cp.html
+85d73e354cc50cec76cb5a50537cf8dc035f8cbb8480f9e1cbe2f7d6c23393c7  https://web.archive.org/web/20261208120527id_/https://corpus.canterbury.ac.nz/resources/cantrbry.tar.gz#fields.c  canterbury/fields.c
+1b0805dfc0ae706b35aac2bb4e15f02485efd24dda5dbd29de7b2f84d1a88c15  https://web.archive.org/web/20261208120527id_/https://corpus.canterbury.ac.nz/resources/cantrbry.tar.gz#grammar.lsp  canterbury/grammar.lsp
+9af47239ca29dfe20e633f80bbbb9a4cc9783d0803d7b2b5626f42e4c3790420  https://web.archive.org/web/20261208120527id_/https://corpus.canterbury.ac.nz/resources/cantrbry.tar.gz#kennedy.xls  canterbury/kennedy.xls
+5314ba1dbb03f471df88bec6cd120a938ef60d0fd3511c5c1dce61bf7463245f  https://web.archive.org/web/20261208120527id_/https://corpus.canterbury.ac.nz/resources/cantrbry.tar.gz#lcet10.txt  canterbury/lcet10.txt
+07e2e0b461af78c7c647cb53dab39de560198e16f799b4516eccf0fbd69f764c  https://web.archive.org/web/20261208120527id_/https://corpus.canterbury.ac.nz/resources/cantrbry.tar.gz#plrabn12.txt  canterbury/plrabn12.txt
+0ec3a75089bb52342813496b17e51377bc9eba3cb519a444d67025354841d650  https://web.archive.org/web/20261208120527id_/https://corpus.canterbury.ac.nz/resources/cantrbry.tar.gz#ptt5  canterbury/ptt5
+ee5733cd76ecc2f9d8ff156adc3c02a7a851051dcf43a2d56ff4ee4ff606bdb3  https://web.archive.org/web/20261208120527id_/https://corpus.canterbury.ac.nz/resources/cantrbry.tar.gz#sum  canterbury/sum
+c58aeb5d2d1e12751d47e7412b45784405fc30a5671b03d480fa05776e183619  https://web.archive.org/web/20261208120527id_/https://corpus.canterbury.ac.nz/resources/cantrbry.tar.gz#xargs.1  canterbury/xargs.1
+b24c37886142e11d0ee687db6ab06f936207aa7f2ea1fd1d9a36763c7a507e6a  http://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip#dickens  silesia/dickens
+657fc3764b0c75ac9de9623125705831ebbfbe08fed248df73bc2dc66e2a963b  http://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip#mozilla  silesia/mozilla
+68637ed52e3e4860174ed2dc0840ac77d5f1a60abbcb13770d5754e3774d53e6  http://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip#mr  silesia/mr
+fc63a31770947b8c2062d3b19ca94c00485a232bb91b502021948fee983e1635  http://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip#nci  silesia/nci
+e7ee013880d34dd5208283d0d3d91b07f442e067454276095ded14f322a656eb  http://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip#ooffice  silesia/ooffice
+60f027179302ca3ad87c58ac90b6be72ec23588aaa7a3b7fe8ecc0f11def3fa3  http://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip#osdb  silesia/osdb
+0eac0114a3dfe6e2ee1f345a0f79d653cb26c3bc9f0ed79238af4933422b7578  http://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip#reymont  silesia/reymont
+93ba07bc44d8267789c1d911992f40b089ffa2140b4a160fac11ccae9a40e7b2  http://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip#samba  silesia/samba
+c2d0ea2cc59d4c21b7fe43a71499342a00cbe530a1d5548770e91ecd6214adcc  http://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip#sao  silesia/sao
+6a68f69b26daf09f9dd84f7470368553194a0b294fcfa80f1604efb11143a383  http://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip#webster  silesia/webster
+7de9fce1405dc44ae5e6813ed21cd5751e761bd4265655a005d39b9685d1c9ad  http://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip#x-ray  silesia/x-ray
+0e82e54e695c1938e4193448022543845b33020c8be6bf3bf3ead2224903e08c  http://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip#xml  silesia/xml
+fabf4df822edb6d7f7cf7c5d060248c51f6407c3fc3ff8d4563ba94c28454a1b  https://raw.githubusercontent.com/google/wuffs/95e13efaa125dedbf206e2e26c1b83054fd267a5/test/data/artificial-deflate/backref-crosses-blocks.deflate  wuffs-artificial-deflate/backref-crosses-blocks.deflate
+7c9b70ec04283102826c38358f7ea8378bb644f9ba72d302e5d6a3d20b512031  https://raw.githubusercontent.com/google/wuffs/95e13efaa125dedbf206e2e26c1b83054fd267a5/test/data/artificial-deflate/degenerate-huffman-0-bit.deflate  wuffs-artificial-deflate/degenerate-huffman-0-bit.deflate
+a356b764c923248f1db9ea807f435cf82910ae6d0a2024f3836d342af88603f0  https://raw.githubusercontent.com/google/wuffs/95e13efaa125dedbf206e2e26c1b83054fd267a5/test/data/artificial-deflate/degenerate-huffman-1-bit.deflate  wuffs-artificial-deflate/degenerate-huffman-1-bit.deflate
+60618406028da59f4d562ee8c94f0a50ceddf33815b7fd2db00458cac723ea9d  https://raw.githubusercontent.com/google/wuffs/95e13efaa125dedbf206e2e26c1b83054fd267a5/test/data/artificial-deflate/distance-32768.deflate  wuffs-artificial-deflate/distance-32768.deflate
+ed3afb34bc519d2e64a2008e0f39dc812a7d7da047881bdda41952c0c1215652  https://raw.githubusercontent.com/google/wuffs/95e13efaa125dedbf206e2e26c1b83054fd267a5/test/data/artificial-deflate/distance-code-31.deflate  wuffs-artificial-deflate/distance-code-31.deflate
+eaf00db859c5030783bf8f57795c4376674e650de811152186fa424caa81fe2c  https://raw.githubusercontent.com/google/wuffs/95e13efaa125dedbf206e2e26c1b83054fd267a5/test/data/artificial-deflate/huffman-primlen-9.deflate  wuffs-artificial-deflate/huffman-primlen-9.deflate
+13a0d18d8bca440c4617d88c2236913f53eedebc50e469be472edd4280c697e5  https://raw.githubusercontent.com/madler/zlib/v1.3.1/test/infcover.c  zlib-infcover/infcover.c
+f6c2b91736dc1fc0ebd1326af582063e92f604dc9360a2457e43d1789ddfd292  https://github.com/google/brotli/tree/eb91887887564007363be8e098a1809bae3967b0  brotli/upstream/
+576341f71f9efbff3fb08e44fa16923bb68347d324a02861e77d32f46b5a6623  https://github.com/facebook/zstd/tree/9943ea1f2693dc150750b9b90ab728544431091d  zstd/

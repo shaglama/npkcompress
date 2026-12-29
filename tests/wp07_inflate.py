@@ -258,7 +258,31 @@ def build_edge_vectors() -> list[tuple[str, bytes]]:
         ),
     ))
 
-    # 9. Larger multi-kilobyte raw DEFLATE streams exercising the 64-bit fast loop & 32 KiB window wrap.
+    # 9. The longest codes in a row: two literals, a match and its distance take 9 + 9 + 15 + 5 + 15 + 13 bits,
+    #    more than one refill of the 64-bit buffer holds.
+    lit = [1, 2, 3, 4, 5, 6, 7, 9, 9, 9, 10, 11, 12, 13, 14]
+    dist = {sym: min(sym - 13, 15) for sym in range(14, 30)}
+    lit_codes = canonical_msb_codes({**dict(enumerate(lit)), 256: 15, 284: 15}, 284)
+    dist_codes = canonical_msb_codes(dist, 29)
+
+    def body_longest(bp: BitPacker) -> None:
+        for _ in range(200):
+            bp.put_msb(*lit_codes[8]).put_msb(*lit_codes[9]).put_msb(*lit_codes[284]).put(30, 5).put_msb(*dist_codes[29]).put(8191, 13)
+        bp.put_msb(*lit_codes[256])
+
+    history = bytes((i * i >> 3) & 0xFF for i in range(33_000))
+    vecs.append((
+        "edge:longest_codes",
+        BitPacker().put(0, 1).put(0, 2).put_bytes(struct.pack("<HH", len(history), 0xFFFF ^ len(history)) + history).finish()
+        + make_dynamic(
+            285, 30, {**{sym: 4 for sym in range(1, 16)}, 0: 5, 18: 5},
+            [(l, 0, 0) for l in lit] + [(18, 138 - 11, 7), (18, 103 - 11, 7), (15, 0, 0), (18, 27 - 11, 7), (15, 0, 0), (18, 14 - 11, 7)]
+            + [(l, 0, 0) for l in dist.values()],
+            body_longest,
+        ),
+    ))
+
+    # 10. Larger multi-kilobyte raw DEFLATE streams exercising the 64-bit fast loop & 32 KiB window wrap.
     payload = (
         b"Nitpick npkcompress Sans-I/O RFC 1951 fast-loop verification! " * 600
         + bytes((i * 73 + 19) & 0xFF for i in range(4096))

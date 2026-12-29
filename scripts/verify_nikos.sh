@@ -22,6 +22,9 @@
 # `if (a || b) { return }`: npkc keeps such a condition as a flag in memory, and
 # NIKOS would not learn that neither holds behind it.
 #
+# NIKOS_KEEP=DIR keeps the analyzed IR and the results as DIR/PROGRAM.ENTRY.ll and
+# .DOMAIN.db. tests/wp25_proofs.py finds in them what no harness reaches.
+#
 # Limit: sroa runs before NIKOS and deletes a store past the end of a stack
 # array that nothing reads. npkc guards every index, so its output has no such
 # store without a trap in front of it.
@@ -108,6 +111,10 @@ done
 failed=0
 for job in "${jobs[@]}"; do wait "$job" || failed=1; done
 (( failed == 0 )) || exit 1
+if [[ -n "${NIKOS_KEEP:-}" ]]; then
+  cp "$work/pp.ll" "$NIKOS_KEEP/$name.$entry.ll"
+  for domain in $domains; do cp "$work/$domain.db" "$NIKOS_KEEP/$name.$entry.$domain.db"; done
+fi
 python3 -I "$scripts/nikos_gate.py" judge "${record[@]}" "$record_file" "$name" "$entry" "${results[@]}"
 
 # The Phase-0 counts describe npkc's IR as it is, with the loops cut short, so

@@ -20,7 +20,6 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import ctypes
 from compression import zstd
-import hashlib
 from itertools import product
 from pathlib import Path
 import random
@@ -30,6 +29,7 @@ import subprocess
 import tempfile
 import time
 
+from corpora import CORPORA, folder_hash, lock
 from wp18_fse_huf import (
     LL_BASE, LL_DEFAULT_NORM, LL_EXTRA, ML_BASE, ML_DEFAULT_NORM, ML_EXTRA, OF_DEFAULT_NORM,
     load_corpora, ref_build_fse_dtable, ref_read_ncount)
@@ -41,11 +41,10 @@ from wp19_zstd_dec import (
     window_size)
 
 SEED = 0x5A535132
-CORPORA = Path.home() / ".cache/npkcompress/corpora"
+CORPUS = "zstd/"
 
-# decodecorpus of facebook/zstd 9943ea1f (2026-12-21): seed, frames, options.
+# decodecorpus of facebook/zstd: seed, frames, options.
 CORPUS_SETS = ((20, 300, "--max-content-size-log=17"), (21, 60, ""), (22, 600, "--max-content-size-log=12"))
-CORPUS_SHA = "576341f71f9efbff3fb08e44fa16923bb68347d324a02861e77d32f46b5a6623"
 GOLDEN_GOOD = {"block-128k", "empty-block", "rle-first-block", "zeroSeq_2B"}
 GOLDEN_BAD = {
     "huf_weights_symbol12": FSE_TABLE, "huf_weights_symbol20": FSE_TABLE, "off0.bin": REP_ZERO,
@@ -1043,14 +1042,6 @@ def add_libzstd(s: Suite, seeds: list[tuple[bytes, bytes]]) -> tuple[int, int]:
     return plain, turn - plain
 
 
-def corpus_hash(folder: Path) -> str:
-    total = hashlib.sha256()
-    for path in sorted(p for p in folder.rglob("*") if p.is_file()):
-        data = path.read_bytes()
-        total.update(f"{path.relative_to(folder)} {len(data)}\n".encode() + data)
-    return total.hexdigest()
-
-
 def make_corpus(source: Path) -> None:
     """The explicit step that fills the cache. The checkout is copied, not changed."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -1067,10 +1058,10 @@ def make_corpus(source: Path) -> None:
             (new / kind).mkdir()
             for path in (source / "tests" / kind).glob("*.zst"):
                 shutil.copy(path, new / kind)
-        found = corpus_hash(new)
-        if found != CORPUS_SHA:
-            raise SystemExit(f"not installed: this source gives {found}, the gate wants {CORPUS_SHA}")
-        target = CORPORA / "zstd"
+        found, wanted = folder_hash(new), lock()[CORPUS][0]
+        if found != wanted:
+            raise SystemExit(f"not installed: this source gives {found}, corpora.lock wants {wanted}")
+        target = CORPORA / CORPUS
         if target.exists():
             raise SystemExit(f"{target} exists already")
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1079,8 +1070,8 @@ def make_corpus(source: Path) -> None:
 
 
 def add_corpus(s: Suite, seeds: list[tuple[bytes, bytes]]) -> dict[str, int]:
-    folder = CORPORA / "zstd"
-    assert corpus_hash(folder) == CORPUS_SHA, f"{folder} is not the recorded corpus"
+    folder = CORPORA / CORPUS
+    assert folder_hash(folder) == lock()[CORPUS][0], f"{folder} is not the corpus that corpora.lock names"
     seen = {"frames": 0, "bytes": 0}
     for seed, count, _ in CORPUS_SETS:
         frames = sorted((folder / f"decodecorpus-{seed}/frames").iterdir())
@@ -1197,7 +1188,7 @@ def main() -> None:
     if args.make_corpus:
         make_corpus(args.make_corpus)
         return
-    if not (CORPORA / "zstd").is_dir() and not args.bench:
+    if not (CORPORA / CORPUS).is_dir() and not args.bench:
         raise SystemExit(f"AT-CMP-16 SKIPPED: {CORPORA / 'zstd'} is missing, run --make-corpus with a facebook/zstd checkout")
 
     here = Path(__file__).resolve()

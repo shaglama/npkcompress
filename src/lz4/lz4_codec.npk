@@ -10,6 +10,7 @@ pub use "../checksum/xxhash.npk".*;
 // little-endian offset and a match. The last sequence stops after its literals.
 fixed int64:MIN_MATCH       = 4i64;
 fixed int64:LONG_LENGTH     = 15i64;       // a token field of 15 is continued in length bytes
+fixed int64:LONGER_MATCH    = 274i64;      // 15 + 255 + 4: that length byte is not the last one
 fixed int64:MAX_OFFSET      = 65535i64;
 fixed int64:LAST_LITERALS   = 5i64;        // encoder rule: the block ends with 5 literals
 fixed int64:MATCH_MARGIN    = 12i64;       // encoder rule: no match starts in the last 12 bytes
@@ -85,20 +86,28 @@ func:decode_sequences = StepOutcome(fixed uint8[]:src, bool:whole, uint8[]:dst, 
         int64:mcode = token & 15i64;
         int64:in_pos = ip + 1i64;
 
-        // A sequence without length bytes takes at most 14 literals and an 18-byte
-        // match. With 64 bytes of room it is copied in pieces of 16; what follows
-        // overwrites the bytes past its end.
-        if ((lit != LONG_LENGTH) && (mcode != LONG_LENGTH)
-            && (src.len - in_pos >= 18i64) && (dst.len - op >= 64i64)) {
-            int64:at = in_pos + lit;
-            int64:dist = (src[at] => int64) | ((src[at + 1i64] => int64) << 8i64);
-            int64:pos = op + lit;
-            if ((dist >= 16i64) && (dist <= pos)) {
+        // Up to 14 literals, and a match with at most one length byte. With 16 bytes of room
+        // behind it all is copied in pieces of 16; what follows overwrites the bytes past its end.
+        if ((lit != LONG_LENGTH) && (src.len -% in_pos >= 18i64) && (dst.len -% op >= 64i64)) {
+            int64:at = in_pos +% lit;
+            int64:dist = (src[at] => int64) | ((src[at +% 1i64] => int64) << 8i64);
+            int64:pos = op +% lit;
+            int64:n = mcode +% MIN_MATCH;
+            int64:next = at +% 2i64;
+            if (mcode == LONG_LENGTH) {
+                n = n +% (src[next] => int64);
+                next = next +% 1i64;
+            }
+            if ((dist >= 16i64) && (dist <= pos) && (n < LONGER_MATCH) && (dst.len -% pos >= n +% 16i64)) {
                 drop copy_16(dst, op, src, in_pos);
-                drop copy_16(dst, pos, dst, pos - dist);
-                drop copy_16(dst, pos + 16i64, dst, pos + 16i64 - dist);
-                ip = at + 2i64;
-                op = pos + mcode + MIN_MATCH;
+                drop copy_16(dst, pos, dst, pos -% dist);
+                int64:made = 16i64;
+                while (made < n) decreases (n - made) {
+                    drop copy_16(dst, pos +% made, dst, pos +% made -% dist);
+                    made = made +% 16i64;
+                }
+                ip = next;
+                op = pos +% n;
                 continue;
             }
         }

@@ -48,6 +48,50 @@ pub func:nikos_proof_harness = int32() never fails {
     pass 0i32;
 };
 
+// What cmp_free_output allows, cmp_advance takes, wherever the input stands by then. Of an
+// empty allowance for input it also takes no byte more.
+func:free_output_test = int32() never fails {
+    int64[6]:outs = [0i64, 1i64, 65535i64, 65536i64, 200000i64, BIG];
+    int64[4]:ins = [0i64, 1i64, 40000i64, BIG];
+    int64[5]:ratios = [0i64, 1i64, 2i64, 1000i64, 1048576i64];
+    int64[4]:budgets = [0i64, 1i64, 70000i64, BIG];
+    int64[3]:mosts = [100i64, 200000i64, BIG];
+    int64[3]:reads = [0i64, 1i64, 65536i64];
+    int64:n = 0i64;
+    while (n < 4320i64) decreases (4320i64 - n) {
+        CompressLimits:lim = raw limits();
+        lim.max_expansion_ratio = ratios[(n / 24i64) % 5i64];
+        lim.max_output_bytes = mosts[(n / 480i64) % 3i64];
+        lim.max_ticks = budgets[(n / 120i64) % 4i64];
+        CmpStream:st = CmpStream{ id: StreamId{ i: 1i64 }, active: true, kind: CodecKind.Zlib, level: -1i32, dict: NO_DICT,
+            err: CmpStatus.Ok, total_in: ins[(n / 6i64) % 4i64], total_out: outs[n % 6i64], window_used: 0i64 };
+        TickBudget:t = raw cmp_tick_budget(lim);
+        int64:consumed = reads[n / 1440i64];
+        int64:free = raw cmp_free_output(@st, lim, @t, consumed);
+        if (free < 0i64) { pass 14i32; }
+        if (free > 0i64) {
+            CmpStream:a = st;
+            TickBudget:ta = t;
+            if ((raw cmp_advance(@a, lim, @ta, 0i64, free, 0i64)) != CmpStatus.Ok) { pass 15i32; }
+            if ((raw cmp_advance(@a, lim, @ta, consumed, 0i64, 0i64)) != CmpStatus.Ok) { pass 16i32; }
+        }
+        if ((consumed == 0i64) && (free < BIG)) {
+            CmpStream:b = st;
+            TickBudget:tb = t;
+            if ((raw cmp_advance(@b, lim, @tb, 0i64, free + 1i64, 0i64)) == CmpStatus.Ok) { pass 17i32; }
+        }
+        n = n + 1i64;
+    }
+    CmpStream:bad = CmpStream{ id: StreamId{ i: 1i64 }, active: true, kind: CodecKind.Zlib, level: -1i32, dict: NO_DICT,
+        err: CmpStatus.ErrInvalidHeader, total_in: 0i64, total_out: 0i64, window_used: 0i64 };
+    CompressLimits:lim = raw limits();
+    TickBudget:t = raw cmp_tick_budget(lim);
+    if ((raw cmp_free_output(@bad, lim, @t, 0i64)) != 0i64) { pass 18i32; }
+    bad.err = CmpStatus.Ok;
+    if ((raw cmp_free_output(@bad, lim, @t, -1i64)) != 0i64) { pass 19i32; }
+    pass 0i32;
+};
+
 func:store_test = int32() never fails {
     CompressLimits:lim = raw limits();
     lim.max_expansion_ratio = BIG;
@@ -167,6 +211,8 @@ func:capacity_test = int32() never fails {
 func:main = int32(cstring[]:argv) {
     if (argv.len < 0i64) { exit 90i32; }
     int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { exit rc; }
+    rc = raw free_output_test();
     if (rc != 0i32) { exit rc; }
     rc = raw store_test();
     if (rc != 0i32) { exit rc; }

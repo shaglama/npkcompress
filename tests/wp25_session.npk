@@ -1,0 +1,580 @@
+// WP-25: the NIKOS harnesses that go through the facade. Each entry point has one codec, as the
+// analysis of a session follows every branch that its codec has. tests/wp25_proofs.py
+// analyzes them all, and here main runs them.
+//
+// The bytes and flush modes are veiled, and for decoders the length as well, so that NIKOS covers
+// every stream of up to ROOM bytes. NIKOS compares an index with the least size that a block can
+// have. So the output buffer has a known size, as Zstd takes the size of a table from it, and
+// a window whose size the stream chooses gets a quota of one byte, which leaves one size. The
+// harnesses of the ring decoders themselves have windows of 64 KiB.
+mod:wp25_session;
+
+use "../src/api/npkcompress_api.npk".*;
+use "../src/lzw/lzw_codec.npk".{lzw_tiff_config};
+use "../src/deflate/zlib_gzip.npk".{gzip_dec_init, gzip_last_header};
+use "../src/session/bit_io.npk".{EMPTY_READER, peek_bits};
+
+fixed int32:DECODE = -1i32;             // instead of a level
+fixed int64:ANY_SIZE = -1i64;
+fixed int64:NO_WINDOW = -2i64;          // the stream needs a window above the quota
+fixed int64:WIDE = 1048576i64;
+fixed int64:ROOM = 200000i64;           // for a stream, and for what becomes of it
+fixed int64:MOST_TICKS = 1099511627776i64;
+fixed uint8[1]:NO_WORD = [0u8];
+
+// NIKOS forgets what the bytes are, and they stay as they are: no square leaves
+// 3 when it is divided by 7.
+func:veil = NIL(uint8[]:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if ((i * i) % 7i64 == 3i64) { b[i] = (i & 255i64) =>! uint8; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// The same for a length: to NIKOS it is anything from 0 to `most`.
+func:veil_length = int64(int64:n, int64:most) never fails {
+    int64:v = n;
+    int64:i = 0i64;
+    while (i <= most) decreases (most - i) {
+        if ((i * i) % 7i64 == 3i64) { v = i; }
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+// And for a flush mode.
+func:veil_flush = FlushMode(FlushMode:mode) never fails {
+    FlushMode:f = mode;
+    int64:i = 0i64;
+    while (i < 7i64) decreases (7i64 - i) {
+        if ((i * i) % 7i64 == 3i64) { f = FlushMode.NoFlush; }
+        if ((i * i) % 7i64 == 5i64) { f = FlushMode.SyncFlush; }
+        if ((i * i) % 7i64 == 6i64) { f = FlushMode.Finish; }
+        i = i + 1i64;
+    }
+    pass f;
+};
+
+func:make_limits = CompressLimits(int64:window) pure never fails {
+    pass CompressLimits{ max_output_bytes: ROOM, max_window_bytes: window, max_expansion_ratio: 1048576i64,
+                         max_members: 2i64, max_header_bytes: 64i64, max_ticks: MOST_TICKS };
+};
+
+// The stream at the start of a buffer that holds more, and all of it veiled.
+func:spread = buffer(fixed uint8[]:src) never fails {
+    buffer:b = buffer_new(ROOM);
+    int64:i = 0i64;
+    while (i < src.len) decreases (src.len - i) { b[i] = src[i]; i = i + 1i64; }
+    drop veil(b[0i64...ROOM]);
+    pass b;
+};
+
+// An encoder gets the length as it is. An unknown one makes its analysis ten times as long,
+// and it reaches the same code.
+func:input_length = int64(int32:level, int64:n) never fails {
+    if (level >= 0i32) { pass n; }
+    pass raw veil_length(n, ROOM);
+};
+
+// `word` is a dictionary, or empty. The input goes in up to `cut`, and then the rest.
+func:stream = int32(CodecKind:kind, int32:level, fixed uint8[]:word, fixed uint8[]:src, int64:cut, int64:quota,
+                    int64:size) never fails {
+    buffer:in_room = raw spread(src);
+    buffer:out = buffer_new(ROOM);
+    int64:n = raw input_length(level, src.len);
+    CompressSession:s = raw cmp_session_new(raw make_limits(quota));
+    DictId:dict = NO_DICT;
+    if (word.len > 0i64) { dict = raw cmp_dict_load(@s, kind, word); }
+    StreamId:id = NO_STREAM;
+    if (level < 0i32) {
+        id = raw cmp_open_decoder(@s, kind, dict);
+    } else {
+        id = raw cmp_open_encoder(@s, kind, level, dict);
+    }
+    int64:used = 0i64;
+    int64:made = 0i64;
+    if (cut > 0i64) {
+        StepOutcome:a = raw cmp_step(@s, id, in_room[0i64...cut], out[0i64...ROOM], raw veil_flush(FlushMode.NoFlush));
+        if ((a.bytes_read < 0i64) || (a.bytes_read > cut) || (a.bytes_written < 0i64) || (a.bytes_written > ROOM)) { pass 1i32; }
+        used = a.bytes_read;
+        made = a.bytes_written;
+    }
+    if (n < used) { pass 1i32; }
+    StepOutcome:r = raw cmp_step(@s, id, in_room[used...n], out[made...ROOM], raw veil_flush(FlushMode.Finish));
+    if (size == NO_WINDOW) {
+        if (r.err != CmpStatus.ErrWindowLimitExceeded) { pass 1i32; }
+    } else {
+        if (r.status != StepStatus.StreamDone) { pass 1i32; }
+        if ((size >= 0i64) && (r.total_out != size)) { pass 2i32; }
+    }
+    drop cmp_reset(@s, id);
+    drop cmp_close(@s, id);
+    pass 0i32;
+};
+
+func:whole = int32(CodecKind:kind, int32:level, fixed uint8[]:word, fixed uint8[]:src, int64:size) never fails {
+    buffer:in_room = raw spread(src);
+    buffer:out = buffer_new(ROOM);
+    int64:n = raw input_length(level, src.len);
+    CompressSession:s = raw cmp_session_new(raw make_limits(WIDE));
+    DictId:dict = NO_DICT;
+    if (word.len > 0i64) { dict = raw cmp_dict_load(@s, kind, word); }
+    StepOutcome:r = is (level < 0i32) : (raw cmp_decode_all(@s, kind, dict, in_room[0i64...n], out[0i64...ROOM]))
+                                      : (raw cmp_encode_all(@s, kind, level, dict, in_room[0i64...n], out[0i64...ROOM]));
+    if (r.status != StepStatus.StreamDone) { pass 1i32; }
+    if ((size >= 0i64) && (r.total_out != size)) { pass 2i32; }
+    pass 0i32;
+};
+
+pub func:nikos_deflate_decoder = int32() never fails {
+    uint8[20]:src = [
+        43u8, 201u8, 204u8, 73u8, 85u8, 40u8, 65u8, 33u8, 116u8, 192u8, 100u8, 177u8, 66u8, 98u8, 94u8,
+        10u8, 132u8, 165u8, 7u8, 0u8];
+    int32:rc = raw stream(CodecKind.DeflateRaw, DECODE, NO_WORD[0i64...0i64], src[0i64...20i64], 0i64, WIDE, 37i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_deflate_decode_all = int32() never fails {
+    uint8[20]:src = [
+        43u8, 201u8, 204u8, 73u8, 85u8, 40u8, 65u8, 33u8, 116u8, 192u8, 100u8, 177u8, 66u8, 98u8, 94u8,
+        10u8, 132u8, 165u8, 7u8, 0u8];
+    int32:rc = raw whole(CodecKind.DeflateRaw, DECODE, NO_WORD[0i64...0i64], src[0i64...20i64], 37i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_deflate_encoder = int32() never fails {
+    uint8[37]:src = [
+        116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8,
+        32u8, 116u8, 105u8, 108u8, 101u8, 44u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8,
+        110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8];
+    int32:rc = raw stream(CodecKind.DeflateRaw, 1i32, NO_WORD[0i64...0i64], src[0i64...37i64], 0i64, WIDE, ANY_SIZE);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_deflate_encode_all = int32() never fails {
+    uint8[37]:src = [
+        116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8,
+        32u8, 116u8, 105u8, 108u8, 101u8, 44u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8,
+        110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8];
+    int32:rc = raw whole(CodecKind.DeflateRaw, 1i32, NO_WORD[0i64...0i64], src[0i64...37i64], ANY_SIZE);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_zlib_decoder = int32() never fails {
+    uint8[26]:src = [
+        120u8, 156u8, 43u8, 201u8, 204u8, 73u8, 85u8, 40u8, 65u8, 33u8, 116u8, 192u8, 100u8, 177u8,
+        66u8, 98u8, 94u8, 10u8, 132u8, 165u8, 7u8, 0u8, 255u8, 229u8, 13u8, 72u8];
+    int32:rc = raw stream(CodecKind.Zlib, DECODE, NO_WORD[0i64...0i64], src[0i64...26i64], 0i64, WIDE, 37i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_zlib_decode_all = int32() never fails {
+    uint8[26]:src = [
+        120u8, 156u8, 43u8, 201u8, 204u8, 73u8, 85u8, 40u8, 65u8, 33u8, 116u8, 192u8, 100u8, 177u8,
+        66u8, 98u8, 94u8, 10u8, 132u8, 165u8, 7u8, 0u8, 255u8, 229u8, 13u8, 72u8];
+    int32:rc = raw whole(CodecKind.Zlib, DECODE, NO_WORD[0i64...0i64], src[0i64...26i64], 37i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_zlib_encoder = int32() never fails {
+    uint8[37]:src = [
+        116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8,
+        32u8, 116u8, 105u8, 108u8, 101u8, 44u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8,
+        110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8];
+    int32:rc = raw stream(CodecKind.Zlib, 1i32, NO_WORD[0i64...0i64], src[0i64...37i64], 0i64, WIDE, ANY_SIZE);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_zlib_encode_all = int32() never fails {
+    uint8[37]:src = [
+        116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8,
+        32u8, 116u8, 105u8, 108u8, 101u8, 44u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8,
+        110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8];
+    int32:rc = raw whole(CodecKind.Zlib, 1i32, NO_WORD[0i64...0i64], src[0i64...37i64], ANY_SIZE);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_gzip_decoder = int32() never fails {
+    uint8[38]:src = [
+        31u8, 139u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 43u8, 201u8, 204u8, 73u8, 85u8, 40u8, 65u8,
+        33u8, 116u8, 192u8, 100u8, 177u8, 66u8, 98u8, 94u8, 10u8, 132u8, 165u8, 7u8, 0u8, 134u8, 173u8,
+        223u8, 153u8, 37u8, 0u8, 0u8, 0u8];
+    int32:rc = raw stream(CodecKind.Gzip, DECODE, NO_WORD[0i64...0i64], src[0i64...38i64], 0i64, WIDE, 37i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_gzip_decode_all = int32() never fails {
+    uint8[38]:src = [
+        31u8, 139u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 43u8, 201u8, 204u8, 73u8, 85u8, 40u8, 65u8,
+        33u8, 116u8, 192u8, 100u8, 177u8, 66u8, 98u8, 94u8, 10u8, 132u8, 165u8, 7u8, 0u8, 134u8, 173u8,
+        223u8, 153u8, 37u8, 0u8, 0u8, 0u8];
+    int32:rc = raw whole(CodecKind.Gzip, DECODE, NO_WORD[0i64...0i64], src[0i64...38i64], 37i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_gzip_encoder = int32() never fails {
+    uint8[37]:src = [
+        116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8,
+        32u8, 116u8, 105u8, 108u8, 101u8, 44u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8,
+        110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8];
+    int32:rc = raw stream(CodecKind.Gzip, 1i32, NO_WORD[0i64...0i64], src[0i64...37i64], 0i64, WIDE, ANY_SIZE);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_gzip_encode_all = int32() never fails {
+    uint8[37]:src = [
+        116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8,
+        32u8, 116u8, 105u8, 108u8, 101u8, 44u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8,
+        110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8];
+    int32:rc = raw whole(CodecKind.Gzip, 1i32, NO_WORD[0i64...0i64], src[0i64...37i64], ANY_SIZE);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_lzw_decoder = int32() never fails {
+    uint8[5]:src = [2u8, 2u8, 140u8, 93u8, 0u8];
+    int32:rc = raw stream(CodecKind.LzwGif, DECODE, NO_WORD[0i64...0i64], src[0i64...5i64], 0i64, WIDE, 5i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_lzw_decode_all = int32() never fails {
+    uint8[5]:src = [2u8, 2u8, 140u8, 93u8, 0u8];
+    int32:rc = raw whole(CodecKind.LzwGif, DECODE, NO_WORD[0i64...0i64], src[0i64...5i64], 5i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+// The smallest window of Brotli is 1 KiB, so this session has to refuse it.
+pub func:nikos_brotli_decoder = int32() never fails {
+    uint8[32]:src = [
+        130u8, 4u8, 0u8, 128u8, 120u8, 140u8, 173u8, 171u8, 47u8, 247u8, 25u8, 202u8, 3u8, 54u8, 224u8,
+        192u8, 33u8, 43u8, 150u8, 137u8, 111u8, 129u8, 40u8, 86u8, 231u8, 169u8, 81u8, 100u8, 247u8,
+        76u8, 136u8, 10u8];
+    int32:rc = raw stream(CodecKind.Brotli, DECODE, NO_WORD[0i64...0i64], src[0i64...32i64], 0i64, 1i64, NO_WINDOW);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_brotli_decode_all = int32() never fails {
+    uint8[32]:src = [
+        130u8, 4u8, 0u8, 128u8, 120u8, 140u8, 173u8, 171u8, 47u8, 247u8, 25u8, 202u8, 3u8, 54u8, 224u8,
+        192u8, 33u8, 43u8, 150u8, 137u8, 111u8, 129u8, 40u8, 86u8, 231u8, 169u8, 81u8, 100u8, 247u8,
+        76u8, 136u8, 10u8];
+    int32:rc = raw whole(CodecKind.Brotli, DECODE, NO_WORD[0i64...0i64], src[0i64...32i64], 37i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+// One byte, in a window of one byte.
+pub func:nikos_zstd_decoder = int32() never fails {
+    uint8[10]:src = [40u8, 181u8, 47u8, 253u8, 32u8, 1u8, 9u8, 0u8, 0u8, 33u8];
+    int32:rc = raw stream(CodecKind.Zstd, DECODE, NO_WORD[0i64...0i64], src[0i64...10i64], 0i64, 1i64, 1i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_zstd_decode_all = int32() never fails {
+    uint8[36]:src = [
+        40u8, 181u8, 47u8, 253u8, 32u8, 37u8, 221u8, 0u8, 0u8, 144u8, 116u8, 105u8, 108u8, 101u8, 32u8,
+        44u8, 115u8, 32u8, 97u8, 110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8, 2u8, 0u8,
+        51u8, 5u8, 1u8, 185u8, 104u8, 1u8];
+    int32:rc = raw whole(CodecKind.Zstd, DECODE, NO_WORD[0i64...0i64], src[0i64...36i64], 37i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_zstd_encoder = int32() never fails {
+    uint8[37]:src = [
+        116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8,
+        32u8, 116u8, 105u8, 108u8, 101u8, 44u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8,
+        110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8];
+    int32:rc = raw stream(CodecKind.Zstd, 1i32, NO_WORD[0i64...0i64], src[0i64...37i64], 0i64, WIDE, ANY_SIZE);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_zstd_encode_all = int32() never fails {
+    uint8[37]:src = [
+        116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8,
+        32u8, 116u8, 105u8, 108u8, 101u8, 44u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8,
+        110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8];
+    int32:rc = raw whole(CodecKind.Zstd, 1i32, NO_WORD[0i64...0i64], src[0i64...37i64], ANY_SIZE);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_lz4_decoder = int32() never fails {
+    uint8[52]:src = [
+        4u8, 34u8, 77u8, 24u8, 108u8, 64u8, 37u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 252u8, 25u8, 0u8,
+        0u8, 0u8, 90u8, 116u8, 105u8, 108u8, 101u8, 32u8, 5u8, 0u8, 17u8, 44u8, 16u8, 0u8, 192u8, 115u8,
+        32u8, 97u8, 110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8, 0u8, 0u8, 0u8, 0u8,
+        218u8, 90u8, 92u8, 80u8];
+    int32:rc = raw stream(CodecKind.Lz4Frame, DECODE, NO_WORD[0i64...0i64], src[0i64...52i64], 0i64, WIDE, 37i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_lz4_decode_all = int32() never fails {
+    uint8[52]:src = [
+        4u8, 34u8, 77u8, 24u8, 108u8, 64u8, 37u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 252u8, 25u8, 0u8,
+        0u8, 0u8, 90u8, 116u8, 105u8, 108u8, 101u8, 32u8, 5u8, 0u8, 17u8, 44u8, 16u8, 0u8, 192u8, 115u8,
+        32u8, 97u8, 110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8, 0u8, 0u8, 0u8, 0u8,
+        218u8, 90u8, 92u8, 80u8];
+    int32:rc = raw whole(CodecKind.Lz4Frame, DECODE, NO_WORD[0i64...0i64], src[0i64...52i64], 37i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_lz4_encoder = int32() never fails {
+    uint8[37]:src = [
+        116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8,
+        32u8, 116u8, 105u8, 108u8, 101u8, 44u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8,
+        110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8];
+    int32:rc = raw stream(CodecKind.Lz4Frame, 0i32, NO_WORD[0i64...0i64], src[0i64...37i64], 0i64, WIDE, ANY_SIZE);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_lz4_encode_all = int32() never fails {
+    uint8[37]:src = [
+        116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8,
+        32u8, 116u8, 105u8, 108u8, 101u8, 44u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8,
+        110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8];
+    int32:rc = raw whole(CodecKind.Lz4Frame, 0i32, NO_WORD[0i64...0i64], src[0i64...37i64], ANY_SIZE);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_lz4_block_decode_all = int32() never fails {
+    uint8[25]:src = [
+        90u8, 116u8, 105u8, 108u8, 101u8, 32u8, 5u8, 0u8, 17u8, 44u8, 16u8, 0u8, 192u8, 115u8, 32u8,
+        97u8, 110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8];
+    int32:rc = raw whole(CodecKind.Lz4Block, DECODE, NO_WORD[0i64...0i64], src[0i64...25i64], 37i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_lz4_block_encode_all = int32() never fails {
+    uint8[37]:src = [
+        116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8,
+        32u8, 116u8, 105u8, 108u8, 101u8, 44u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8,
+        110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8];
+    int32:rc = raw whole(CodecKind.Lz4Block, 0i32, NO_WORD[0i64...0i64], src[0i64...37i64], ANY_SIZE);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_deflate_dictionary = int32() never fails {
+    uint8[9]:word = [116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8, 110u8, 100u8];
+    drop veil(word[0i64...9i64]);
+    uint8[14]:src = [43u8, 1u8, 50u8, 20u8, 80u8, 9u8, 29u8, 48u8, 9u8, 150u8, 133u8, 176u8, 244u8, 0u8];
+    int32:rc = raw stream(CodecKind.DeflateRaw, DECODE, word[0i64...9i64], src[0i64...14i64], 0i64, WIDE, 37i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_zlib_dictionary = int32() never fails {
+    uint8[9]:word = [116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8, 110u8, 100u8];
+    drop veil(word[0i64...9i64]);
+    uint8[24]:src = [
+        120u8, 187u8, 17u8, 217u8, 3u8, 117u8, 43u8, 1u8, 50u8, 20u8, 80u8, 9u8, 29u8, 48u8, 9u8, 150u8,
+        133u8, 176u8, 244u8, 0u8, 255u8, 229u8, 13u8, 72u8];
+    int32:rc = raw stream(CodecKind.Zlib, DECODE, word[0i64...9i64], src[0i64...24i64], 3i64, WIDE, 37i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_zlib_dictionary_decode_all = int32() never fails {
+    uint8[9]:word = [116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8, 110u8, 100u8];
+    drop veil(word[0i64...9i64]);
+    uint8[24]:src = [
+        120u8, 187u8, 17u8, 217u8, 3u8, 117u8, 43u8, 1u8, 50u8, 20u8, 80u8, 9u8, 29u8, 48u8, 9u8, 150u8,
+        133u8, 176u8, 244u8, 0u8, 255u8, 229u8, 13u8, 72u8];
+    int32:rc = raw whole(CodecKind.Zlib, DECODE, word[0i64...9i64], src[0i64...24i64], 37i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_zlib_dictionary_encoder = int32() never fails {
+    uint8[9]:word = [116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8, 110u8, 100u8];
+    drop veil(word[0i64...9i64]);
+    uint8[37]:src = [
+        116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8,
+        32u8, 116u8, 105u8, 108u8, 101u8, 44u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8,
+        110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8];
+    int32:rc = raw stream(CodecKind.Zlib, 1i32, word[0i64...9i64], src[0i64...37i64], 0i64, WIDE, ANY_SIZE);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_zlib_dictionary_encode_all = int32() never fails {
+    uint8[9]:word = [116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8, 110u8, 100u8];
+    drop veil(word[0i64...9i64]);
+    uint8[37]:src = [
+        116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8, 32u8, 116u8, 105u8, 108u8, 101u8,
+        32u8, 116u8, 105u8, 108u8, 101u8, 44u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 32u8, 97u8,
+        110u8, 100u8, 32u8, 116u8, 105u8, 108u8, 101u8, 115u8, 46u8];
+    int32:rc = raw whole(CodecKind.Zlib, 1i32, word[0i64...9i64], src[0i64...37i64], ANY_SIZE);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_gzip_pieces = int32() never fails {
+    uint8[61]:src = [
+        31u8, 139u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 43u8, 201u8, 204u8, 73u8, 85u8, 40u8, 65u8,
+        33u8, 116u8, 0u8, 58u8, 155u8, 27u8, 43u8, 20u8, 0u8, 0u8, 0u8, 31u8, 139u8, 8u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 3u8, 83u8, 40u8, 201u8, 204u8, 73u8, 45u8, 86u8, 72u8, 204u8, 75u8, 81u8, 0u8,
+        179u8, 244u8, 0u8, 11u8, 91u8, 202u8, 106u8, 17u8, 0u8, 0u8, 0u8];
+    int32:rc = raw stream(CodecKind.Gzip, DECODE, NO_WORD[0i64...0i64], src[0i64...61i64], 29i64, WIDE, 37i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+pub func:nikos_lzw_pieces = int32() never fails {
+    uint8[5]:src = [2u8, 2u8, 140u8, 93u8, 0u8];
+    int32:rc = raw stream(CodecKind.LzwGif, DECODE, NO_WORD[0i64...0i64], src[0i64...5i64], 2i64, WIDE, 5i64);
+    if (rc != 0i32) { pass rc; }
+    pass 0i32;
+};
+
+// What belongs to no codec: handles, refused calls, and functions that only a caller uses.
+// A second stream takes the place of the first. With two at a time NIKOS would lose their contents.
+pub func:nikos_session = int32() never fails {
+    uint8[5]:src = [2u8, 2u8, 140u8, 93u8, 0u8];
+    uint8[128]:out = [];
+    drop veil(src[0i64...5i64]);
+    CompressSession:s = raw cmp_session_new(raw make_limits(WIDE));
+    if ((raw cmp_dict_load(@s, CodecKind.Gzip, src[0i64...5i64])).i != NO_DICT.i) { pass 1i32; }
+    DictId:dict = raw cmp_dict_load(@s, CodecKind.Zlib, src[0i64...5i64]);
+    if ((raw cmp_open_decoder(@s, CodecKind.LzwGif, dict)).i != NO_STREAM.i) { pass 1i32; }
+    if ((raw cmp_open_encoder(@s, CodecKind.LzwGif, 1i32, NO_DICT)).i != NO_STREAM.i) { pass 1i32; }
+    if ((raw cmp_decode_all(@s, CodecKind.LzwTiff, NO_DICT, src[0i64...5i64], out[0i64...128i64])).status
+        != StepStatus.ErrFailed) { pass 1i32; }
+    StreamId:gone = raw cmp_open_decoder(@s, CodecKind.LzwGif, NO_DICT);
+    drop cmp_close(@s, gone);
+    StreamId:id = raw cmp_open_decoder(@s, CodecKind.LzwGif, NO_DICT);
+    StepOutcome:r = raw cmp_step(@s, gone, src[0i64...5i64], out[0i64...128i64], FlushMode.Finish);
+    if (r.err != CmpStatus.ErrInvalidStream) { pass 2i32; }
+    drop cmp_reset(@s, gone);
+    drop cmp_close(@s, gone);
+    r = raw cmp_step(@s, id, src[0i64...5i64], out[0i64...128i64], FlushMode.Finish);
+    if (r.status != StepStatus.StreamDone) { pass 2i32; }
+    drop cmp_reset(@s, id);
+
+    if ((raw cmp_sniff(src[0i64...5i64])) != CodecSniff.Unknown) { pass 3i32; }
+    if ((raw cmp_encode_bound(CodecKind.Zstd, 5i64)) < 5i64) { pass 3i32; }
+    if ((raw peek_bits(EMPTY_READER, src[0i64...5i64], 0i64, 9i64)).value != 2u64) { pass 3i32; }
+    if (!(raw lzw_tiff_config(true)).early_change) { pass 3i32; }
+    if ((raw gzip_last_header(raw gzip_dec_init())).mtime != 0u32) { pass 3i32; }
+    string:err = r.err.to_string() ?| "";
+    if (err.len != 2i64) { pass 4i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 255i32; }
+    int32:rc = 0i32;
+    rc = raw nikos_deflate_decoder();
+    if (rc != 0i32) { exit (rc + 0i32); }
+    rc = raw nikos_deflate_decode_all();
+    if (rc != 0i32) { exit (rc + 4i32); }
+    rc = raw nikos_deflate_encoder();
+    if (rc != 0i32) { exit (rc + 8i32); }
+    rc = raw nikos_deflate_encode_all();
+    if (rc != 0i32) { exit (rc + 12i32); }
+    rc = raw nikos_zlib_decoder();
+    if (rc != 0i32) { exit (rc + 16i32); }
+    rc = raw nikos_zlib_decode_all();
+    if (rc != 0i32) { exit (rc + 20i32); }
+    rc = raw nikos_zlib_encoder();
+    if (rc != 0i32) { exit (rc + 24i32); }
+    rc = raw nikos_zlib_encode_all();
+    if (rc != 0i32) { exit (rc + 28i32); }
+    rc = raw nikos_gzip_decoder();
+    if (rc != 0i32) { exit (rc + 32i32); }
+    rc = raw nikos_gzip_decode_all();
+    if (rc != 0i32) { exit (rc + 36i32); }
+    rc = raw nikos_gzip_encoder();
+    if (rc != 0i32) { exit (rc + 40i32); }
+    rc = raw nikos_gzip_encode_all();
+    if (rc != 0i32) { exit (rc + 44i32); }
+    rc = raw nikos_lzw_decoder();
+    if (rc != 0i32) { exit (rc + 48i32); }
+    rc = raw nikos_lzw_decode_all();
+    if (rc != 0i32) { exit (rc + 52i32); }
+    rc = raw nikos_brotli_decoder();
+    if (rc != 0i32) { exit (rc + 56i32); }
+    rc = raw nikos_brotli_decode_all();
+    if (rc != 0i32) { exit (rc + 60i32); }
+    rc = raw nikos_zstd_decoder();
+    if (rc != 0i32) { exit (rc + 64i32); }
+    rc = raw nikos_zstd_decode_all();
+    if (rc != 0i32) { exit (rc + 68i32); }
+    rc = raw nikos_zstd_encoder();
+    if (rc != 0i32) { exit (rc + 72i32); }
+    rc = raw nikos_zstd_encode_all();
+    if (rc != 0i32) { exit (rc + 76i32); }
+    rc = raw nikos_lz4_decoder();
+    if (rc != 0i32) { exit (rc + 80i32); }
+    rc = raw nikos_lz4_decode_all();
+    if (rc != 0i32) { exit (rc + 84i32); }
+    rc = raw nikos_lz4_encoder();
+    if (rc != 0i32) { exit (rc + 88i32); }
+    rc = raw nikos_lz4_encode_all();
+    if (rc != 0i32) { exit (rc + 92i32); }
+    rc = raw nikos_lz4_block_decode_all();
+    if (rc != 0i32) { exit (rc + 96i32); }
+    rc = raw nikos_lz4_block_encode_all();
+    if (rc != 0i32) { exit (rc + 100i32); }
+    rc = raw nikos_deflate_dictionary();
+    if (rc != 0i32) { exit (rc + 104i32); }
+    rc = raw nikos_zlib_dictionary();
+    if (rc != 0i32) { exit (rc + 108i32); }
+    rc = raw nikos_zlib_dictionary_decode_all();
+    if (rc != 0i32) { exit (rc + 112i32); }
+    rc = raw nikos_zlib_dictionary_encoder();
+    if (rc != 0i32) { exit (rc + 116i32); }
+    rc = raw nikos_zlib_dictionary_encode_all();
+    if (rc != 0i32) { exit (rc + 120i32); }
+    rc = raw nikos_gzip_pieces();
+    if (rc != 0i32) { exit (rc + 124i32); }
+    rc = raw nikos_lzw_pieces();
+    if (rc != 0i32) { exit (rc + 128i32); }
+    rc = raw nikos_session();
+    if (rc != 0i32) { exit (rc + 132i32); }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

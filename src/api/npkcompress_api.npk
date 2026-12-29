@@ -388,30 +388,34 @@ pub func:cmp_step = StepOutcome(CompressSession->:s, StreamId:id, fixed uint8[]:
     int64:i = raw store_index(@s.store, id);
     if (i < 0i64) { pass (raw refused(CmpStatus.ErrInvalidStream)); }
     int64:want = raw first_window(s.store.streams[i]);
+    if ((want > 0i64) && ((raw store_reserve_window(@s.store, id, want)).i == NO_RING.i)) {
+        // The codec reports this like any earlier failure of the stream.
+        s.store.streams[i].err = CmpStatus.ErrWindowLimitExceeded;
+    }
     TickBudget:ticks = raw cmp_tick_budget(s.store.lim);
-    int64:in_pos = 0i64;
-    int64:out_pos = 0i64;
+    StepOutcome:r = raw step_unit(@s.units, @s.store, i, @ticks, src, dst, flush);
 
-    // Go round again only with a larger window, which the quota bounds.
+    // A decoder that has learned how large its window has to be goes on at once.
+    // Each round needs a larger window than the last, and the quota bounds them.
+    want = raw window_request(@s.units, s.store.streams[i], i);
     int64:room = s.store.lim.max_window_bytes;
-    while (true) decreases room {
-        if (want > s.store.windows[i].len) {
-            if ((raw store_reserve_window(@s.store, id, want)).i == NO_RING.i) {
-                // The codec reports this like any earlier failure of the stream.
-                s.store.streams[i].err = CmpStatus.ErrWindowLimitExceeded;
-            }
+    while ((r.status == StepStatus.HasMoreOutput) && (want > s.store.windows[i].len)) decreases room {
+        if (!(raw store_can_grow(@s.store, i, want))) {
+            s.store.streams[i].err = CmpStatus.ErrWindowLimitExceeded;
+            r.status = StepStatus.ErrFailed;
+            r.err = CmpStatus.ErrWindowLimitExceeded;
+            pass r;
         }
-        StepOutcome:r = raw step_unit(@s.units, @s.store, i, @ticks, src[in_pos...src.len], dst[out_pos...dst.len],
-                                      flush);
-        in_pos = in_pos + r.bytes_read;
-        out_pos = out_pos + r.bytes_written;
-        r.bytes_read = in_pos;
-        r.bytes_written = out_pos;
-        if (r.status != StepStatus.HasMoreOutput) { pass r; }
+        drop store_grow_window(@s.store, i, want);
+        int64:in_pos = r.bytes_read;
+        int64:out_pos = r.bytes_written;
+        r = raw step_unit(@s.units, @s.store, i, @ticks, src[in_pos...src.len], dst[out_pos...dst.len], flush);
+        r.bytes_read = r.bytes_read + in_pos;
+        r.bytes_written = r.bytes_written + out_pos;
         want = raw window_request(@s.units, s.store.streams[i], i);
-        if (want <= s.store.windows[i].len) { pass r; }
         room = room - 1i64;
     }
+    pass r;
 };
 
 // Calls a codec that needs none of the session's streams. Where an open call

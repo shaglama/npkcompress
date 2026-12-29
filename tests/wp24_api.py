@@ -8,15 +8,13 @@ Every codec then runs through every entry point, in pieces, after a reset, with 
 session's limits, and with up to 64 streams of all kinds open at once. AT-CMP-24
 compares archives with GNU tar, zstd and Python's tarfile. The signatures of section
 3.3 are compared with the source. All at -O0 and -O2, then the NIKOS gate.
-
---fetch downloads the files of corpora.lock that are missing, and stops."""
+"""
 
 import argparse
 import compression.zstd as zstd
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import cache
-import hashlib
 import io
 import os
 from pathlib import Path
@@ -26,16 +24,15 @@ import struct
 import subprocess
 import tarfile
 import tempfile
-import urllib.request
 import zlib
 
+from corpora import CORPORA, lock, missing
 from wp11_lzw import build_handwritten_valid_cases, build_pillow_written_cases
 from wp16_brotli_dec import reference as brotli, woff2_stream
 from wp23_lz4_frame import CONTENT_SUM, INDEPENDENT, LINKED, SIZE, Lz4Frame, run
 
 SEED = 0x46414341
 ROOT = Path(__file__).resolve().parents[1]
-CORPORA = Path.home() / ".cache/npkcompress/corpora"
 KIB, MIB = 1 << 10, 1 << 20
 
 RAW, ZLIB, GZIP, GIF, TIFF, BROTLI, ZSTD, LZ4_BLOCK, LZ4_FRAME = KINDS = range(9)
@@ -824,53 +821,18 @@ def check_archives(clis: list[str], folder: Path) -> int:
     return len(want)
 
 
-# ---- Corpora ----
-
-def lock() -> list[tuple[str, str, Path]]:
-    rows = [line.split() for line in (ROOT / "tests/corpora.lock").read_text().splitlines() if line and line[0] != "#"]
-    return [(digest, url, CORPORA / place) for digest, url, place in rows]
-
-
-def is_good(path: Path, digest: str) -> bool:
-    return path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest
-
-
-def fetch() -> None:
-    def one(row: tuple[str, str, Path]) -> bool:
-        digest, url, path = row
-        if is_good(path, digest):
-            return False
-        with urllib.request.urlopen(url, timeout=60) as answer:
-            data = answer.read()
-        assert hashlib.sha256(data).hexdigest() == digest, f"{url}: other bytes than corpora.lock names"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        part = path.with_name(path.name + ".part")
-        part.write_bytes(data)
-        os.replace(part, path)
-        return True
-
-    with ThreadPoolExecutor(6) as jobs:
-        got = list(jobs.map(one, lock()))
-    print(f"{sum(got)} files fetched, {len(got) - sum(got)} were there")
-
-
 # ---- Main ----
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--fetch", action="store_true", help="download what is missing from the corpora, and stop")
-    if parser.parse_args().fetch:
-        fetch()
-        return
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
     build = ROOT / "scripts/build.sh"
-    missing = {path for digest, _, path in lock() if not is_good(path, digest)}
-    pngs = [p for _, _, p in lock() if p.parent.name == "pngsuite" and p not in missing]
-    fonts = [p for _, _, p in lock() if p.parent.name == "fonts" and p not in missing]
+    gone = missing("pngsuite", "fonts")
+    pngs, fonts = ([CORPORA / place for place in lock() if place.startswith(f"{kind}/") and place not in gone] for kind in ("pngsuite", "fonts"))
     skipped = []
     if not pngs:
-        skipped.append("AT-CMP-19 SKIPPED: PngSuite is not in the cache (--fetch gets it)")
+        skipped.append("AT-CMP-19 SKIPPED: PngSuite is not in the cache (tests/corpora.py gets it)")
     if len(fonts) < 50:
-        skipped.append(f"AT-CMP-20 SKIPPED: only {len(fonts)} of the fonts are in the cache (--fetch gets them)")
+        skipped.append(f"AT-CMP-20 SKIPPED: only {len(fonts)} of the fonts are in the cache (tests/corpora.py gets them)")
 
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(6) as jobs, ThreadPoolExecutor(1) as aside:
         folder = Path(tmp)

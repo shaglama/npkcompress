@@ -136,7 +136,6 @@ pub func:zlib_dec_step = StepOutcome(ZlibDecState->:st, CmpStream->:stream,
 
     int64:in_pos = 0i64;
     int64:out_pos = 0i64;
-    fixed uint8[1]:no_dict = [0u8];
 
     int64:step_guard = 0i64;
     fsm: while (step_guard < 16i64) decreases (16i64 - step_guard) {
@@ -210,7 +209,7 @@ pub func:zlib_dec_step = StepOutcome(ZlibDecState->:st, CmpStream->:stream,
                 // Note: pass NoFlush to inflate_step when src still might hold or omit the 4-byte
                 // Adler-32 trailer; if Finish was passed and inflate still NeedsMoreInput, the stream
                 // was truncated inside the DEFLATE payload!
-                fixed uint8[]:active_dict = is (st.use_dict) : dict : no_dict[0i64...0i64];
+                fixed uint8[]:active_dict = dict[0i64...(is (st.use_dict) : dict.len : 0i64)];
                 StepOutcome:ires = raw inflate_step(
                     @st.inf, stream, lim, ticks,
                     src[in_pos...src.len], window, active_dict,
@@ -357,8 +356,7 @@ pub func:zlib_decode_all = StepOutcome(CompressLimits:lim, fixed uint8[]:src,
         };
     }
 
-    fixed uint8[1]:no_dict = [0u8];
-    fixed uint8[]:active_dict = is (fdict) : dict : no_dict[0i64...0i64];
+    fixed uint8[]:active_dict = dict[0i64...(is (fdict) : dict.len : 0i64)];
     CompressLimits:body_lim = lim;
     body_lim.max_expansion_ratio = 0i64;
     if (ticks.enabled) {

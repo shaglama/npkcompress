@@ -80,13 +80,53 @@ exist yet, and is removed again after an error. `tar-zst` writes the same bytes 
 in the order of their path bytes, one time for all of them, owner 0, and modes 0755 or 0644. `bench` prints
 the name, bytes in, bytes out (or the sum) and the best of five times in nanoseconds.
 
+## Speed
+
+One thread, a buffer in memory, best of five, next to the C library in the same run. MB/s of uncompressed data on a
+desktop with an Intel Xeon Gold 6146:
+
+| | here | C library | | share |
+| :--- | ---: | ---: | :--- | ---: |
+| inflate | 321 | 377 | zlib 1.3.1 | 0.85x |
+| Zstd decode | 380 | 815 | libzstd 1.5.7 | 0.47x |
+| LZ4 Frame decode | 1,037 | 2,713 | liblz4 1.10.0 | 0.38x |
+| deflate level 1 | 73 | 96 | zlib 1.3.1 | 0.77x |
+| Zstd level 3 encode | 129 | 192 | libzstd 1.5.7 | 0.67x |
+| crc32 | 1,901 | 3,371 | zlib 1.3.1 | 0.56x |
+| adler32 | 2,106 | 2,937 | zlib 1.3.1 | 0.72x |
+| xxh64 | 5,883 | 5,774 | libxxhash 0.8.3 | 1.02x |
+| Brotli decode | 126 | 189 | libbrotlidec 1.2.0 | 0.66x |
+| LZ4 Block encode | 915 | 2,458 | liblz4 1.10.0 | 0.37x |
+| LZ4 Block decode | 2,987 | 4,749 | liblz4 1.10.0 | 0.63x |
+
+The input is the Silesia corpus as one tar file, for Brotli the tables of 36 web fonts, and for LZ4 Block 10,000 terminal
+pages of 80 KiB. The output of deflate level 1 is 3% larger than that of zlib, the output of Zstd level 3 is 4% larger
+than that of libzstd, and LZ4 Block comes out the same size. `tests/bench_throughput.py` measures this and fails when a
+codec falls below about half of its share here, or below 0.25x. The checksums have no such floor.
+
 ## Tests
 
-Each work package has its own driver, `tests/wpNN_*.py`. It builds at `-O0` and `-O2`, compares with the reference
-libraries, and runs the NIKOS static analysis. `python3 tests/wp24_api.py --fetch` downloads the fonts and images that
-`tests/corpora.lock` names. The tests themselves never use the network.
+`python3 tests/corpora.py` downloads the files that `tests/corpora.lock` names, about 300 MB, and checks their SHA-256.
+The tests themselves never use the network. They need Python 3.14, the C libraries to compare with, and for the proofs Z3
+and NIKOS.
 
-NIKOS checks every memory access and division that the harnesses in the drivers' test programs reach.
-`tests/nikos_unproven.json` counts the places that it leaves open in each function. At present there are none, and a new
-one fails the gate. No harness reaches the session functions of the facade, the zlib and gzip encoders and a few
-one-shot functions so far. At run time the compiler's own check still stands in front of every index.
+Each work package has its own driver, `tests/wpNN_*.py`. It builds at `-O0` and `-O2`, compares with the reference
+libraries, and runs the NIKOS static analysis. Four scripts cover the library as a whole:
+
+| Script | What it does |
+| :--- | :--- |
+| `tests/differential_corpus_oracle.py` | runs all drivers, then sends Silesia and Canterbury through every codec and level, there and back, with the C libraries on the other end |
+| `tests/cve_zipbomb_fuzzer.py` | feeds 100,000 damaged streams per codec, bombs of up to 10 GiB, and a stream for each of six known vulnerabilities |
+| `tests/wp25_proofs.py` | looks at the code for floating point, recursion and unchecked access, and runs Z3 and NIKOS |
+| `tests/bench_throughput.py` | measures the table above. Run it alone |
+
+NIKOS checks the memory accesses and divisions that its harnesses reach, for any bytes and flush modes. `tests/nikos_unproven.json`
+counts the places that it leaves open there. There are none, and a new one fails the gate. Of the 22,229 accesses and
+divisions in the library, the harnesses reach 22,189. `tests/nikos_unreached.json` lists the other 40, and none may join them.
+The session is proven with one open stream at a time; more of them are only tested.
+
+The compiler also writes down what each of its run-time checks assumes. Of its 5,146 rows, Z3 shows 2,623 to hold for
+every argument, among them every division. The other 2,523 are open: most need to know what the caller passes, and 335
+are of a kind that the compiler does not spell out. The check stands in front of every open row, so a mistake there would
+end the program and not touch memory. `tests/open_obligations.json` has the open rows of each function, and their number
+may not grow.

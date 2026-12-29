@@ -1,0 +1,324 @@
+mod:wp25_fuzz;
+
+use "../src/api/npkcompress_api.npk".*;
+use "../src/checksum/adler_crc32.npk".{crc32_update};
+
+// Runs the cases of tests/cve_zipbomb_fuzzer.py through the facade:
+//
+//   wp25_fuzz streams CASES RESULTS     streams fed in pieces of one size, then in one shot
+//   wp25_fuzz bombs CASES RESULTS       a head, a unit that repeats, a tail, fed in pieces
+//
+// Numbers in the files are little-endian. The rules a step can break are listed in the script.
+fixed int64:GUARD    = 64i64;           // bytes behind each output buffer that nothing may write
+fixed uint8:UNTOUCHED = 165u8;
+fixed int64:MORE     = 65536i64;        // steps that no input and no output account for
+
+struct:Source = { fixed uint8[]:data; int64:at; };
+
+func:number = int64(Source->:r, int64:bytes) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < bytes) decreases (bytes - i) {
+        v = v | ((r.data[r.at + i] => int64) << (i * 8i64));
+        i = i + 1i64;
+    }
+    r.at = r.at + bytes;
+    pass v;
+};
+
+struct:Results = { buffer:bytes; int64:n; };
+
+func:put = NIL(Results->:a, int64:v, int64:bytes) never fails {
+    int64:i = 0i64;
+    while (i < bytes) decreases (bytes - i) {
+        a.bytes[a.n] = ((v >> (i * 8i64)) & 255i64) =>! uint8;
+        a.n = a.n + 1i64;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:lesser = int64(int64:a, int64:b) pure never fails {
+    pass (is (a < b) : a : b);
+};
+
+func:kind_of = CodecKind(int64:n) pure never fails {
+    pick (n) {
+        (0i64) { pass CodecKind.DeflateRaw; },
+        (1i64) { pass CodecKind.Zlib; },
+        (2i64) { pass CodecKind.Gzip; },
+        (3i64) { pass CodecKind.LzwGif; },
+        (5i64) { pass CodecKind.Brotli; },
+        (6i64) { pass CodecKind.Zstd; },
+        (7i64) { pass CodecKind.Lz4Block; },
+        (*)    { pass CodecKind.Lz4Frame; }
+    }
+};
+
+// The place of an error in contracts/errors.npk, from its name: the script reads that list.
+func:put_outcome = NIL(Results->:a, StepOutcome:r, int64:rule, uint32:sum) never fails {
+    int64:status = 0i64;
+    pick (r.status) {
+        (StepStatus.StreamDone)     { status = 0i64; },
+        (StepStatus.ErrFailed)      { status = 1i64; },
+        (StepStatus.NeedsMoreInput) { status = 2i64; },
+        (StepStatus.HasMoreOutput)  { status = 3i64; }
+    }
+    drop put(a, status, 1i64);
+    drop put(a, rule, 1i64);
+    string:name = r.err.to_string() ?| "";
+    fixed uint8[]:letters = string_bytes(name);
+    drop put(a, (raw crc32_update(0u32, letters)) => int64, 4i64);
+    drop put(a, r.total_in, 8i64);
+    drop put(a, r.total_out, 8i64);
+    drop put(a, sum => int64, 4i64);
+    pass NIL;
+};
+
+func:read_limits = CompressLimits(Source->:r) never fails {
+    int64:out = raw number(r, 8i64);
+    int64:window = raw number(r, 8i64);
+    int64:ratio = raw number(r, 8i64);
+    int64:members = raw number(r, 8i64);
+    int64:header = raw number(r, 8i64);
+    int64:ticks = raw number(r, 8i64);
+    pass CompressLimits{ max_output_bytes: out, max_window_bytes: window, max_expansion_ratio: ratio,
+                         max_members: members, max_header_bytes: header, max_ticks: ticks };
+};
+
+func:guard_holds = bool(fixed uint8[]:room, int64:from) never fails {
+    int64:i = 0i64;
+    bool:good = true;
+    while (i < GUARD) decreases (GUARD - i) {
+        if (room[from + i] != UNTOUCHED) { good = false; }
+        i = i + 1i64;
+    }
+    pass good;
+};
+
+func:set_guard = NIL(uint8[]:room, int64:from) never fails {
+    int64:i = 0i64;
+    while (i < GUARD) decreases (GUARD - i) { room[from + i] = UNTOUCHED; i = i + 1i64; }
+    pass NIL;
+};
+
+// What must hold after every step. 0: all of it.
+func:broken_rule = int64(CompressSession->:s, CompressLimits:lim, StepOutcome:r, int64:given, int64:room, int64:in_off,
+                         int64:out_off) never fails {
+    if ((r.bytes_read < 0i64) || (r.bytes_read > given)) { pass 1i64; }
+    if ((r.bytes_written < 0i64) || (r.bytes_written > room)) { pass 1i64; }
+    if (r.total_out != out_off) { pass 2i64; }
+    // Gzip, Zstd and LZ4 frames look up to 3 bytes ahead for another member.
+    if ((r.total_in > in_off) || (r.total_in < in_off - 3i64)) { pass 2i64; }
+    if ((r.err == CmpStatus.Ok) != (r.status != StepStatus.ErrFailed)) { pass 3i64; }
+    if (r.total_out > lim.max_output_bytes) { pass 4i64; }
+    if ((s.store.reserved_bytes < 0i64) || (s.store.reserved_bytes > lim.max_window_bytes)) { pass 5i64; }
+    pass 0i64;
+};
+
+// An error stays: later calls read nothing, write nothing and say the same.
+func:sticky = bool(CompressSession->:s, StreamId:id, StepOutcome:was, fixed uint8[]:src, uint8[]:dst) never fails {
+    StepOutcome:a = raw cmp_step(s, id, src, dst, FlushMode.NoFlush);
+    StepOutcome:b = raw cmp_step(s, id, src[0i64...0i64], dst, FlushMode.Finish);
+    pass ((a.status == StepStatus.ErrFailed) && (b.status == StepStatus.ErrFailed) && (a.err == was.err) && (b.err == was.err)
+          && (a.bytes_read == 0i64) && (a.bytes_written == 0i64) && (b.bytes_read == 0i64) && (b.bytes_written == 0i64)
+          && (a.total_in == was.total_in) && (b.total_out == was.total_out));
+};
+
+struct:Session = { CompressSession:s; };
+
+// One session for a run of streams. Each is fed in pieces and then given to the one-shot call.
+func:streams = NIL(Source->:r, Results->:a, uint8[]:room) never fails {
+    while (r.at < r.data.len) decreases (r.data.len - r.at) {
+        CodecKind:kind = raw kind_of(raw number(r, 4i64));
+        int64:count = raw number(r, 4i64);
+        CompressLimits:lim = raw read_limits(r);
+        Session:w = Session{ s: raw cmp_session_new(lim) };
+        // Ticks are counted per call, and a one-shot call is one.
+        CompressLimits:lim_all = lim;
+        lim_all.max_ticks = raw number(r, 8i64);
+        Session:one = Session{ s: raw cmp_session_new(lim_all) };
+        StreamId:id = NO_STREAM;
+        bool:streamed = (kind != CodecKind.Lz4Block);
+        int64:k = 0i64;
+        while (k < count) decreases (count - k) {
+            int64:n = raw number(r, 4i64);
+            int64:feed = raw number(r, 4i64);           // the most input of a step
+            int64:piece = raw number(r, 4i64);          // and its output room
+            fixed uint8[]:src = r.data[r.at...(r.at + n)];
+            r.at = r.at + n;
+            if (streamed) {
+                // Every 16th stream gets a new handle, the others the state the last one left.
+                if ((k & 15i64) == 0i64) {
+                    drop cmp_close(@w.s, id);
+                    id = raw cmp_open_decoder(@w.s, kind, NO_DICT);
+                } else {
+                    drop cmp_reset(@w.s, id);
+                }
+                drop set_guard(room, piece);
+                int64:rule = 0i64;
+                int64:in_off = 0i64;
+                int64:out_off = 0i64;
+                uint32:sum = 0u32;
+                bool:going = true;
+                StepOutcome:o = StepOutcome{ status: StepStatus.NeedsMoreInput, err: CmpStatus.Ok, bytes_read: 0i64,
+                                             bytes_written: 0i64, total_in: 0i64, total_out: 0i64 };
+                int64:left = 2i64 * n + lim.max_output_bytes + MORE;
+                while (going && (left > 0i64)) decreases left {
+                    left = left - 1i64;
+                    int64:take = raw lesser(feed, n - in_off);
+                    o = raw cmp_step(@w.s, id, src[in_off...(in_off + take)], room[0i64...piece],
+                                     is (in_off + take == n) : FlushMode.Finish : FlushMode.NoFlush);
+                    in_off = in_off + o.bytes_read;
+                    out_off = out_off + o.bytes_written;
+                    if (rule == 0i64) {
+                        rule = raw broken_rule(@w.s, lim, o, take, piece, in_off, out_off);
+                        if ((o.bytes_read + o.bytes_written == 0i64) && (o.status != StepStatus.ErrFailed)
+                            && (o.status != StepStatus.StreamDone)) { rule = 6i64; }
+                    }
+                    if ((rule == 0i64) || (rule > 1i64)) { sum = raw crc32_update(sum, room[0i64...o.bytes_written]); }
+                    going = ((o.status == StepStatus.NeedsMoreInput) || (o.status == StepStatus.HasMoreOutput)) && (rule != 6i64);
+                }
+                if (going) { rule = 7i64; }
+                if ((o.status == StepStatus.ErrFailed) && !(raw sticky(@w.s, id, o, src, room[0i64...piece]))) { rule = 8i64; }
+                if (!(raw guard_holds(room, piece))) { rule = 9i64; }
+                drop put_outcome(a, o, rule, sum);
+            }
+            int64:most = lim.max_output_bytes + 1i64;
+            drop set_guard(room, most);
+            StepOutcome:all = raw cmp_decode_all(@one.s, kind, NO_DICT, src, room[0i64...most]);
+            int64:rule = raw broken_rule(@one.s, lim_all, all, n, most, all.bytes_read, all.bytes_written);
+            if (!(raw guard_holds(room, most))) { rule = 9i64; }
+            uint32:sum = 0u32;
+            if (rule == 0i64) { sum = raw crc32_update(0u32, room[0i64...all.bytes_written]); }
+            drop put_outcome(a, all, rule, sum);
+            k = k + 1i64;
+        }
+        drop cmp_close(@w.s, id);
+        if (w.s.store.reserved_bytes != 0i64) { drop put(a, 255i64, 1i64); }     // the script counts the bytes
+    }
+    pass NIL;
+};
+
+// Looks at the first, the middle and the last byte. Checksums cover the rest.
+func:differs = bool(fixed uint8[]:out, int64:fill) never fails {
+    if ((fill > 255i64) || (out.len == 0i64)) { pass false; }
+    pass (((out[0i64] => int64) != fill) || ((out[out.len / 2i64] => int64) != fill) || ((out[out.len - 1i64] => int64) != fill));
+};
+
+// The input is head + unit * times + tail. `fill` is what all of the output has to be, or 256.
+func:bomb = NIL(Source->:r, Results->:a) never fails {
+    CodecKind:kind = raw kind_of(raw number(r, 4i64));
+    int64:one_shot = raw number(r, 4i64);
+    CompressLimits:lim = raw read_limits(r);
+    int64:in_piece = raw number(r, 8i64);
+    int64:out_piece = raw number(r, 8i64);
+    int64:fill = raw number(r, 4i64);
+    int64:times = raw number(r, 8i64);
+    int64:head_n = raw number(r, 4i64);
+    int64:unit_n = raw number(r, 4i64);
+    int64:tail_n = raw number(r, 4i64);
+    fixed uint8[]:head = r.data[r.at...(r.at + head_n)];
+    fixed uint8[]:again = r.data[(r.at + head_n)...(r.at + head_n + unit_n)];
+    fixed uint8[]:tail = r.data[(r.at + head_n + unit_n)...(r.at + head_n + unit_n + tail_n)];
+    r.at = r.at + head_n + unit_n + tail_n;
+
+    buffer:room = buffer_new(out_piece + GUARD);
+    drop set_guard(room[0i64...room.len], out_piece);
+    CompressSession:s = raw cmp_session_new(lim);
+    int64:rule = 0i64;
+    int64:peak = 0i64;
+    int64:steps = 0i64;
+    StepOutcome:o = StepOutcome{ status: StepStatus.NeedsMoreInput, err: CmpStatus.Ok, bytes_read: 0i64,
+                                 bytes_written: 0i64, total_in: 0i64, total_out: 0i64 };
+    if (one_shot != 0i64) {
+        o = raw cmp_decode_all(@s, kind, NO_DICT, head, room[0i64...out_piece]);
+        rule = raw broken_rule(@s, lim, o, head_n, out_piece, o.bytes_read, o.bytes_written);
+        steps = 1i64;
+        if (raw differs(room[0i64...o.bytes_written], fill)) { rule = 10i64; }
+    } else {
+        StreamId:id = raw cmp_open_decoder(@s, kind, NO_DICT);
+        int64:part = 0i64;              // 0: the head, 1 to times: a unit, then the tail
+        int64:off = 0i64;               // in this part
+        int64:in_off = 0i64;
+        int64:out_off = 0i64;
+        bool:going = true;
+        int64:size = head_n + unit_n * times + tail_n;
+        int64:left = 2i64 * size + MORE + raw lesser(lim.max_output_bytes, 1099511627776i64);
+        while (going && (left > 0i64)) decreases left {
+            left = left - 1i64;
+            steps = steps + 1i64;
+            fixed uint8[]:now = is (part == 0i64) : head : (is (part <= times) : again : tail);
+            int64:take = raw lesser(in_piece, now.len - off);
+            o = raw cmp_step(@s, id, now[off...(off + take)], room[0i64...out_piece],
+                             is (in_off + take == size) : FlushMode.Finish : FlushMode.NoFlush);
+            off = off + o.bytes_read;
+            in_off = in_off + o.bytes_read;
+            out_off = out_off + o.bytes_written;
+            if (rule == 0i64) { rule = raw broken_rule(@s, lim, o, take, out_piece, in_off, out_off); }
+            int64:w = o.bytes_written;
+            if (raw differs(room[0i64...w], fill)) { rule = 10i64; }
+            if (s.store.reserved_bytes > peak) { peak = s.store.reserved_bytes; }
+            if ((off == now.len) && (part <= times)) { part = part + 1i64; off = 0i64; }
+            going = (o.status == StepStatus.NeedsMoreInput) || (o.status == StepStatus.HasMoreOutput);
+            if ((o.status == StepStatus.NeedsMoreInput) && (in_off == size)) { rule = 6i64; going = false; }
+        }
+        if (going) { rule = 7i64; }
+        if ((o.status == StepStatus.ErrFailed) && !(raw sticky(@s, id, o, head, room[0i64...out_piece]))) { rule = 8i64; }
+    }
+    if (!(raw guard_holds(room[0i64...room.len], out_piece))) { rule = 9i64; }
+    drop put_outcome(a, o, rule, 0u32);
+    drop put(a, peak, 8i64);
+    drop put(a, steps, 8i64);
+    pass NIL;
+};
+
+func:run_file = int32(bool:bombs, cstring:from, cstring:to) never fails {
+    Result<string>:rd = read_file(from);
+    if (rd.is_error) { pass 81i32; }
+    fixed uint8[]:data = string_bytes(rd.value);
+    Source:r = Source{ data: data, at: 0i64 };
+    // The first number is the room for the results, the second the largest output of a case.
+    int64:room_for = raw number(@r, 8i64);
+    int64:most = raw number(@r, 8i64);
+    Results:a = Results{ bytes: buffer_new(room_for), n: 0i64 };
+    if (bombs) {
+        while (r.at < data.len) decreases (data.len - r.at) { drop bomb(@r, @a); }
+    } else {
+        buffer:room = buffer_new(most + GUARD);
+        drop streams(@r, @a, room[0i64...room.len]);
+    }
+    uint8[]:done = a.bytes[0i64...a.n];
+    Result<NIL>:wr = write_file(to, string_from_bytes(done.ptr, done.len));
+    pass (is (wr.is_error) : 82i32 : 0i32);
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len <= 1i64) { exit 0i32; }        // tests/nikos_gate.py runs every program without a file
+    if (argv.len != 4i64) { exit 80i32; }
+    // The modes are `streams` and `bombs`.
+    int32:rc = raw run_file(raw string_from_bytes(argv[1i64].ptr, argv[1i64].len).eq("bombs"), argv[2i64], argv[3i64]);
+    if (rc != 0i32) { exit rc; }
+    if (wild_live_count() != 0i64) { exit 83i32; }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

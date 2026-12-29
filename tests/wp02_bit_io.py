@@ -22,6 +22,7 @@ with tempfile.TemporaryDirectory() as out:
     for name, operation in (
         ("load_le64", r"load i64, ptr [^,]+, align 1\b"),
         ("store_le64", r"store i64 [^,]+, ptr [^,]+, align 1\b"),
+        ("load_le32", r"load i32, ptr [^,]+, align 1\b"),
         ("copy_run", r"call void @llvm\.memcpy\."),
     ):
         body = re.search(rf"^define [^\n]*@npk\.bit_io\.{name}\(.*?^\}}", ir, re.M | re.S)

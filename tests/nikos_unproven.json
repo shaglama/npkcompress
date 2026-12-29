@@ -106,5 +106,11 @@
       "interval"
     ],
     "unproven": {}
+  },
+  "wp25_session": {
+    "domains": [
+      "interval"
+    ],
+    "unproven": {}
   }
 }

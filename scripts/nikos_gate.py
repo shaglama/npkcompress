@@ -51,6 +51,11 @@ would trap there, so tests/nikos_gate.py runs every test program in this form.
 - What a comparison says about a value just loaded, NIKOS does not apply to the
   memory cell that it came from, and the next function loads it again. So
   `refresh` stores the value back behind the branch. LLVM would remove that.
+- NIKOS takes `zeroinitializer` as the value of a struct for unknown contents,
+  so after `pass S{}` nothing was known about the fields of the result, and a
+  null slice could point anywhere. The same goes for a struct constant with the
+  address of a string in it. `state_constants` makes both field by field. LLVM
+  would turn that back into the constant, so `refresh` does it too.
 
 NIKOS writes the operands of every check into its database as text: a value with
 a debug name by that name, any other as the whole expression it was computed
@@ -485,9 +490,126 @@ def store_back(function: str) -> str:
     return "\n".join([*out, "}"])
 
 
+UNKNOWN = re.compile(r"zeroinitializer|[{,] ptr @")
+
+
+def end_of(text: str, at: int) -> int:
+    """Where the braces that open at `at` are closed."""
+    depth = 0
+    for m in re.compile(r"[{}]").finditer(text, at):
+        depth += 1 if m[0] == "{" else -1
+        if depth == 0:
+            return m.end()
+    die(f"braces do not match: {text[at:at + 160]}")
+
+
+def struct_at(text: str, at: int) -> int:
+    """The end of the struct type at this place, 0 if there is none."""
+    named = re.compile(r'%(?:"[^"]+"|[\w.$]+)').match(text, at)
+    return named.end() if named else end_of(text, at) if text.startswith("{", at) else 0
+
+
+def scalar_end(text: str, at: int) -> int:
+    """Where a scalar in a struct constant ends. An address inside a global has commas in its parentheses."""
+    depth = 0
+    for m in re.compile(r"[()]|,| }").finditer(text, at):
+        if depth == 0 and m[0] in (",", " }"):
+            return m.start()
+        depth += {"(": 1, ")": -1}.get(m[0], 0)
+    die(f"a struct constant does not end: {text[at:at + 160]}")
+
+
+def value_at(text: str, at: int) -> int:
+    """The end of the struct constant at this place, 0 if NIKOS knows what it holds."""
+    end = at + len("zeroinitializer") if text.startswith("zeroinitializer", at) else end_of(text, at) if text.startswith("{", at) else 0
+    return end if UNKNOWN.search(text[at:end]) else 0
+
+
+def scalars(kind: str, value: str, types: dict[str, str], way: str = "") -> list[str] | None:
+    """The scalars of a struct constant, as insertvalue wants them. None if there is something else in it."""
+    body = types.get(kind, kind)
+    if not body.startswith("{"):
+        value = {"ptr": "null"}.get(kind, "0") if value == "zeroinitializer" else value
+        return [f"{kind} {value}{way}"] if re.fullmatch(r"i\d+|ptr", kind) else None
+    found, at, field = [], 2, 0
+    inner = 2 if value != "zeroinitializer" else 0      # behind "{ "
+    while at < len(body) - 1:
+        end = struct_at(body, at) or re.compile(r"[^,}]*?(?= *[,}])").match(body, at).end()
+        part, given = body[at:end], "zeroinitializer"
+        if inner:
+            inner += len(part) + 1
+            stop = value_at(value, inner) or (end_of(value, inner) if value[inner] == "{" else scalar_end(value, inner))
+            given, inner = value[inner:stop], stop + 2
+        more = scalars(part, given, types, f"{way}, {field}")
+        if more is None:
+            return None
+        found += more
+        at, field = end + 2, field + 1
+    return found
+
+
+def state_constants(function: str, types: dict[str, str]) -> str:
+    """Makes each struct constant that NIKOS does not know field by field, at the start of the function."""
+    made, chains = {}, []
+
+    def name(kind: str, value: str) -> str:
+        if (kind, value) not in made:
+            parts, last = scalars(kind, value, types), "zeroinitializer"
+            for i, part in enumerate(parts or ()):
+                this = f"%nikos.constant.{len(made)}" + (f".{i}" if i < len(parts) - 1 else "")
+                chains.append(f"  {this} = insertvalue {kind} {last}, {part}")
+                last = this
+            made[kind, value] = last if parts else value
+        return made[kind, value]
+
+    def rewrite(line: str) -> str:
+        out, at = "", 0
+        phi = re.match(rf"  {NAME} = phi ", line)
+        if phi:
+            end = struct_at(line, phi.end())
+            if not end:
+                return line
+            kind, at = line[phi.end():end], end
+            out = line[:end]
+        # In `insertvalue`, only what is inserted: a chain of them may start from zero.
+        skip = re.match(rf"  {NAME} = insertvalue ", line)
+        if skip:
+            end = struct_at(line, skip.end())
+            at = line.index(",", end_of(line, end + 1) if line[end + 1] == "{" else end)
+            out = line[:at]
+        while at < len(line):
+            if phi:
+                start = line.find("[ ", at)
+                if start < 0:
+                    break
+                out, at = out + line[at:start + 2], start + 2
+                end = value_at(line, at)
+                if end:
+                    out, at = out + name(kind, line[at:end]), end
+                else:
+                    at = max(at, line.index(", %", end_of(line, at) if line[at] == "{" else at))
+                    out += line[start + 2:at]
+                continue
+            end = struct_at(line, at)
+            stop = value_at(line, end + 1) if end and line[end:end + 1] == " " else 0
+            if stop:
+                kind = line[at:end]
+                out, at = f"{out}{kind} {name(kind, line[end + 1:stop])}", stop
+            elif end:
+                out, at = out + line[at:end], end
+            else:
+                out, at = out + line[at], at + 1
+        return out + line[at:]
+
+    head, *lines = [rewrite(line) if UNKNOWN.search(line) else line for line in function.split("\n")]
+    at = 1 if re.match(r"[\w.$]+:", lines[0]) else 0
+    return "\n".join([head, *lines[:at], *chains, *lines[at:]])
+
+
 def refresh(source: Path, target: Path) -> None:
     text = re.sub(r"= call i64 @nikos\.signed\(i64 (\S+)\)", r"= add nsw i64 \1, 0", source.read_text())
-    target.write_text(re.sub(r"^define .*?^}$", lambda m: store_back(m[0]), text, flags=re.M | re.S))
+    types = {m[1]: m[2] for m in re.finditer(r"^(%\S+|%\"[^\"]+\") = type (.*)$", text, re.M)}
+    target.write_text(re.sub(r"^define .*?^}$", lambda m: state_constants(store_back(m[0]), types), text, flags=re.M | re.S))
 
 
 def name_values(source: Path, target: Path) -> None:

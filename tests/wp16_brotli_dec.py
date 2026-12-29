@@ -12,7 +12,6 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import ctypes
 from functools import cache
-import hashlib
 from itertools import islice
 from pathlib import Path
 import random
@@ -24,6 +23,7 @@ import tempfile
 import time
 import zlib
 
+from corpora import CORPORA, folder_hash, lock
 from wp13_static_dict import NDBITS, apply_rfc_transform, parse_rfc7932_appendix_a_bytes, parse_rfc7932_appendix_b
 from wp14_brotli_prefix_ctx import (
     BitPacker, alphabet_bits, canonical_codes, encode_complex_tree_from_ops, encode_context_map_bits,
@@ -33,9 +33,8 @@ from wp15_brotli_dec import (
     put_mlen_nibbles, put_uncompressed_block, put_wbits)
 
 SEED = 0x42524F54
-CORPORA = Path.home() / ".cache/npkcompress/corpora"
-# tests/testdata and SynthTest.java of google/brotli eb918878 (2026-12-23).
-CORPUS_SHA = "f6c2b91736dc1fc0ebd1326af582063e92f604dc9360a2457e43d1789ddfd292"
+ROOT = Path(__file__).resolve().parents[1]
+CORPUS = "brotli/upstream/"       # tests/testdata and SynthTest.java of google/brotli
 
 DONE, NEEDS_INPUT, HAS_OUTPUT, FAILED = range(4)
 (OK, HEADER, WINDOW, OUTPUT, BLOCK_TYPE, BLOCK_SIZE, TRUNCATED, WBITS, CONTEXT_MAP, TRANSFORM, BEFORE_START, TICKS, BOMB,
@@ -56,7 +55,7 @@ CELLS = ((0, 0, 1), (0, 8, 1), (0, 0, 0), (0, 8, 0), (8, 0, 0), (8, 8, 0), (0, 1
 
 @cache
 def rfc() -> tuple[bytes, list]:
-    text = (CORPORA / "brotli/rfc7932.txt").read_text()
+    text = (ROOT / "tests/data/rfc7932.txt").read_text()
     return parse_rfc7932_appendix_a_bytes(text), parse_rfc7932_appendix_b(text)
 
 
@@ -86,7 +85,7 @@ def empty_transform() -> int:
 @cache
 def context_table(which: int) -> bytes:
     """Lut0, Lut1 and Lut2 of §7.1, with the CRC-32 the RFC gives for them."""
-    text = (CORPORA / "brotli/rfc7932.txt").read_text()
+    text = (ROOT / "tests/data/rfc7932.txt").read_text()
     part = text[text.index(f"Lut{which} :=") :]
     rows = (re.fullmatch(r"\s*((\d+,\s*){15}\d+),?\s*", line) for line in part.splitlines())
     table = bytes(int(n) for row in islice(filter(None, rows), 16) for n in row[1].split(","))
@@ -1016,14 +1015,6 @@ def add_encoder(s: Suite, seeds: list[bytes]) -> int:
     return count
 
 
-def corpus_hash(folder: Path) -> str:
-    total = hashlib.sha256()
-    for path in sorted(p for p in folder.rglob("*") if p.is_file()):
-        data = path.read_bytes()
-        total.update(f"{path.relative_to(folder)} {len(data)}\n".encode() + data)
-    return total.hexdigest()
-
-
 def synth_tests(java: str) -> list[tuple[str, bytes, bool, bytes]]:
     """The streams of SynthTest.java and what each should give."""
     found = re.findall(r"public void test(\w+)\(\) \{(?:\s*assumeTrue\(false\);)?\s*byte\[\] compressed = \{(.*?)\};\s*"
@@ -1052,10 +1043,10 @@ def make_corpus(source: Path) -> None:
             (new / "synth" / f"{name}.br").write_bytes(stream)
             if good:
                 (new / "synth" / f"{name}.out").write_bytes(want)
-        found = corpus_hash(new)
-        if found != CORPUS_SHA:
-            raise SystemExit(f"not installed: this source gives {found}, the gate wants {CORPUS_SHA}")
-        target = CORPORA / "brotli/upstream"
+        found, wanted = folder_hash(new), lock()[CORPUS][0]
+        if found != wanted:
+            raise SystemExit(f"not installed: this source gives {found}, corpora.lock wants {wanted}")
+        target = CORPORA / CORPUS
         if target.exists():
             raise SystemExit(f"{target} exists already")
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1064,8 +1055,8 @@ def make_corpus(source: Path) -> None:
 
 
 def add_corpus(s: Suite, seeds: list[bytes]) -> tuple[int, int]:
-    folder = CORPORA / "brotli/upstream"
-    assert corpus_hash(folder) == CORPUS_SHA, f"{folder} is not the recorded corpus"
+    folder = CORPORA / CORPUS
+    assert folder_hash(folder) == lock()[CORPUS][0], f"{folder} is not the corpus that corpora.lock names"
     streams = sorted((folder / "testdata").glob("*.compressed*"))
     for path in streams:
         stream = path.read_bytes()
@@ -1253,7 +1244,7 @@ def main() -> None:
     if args.make_corpus:
         make_corpus(args.make_corpus)
         return
-    if not (CORPORA / "brotli/upstream").is_dir() and not args.bench:
+    if not (CORPORA / CORPUS).is_dir() and not args.bench:
         raise SystemExit(f"AT-CMP-13 SKIPPED: {CORPORA / 'brotli/upstream'} is missing, run --make-corpus with a google/brotli checkout")
 
     here = Path(__file__).resolve()

@@ -151,20 +151,35 @@ pub func:store_open_encoder = StreamId(StreamStore->:s, CodecKind:kind, int32:le
     pass (raw open_stream(s, kind, level, dict));
 };
 
-// Called after validating a frame header, before any writes. A reset stream
-// can reuse its allocation. Never grow a live history by discarding it.
+// Whether a stream may get a window of `size` bytes in place of the smaller one it
+// has. Ask after validating a frame header and before any writes: growing
+// discards the old window, so a live history rules it out.
+pub func:store_can_grow = bool(StreamStore->:s, int64:i, int64:size) never fails {
+    if ((i < 0i64) || (i >= s.windows.count) || (size > MAX_BUFFER_BYTES)) { pass false; }
+    int64:allocated = s.windows[i].len;
+    if ((size <= allocated) || (s.streams[i].window_used != 0i64)) { pass false; }
+    pass (size <= s.lim.max_window_bytes - (s.reserved_bytes - allocated));
+};
+
+// Gives the stream that window. Only to be called when store_can_grow says yes. It is
+// apart from the question, and has one way out, so that NIKOS knows the window behind it.
+pub func:store_grow_window = NIL(StreamStore->:s, int64:i, int64:size) never fails {
+    int64:n = is (size > s.lim.max_window_bytes) : s.lim.max_window_bytes : size;
+    int64:other = s.reserved_bytes - s.windows[i].len;
+    // Drop the old allocation first, so growth also respects peak quota.
+    s.windows[i] = buffer_new(0i64);
+    s.windows[i] = buffer_new(n);
+    s.reserved_bytes = other + n;
+    pass NIL;
+};
+
+// Both together. A reset stream can reuse its allocation.
 pub func:store_reserve_window = RingId(StreamStore->:s, StreamId:id, int64:size) never fails {
     int64:i = raw store_index(s, id);
-    if ((i < 0i64) || (size <= 0i64) || (size > MAX_BUFFER_BYTES)) { pass NO_RING; }
-    int64:allocated = s.windows[i].len;
-    if (size > allocated) {
-        if (s.streams[i].window_used != 0i64) { pass NO_RING; }
-        int64:other = s.reserved_bytes - allocated;
-        if (size > s.lim.max_window_bytes - other) { pass NO_RING; }
-        // Drop the old allocation first, so growth also respects peak quota.
-        if (allocated > 0i64) { s.windows[i] = buffer_new(0i64); }
-        s.windows[i] = buffer_new(size);
-        s.reserved_bytes = other + size;
+    if ((i < 0i64) || (size <= 0i64)) { pass NO_RING; }
+    if (size > s.windows[i].len) {
+        if (!(raw store_can_grow(s, i, size))) { pass NO_RING; }
+        drop store_grow_window(s, i, size);
     }
     pass RingId{ i: id.i };
 };
@@ -217,6 +232,23 @@ func:check_work = CmpStatus(CmpStream:st, CompressLimits:lim, TickBudget:ticks,
         if ((produced > left) || (entries > left - produced)) { pass CmpStatus.ErrTickBudgetExceeded; }
     }
     pass CmpStatus.Ok;
+};
+
+// How many bytes a codec may emit before any check could refuse one, if it consumes
+// up to `consumed` bytes meanwhile. A fast loop stays within them and commits once.
+pub func:cmp_free_output = int64(CmpStream->:st, CompressLimits:lim, TickBudget->:ticks, int64:consumed) never fails {
+    if ((st.err != CmpStatus.Ok) || (consumed < 0i64) || (consumed > MAX_COUNT - st.total_in)) { pass 0i64; }
+    int64:most = lim.max_output_bytes;
+    int64:ratio = lim.max_expansion_ratio;
+    if ((ratio > 0i64) && (st.total_in < MAX_COUNT / ratio)) {
+        // Input that is still to come would only allow more.
+        int64:by_ratio = (st.total_in + 1i64) * ratio;
+        if (by_ratio < 65535i64) { by_ratio = 65535i64; }
+        if (by_ratio < most) { most = by_ratio; }
+    }
+    int64:free = most - st.total_out;
+    if (ticks.enabled && (free > ticks.remaining - consumed)) { free = ticks.remaining - consumed; }
+    pass (is (free > 0i64) : free : 0i64);
 };
 
 pub func:cmp_advance = CmpStatus(CmpStream->:st, CompressLimits:lim, TickBudget->:ticks,

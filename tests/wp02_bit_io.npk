@@ -38,6 +38,13 @@ pub func:nikos_proof_harness = int32() never fails {
     if (!(raw copy_match_16(m[0i64...56i64], 32i64, 17i64, 20i64))) { pass 14i32; }
     if ((m[16i64] != 9u8) || (m[17i64] != 8u8) || (m[33i64] != 9u8) || (m[50i64] != 9u8)) { pass 15i32; }
 
+    if ((raw load_le32(a[0i64...10i64], 6i64)) != 0B5A69788hexu32) { pass 76i32; }
+    uint32[5]:c = [1u32, 2u32, 3u32, 4u32, 5u32];
+    drop shift_up(c[0i64...5i64], 1i64, 3i64);
+    if ((c[0i64] != 1u32) || (c[1i64] != 2u32) || (c[2i64] != 2u32) || (c[3i64] != 3u32) || (c[4i64] != 4u32)) {
+        pass 77i32;
+    }
+
     BitReader:r = EMPTY_READER;
     int64:p = 0i64;
     v = raw read_bits(@r, a[0i64...10i64], @p, 3i64);
@@ -62,6 +69,11 @@ func:byte_tests = int32(uint8[]:data) never fails {
             if ((!v.ok) || (v.value != (raw reference(data, p * 8i64, 64i64)))) { pass 20i32; }
         } else if (v.ok) { pass 21i32; }
         if ((raw store_le64(out[0i64...32i64], p, v.value)) != (p <= 24i64)) { pass 22i32; }
+        p = p + 1i64;
+    }
+    p = 0i64;
+    while (p <= 28i64) decreases (29i64 - p) {
+        if (((raw load_le32(data, p)) => uint64) != (raw reference(data, p * 8i64, 32i64))) { pass 78i32; }
         p = p + 1i64;
     }
     if ((raw load_le64(data, BIG)).ok || (raw load_le64(data, -1i64)).ok) { pass 23i32; }

@@ -21,12 +21,29 @@ pub func:load_le64 = BitValue(fixed uint8[]:src, int64:pos) never fails {
     pass BitValue{ ok: true, value: v };
 };
 
+// The same for 4 bytes, but a position outside the view traps like any other index.
+pub func:load_le32 = uint32(fixed uint8[]:src, int64:pos) never fails {
+    fixed uint8[]:w = src[pos...(pos +% 4i64)];
+    uint32:v = 0u32;
+    discard(mmov((@v) =>! wild uint8->, w.ptr, w.len));
+    pass v;
+};
+
 pub func:store_le64 = bool(uint8[]:dst, int64:pos, uint64:value) never fails {
     if ((pos < 0i64) || (pos > dst.len -% 8i64)) { pass false; }
     uint8[]:w = dst[pos...(pos +% 8i64)];
     uint64:v = value;
     discard(mmov(w.ptr =>! wild uint8->, (@v) =>! wild uint8->, w.len));
     pass true;
+};
+
+// Moves the n cells at `at` one place up, over the one behind them. Where n is a
+// constant, LLVM moves them in registers instead of calling memmove.
+pub func:shift_up = NIL(uint32[]:cells, int64:at, int64:n) never fails {
+    fixed uint32[]:sv = cells[at...(at +% n)];
+    uint32[]:d = cells[(at +% 1i64)...(at +% 1i64 +% n)];
+    discard(mmov(d.ptr =>! wild uint8->, sv.ptr =>! wild uint8->, 4i64 *% n));
+    pass NIL;
 };
 
 // Two offsets in one history view make disjointness checkable even for

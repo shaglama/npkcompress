@@ -1,0 +1,16 @@
+{
+  "npk.bit_io.read_bits": 7,
+  "npk.deflate_enc.deflate_enc_step": 1,
+  "npk.inflate.handback_bytes": 4,
+  "npk.inflate.inflate_core": 2,
+  "npk.lzw_codec.lzw_reset": 1,
+  "npk.lzw_codec.lzw_step": 4,
+  "npk.npkcompress_api.cmp_step": 5,
+  "npk.npkcompress_api.encode_unit": 6,
+  "npk.tar_ustar.name_start": 1,
+  "npk.zlib_gzip.build_gzip_header": 3,
+  "npk.zlib_gzip.gzip_enc_reset": 1,
+  "npk.zlib_gzip.zlib_decode_all": 2,
+  "npk.zlib_gzip.zlib_enc_reset": 1,
+  "npk.zstd_enc.zstd_encode_all": 2
+}
