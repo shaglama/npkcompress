@@ -17,6 +17,7 @@ from functools import partial
 import io
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -127,7 +128,13 @@ def canterbury_script(path: Path) -> Script:
 
 def suites() -> list[list[object]]:
     drivers = sorted(p for p in (ROOT / "tests").glob("wp*.py") if not p.name.startswith("wp25"))
-    found = [[sys.executable, "-B", p] for p in (*drivers, ROOT / "tests/nikos_gate.py", ROOT / "tests/check_npkcompress_plan.py")]
+    extra = [ROOT / "tests/check_npkcompress_plan.py"]
+    has_nikos = bool(shutil.which(os.environ.get("IKOS_PP", "ikos-pp")) and shutil.which(os.environ.get("IKOS_ANALYZER", "ikos-analyzer")))
+    if has_nikos or os.environ.get("NPKCOMPRESS_ALLOW_NO_NIKOS") != "1":
+        extra.insert(0, ROOT / "tests/nikos_gate.py")
+    else:
+        print("  nikos_gate.py: omitted (NPKCOMPRESS_ALLOW_NO_NIKOS=1, no ikos-analyzer)", flush=True)
+    found = [[sys.executable, "-B", p] for p in (*drivers, *extra)]
     found.append([ROOT / "scripts/verify_seed.sh"])
     rank = lambda c: next((i for i, name in enumerate(LONG) if c[-1].name.startswith(name)), len(LONG))    # noqa: E731
     return sorted(found, key=rank)
