@@ -1319,19 +1319,35 @@ func:fse_compress_huf_weights = int64(fixed uint8[]:weights, int64:num_weights,
     pass bs_pos;
 };
 
-func:huf_encode_stream_slice = int64(fixed uint8[]:src, fixed uint16[]:msb_codes,
-                                     fixed uint8[]:code_lens, uint8[]:dst) never fails {
+// An entry of `codes` is a symbol's code above the 4 bits of its length. Every
+// symbol of `src` has one.
+func:huf_encode_stream_slice = int64(fixed uint8[]:src, fixed uint16[]:codes, uint8[]:dst) never fails {
     if ((src.len < 0i64) || (dst.len <= 0i64)) { pass -1i64; }
-    BitWriter:bw = EMPTY_WRITER;
     int64:pos = 0i64;
-    int64:i = src.len - 1i64;
-    while (i >= 0i64) decreases (i + 1i64) {
-        int64:b = src[i] => int64;
-        uint64:c = msb_codes[b] => uint64;
-        int64:l = code_lens[b] => int64;
-        if ((l <= 0i64) || (l > ZSTD_HUF_MAX_BITS)) { pass -1i64; }
-        if (!(raw write_bits(@bw, dst, @pos, c, l))) { pass -1i64; }
+    int64:i = src.len;
+    uint64:bits = 0u64;
+    int64:have = 0i64;
+    // Below 8 bits and five codes of up to 11 fit one word.
+    while ((i >= 5i64) && (pos <= dst.len -% 8i64)) decreases i {
+        int64:k = 0i64;
+        while (k < 5i64) decreases (5i64 - k) {
+            k = k +% 1i64;
+            uint64:e = codes[src[i -% k] => int64] => uint64;
+            bits = bits | ((e >> 4u64) << ((have & 63i64) =>! uint64));
+            have = have +% ((e & 15u64) =>! int64);
+        }
+        discard(raw store_le64(dst, pos, bits));
+        pos = pos +% (have >> 3i64);
+        bits = bits >> ((have & 56i64) =>! uint64);
+        have = have & 7i64;
+        i = i -% 5i64;
+    }
+    BitWriter:bw = EMPTY_WRITER;
+    if (!(raw write_bits(@bw, dst, @pos, bits, have))) { pass -1i64; }
+    while (i > 0i64) decreases i {
         i = i - 1i64;
+        uint64:e = codes[src[i] => int64] => uint64;
+        if (!(raw write_bits(@bw, dst, @pos, e >> 4u64, (e & 15u64) =>! int64))) { pass -1i64; }
     }
     // Sentinel `1` bit marking backward stream start for `BackwardBitReader`.
     if (!(raw write_bits(@bw, dst, @pos, 1u64, 1i64))) { pass -1i64; }
@@ -1377,7 +1393,8 @@ pub func:huf_encode_literals = int64(fixed uint8[]:src, bool:four_streams, uint8
     if (last_sym < 1i64) { pass 0i64; }
 
     // Assign canonical Zstd MSB codes in ascending weight order (1..max_bits), ties by symbol.
-    uint16[256]:msb_codes = [];
+    uint16[256]:codes = [];
+    int64:total_bits = 0i64;
     int64:slot = 0i64;
     int64:w = 1i64;
     while (w <= max_bits) decreases (max_bits + 1i64 - w) {
@@ -1385,13 +1402,16 @@ pub func:huf_encode_literals = int64(fixed uint8[]:src, bool:four_streams, uint8
         int64:s = 0i64;
         while (s <= last_sym) decreases (last_sym + 1i64 - s) {
             if ((weights[s] => int64) == w) {
-                msb_codes[s] = (slot >> (w - 1i64)) =>! uint16;
+                codes[s] = (((slot >> (w - 1i64)) << 4i64) | (lens[s] => int64)) =>! uint16;
+                total_bits = total_bits + freqs[s] * (lens[s] => int64);
                 slot = slot + span;
             }
             s = s + 1i64;
         }
         w = w + 1i64;
     }
+    // Without the tree and the jump table this is already too much.
+    if ((total_bits >> 3i64) >= src.len) { pass 0i64; }
 
     // Write tree header: pick shorter of FSE-compressed weights (< 128 B) and Direct 4-bit weights (if last_sym <= 128).
     uint8[140]:fse_tree_buf = [];
@@ -1428,7 +1448,7 @@ pub func:huf_encode_literals = int64(fixed uint8[]:src, bool:four_streams, uint8
     if (!four_streams) {
         if (out_pos >= dst.len) { pass 0i64; }
         int64:s_len = raw huf_encode_stream_slice(
-            src, msb_codes[0i64...256i64], lens[0i64...256i64], dst[out_pos...dst.len]
+            src, codes[0i64...256i64], dst[out_pos...dst.len]
         );
         if (s_len <= 0i64) { pass 0i64; }
         int64:total = out_pos + s_len;
@@ -1442,25 +1462,25 @@ pub func:huf_encode_literals = int64(fixed uint8[]:src, bool:four_streams, uint8
     int64:chunk = (src.len + 3i64) >> 2i64;
 
     int64:s1 = raw huf_encode_stream_slice(
-        src[0i64...chunk], msb_codes[0i64...256i64], lens[0i64...256i64], dst[cur_off...dst.len]
+        src[0i64...chunk], codes[0i64...256i64], dst[cur_off...dst.len]
     );
     if ((s1 <= 0i64) || (s1 > 65535i64) || (cur_off + s1 >= dst.len)) { pass 0i64; }
     cur_off = cur_off + s1;
 
     int64:s2 = raw huf_encode_stream_slice(
-        src[chunk...(2i64 * chunk)], msb_codes[0i64...256i64], lens[0i64...256i64], dst[cur_off...dst.len]
+        src[chunk...(2i64 * chunk)], codes[0i64...256i64], dst[cur_off...dst.len]
     );
     if ((s2 <= 0i64) || (s2 > 65535i64) || (cur_off + s2 >= dst.len)) { pass 0i64; }
     cur_off = cur_off + s2;
 
     int64:s3 = raw huf_encode_stream_slice(
-        src[(2i64 * chunk)...(3i64 * chunk)], msb_codes[0i64...256i64], lens[0i64...256i64], dst[cur_off...dst.len]
+        src[(2i64 * chunk)...(3i64 * chunk)], codes[0i64...256i64], dst[cur_off...dst.len]
     );
     if ((s3 <= 0i64) || (s3 > 65535i64) || (cur_off + s3 >= dst.len)) { pass 0i64; }
     cur_off = cur_off + s3;
 
     int64:s4 = raw huf_encode_stream_slice(
-        src[(3i64 * chunk)...src.len], msb_codes[0i64...256i64], lens[0i64...256i64], dst[cur_off...dst.len]
+        src[(3i64 * chunk)...src.len], codes[0i64...256i64], dst[cur_off...dst.len]
     );
     if (s4 <= 0i64) { pass 0i64; }
     cur_off = cur_off + s4;

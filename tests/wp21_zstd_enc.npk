@@ -1,0 +1,551 @@
+mod:wp21_zstd_enc;
+
+use "../src/zstd/zstd_enc.npk".*;
+use "../src/zstd/zstd_dec.npk".*;
+
+// Case record: 9 little-endian uint32 words (kind, level, flags, output cap, window
+// cap, ticks, sync period, dictionary length, input length), then the dictionary
+// and the input. Result record: status, error, checks held, 0,
+// total_in, total_out, output.
+fixed int64:CASE_BYTES   = 36i64;
+fixed int64:RESULT_BYTES = 12i64;
+fixed int64:WHOLE        = 1073741824i64;
+fixed int64:NO_LIMIT     = 1099511627776i64;
+
+func:read_u32_le = int64(fixed uint8[]:b, int64:off) never fails {
+    pass ((b[off] => int64) | ((b[off + 1i64] => int64) << 8i64)
+        | ((b[off + 2i64] => int64) << 16i64) | ((b[off + 3i64] => int64) << 24i64));
+};
+
+func:write_u32_le = NIL(uint8[]:b, int64:off, int64:v) never fails {
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        b[off + i] = ((v >> (i * 8i64)) & 255i64) =>! uint8;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:classify_err = uint8(CmpStatus:err) pure never fails {
+    if (err == CmpStatus.Ok)                       { pass 0u8; }
+    if (err == CmpStatus.ErrOutputLimitExceeded)   { pass 1u8; }
+    if (err == CmpStatus.ErrWindowLimitExceeded)   { pass 2u8; }
+    if (err == CmpStatus.ErrTickBudgetExceeded)    { pass 3u8; }
+    pass 99u8;
+};
+
+func:lesser_of = int64(int64:a, int64:b) pure never fails {
+    pass (is (a < b) : a : b);
+};
+
+func:same_bytes = bool(fixed uint8[]:a, fixed uint8[]:b) never fails {
+    if (a.len != b.len) { pass false; }
+    int64:i = 0i64;
+    while (i < a.len) decreases (a.len - i) {
+        if (a[i] != b[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:make_limits = CompressLimits(int64:max_out, int64:max_win, int64:ticks) pure never fails {
+    pass CompressLimits{ max_output_bytes: max_out, max_window_bytes: max_win, max_expansion_ratio: 0i64,
+                         max_members: 1i64, max_header_bytes: 0i64, max_ticks: ticks };
+};
+
+func:fresh_stream = CmpStream(int32:level) pure never fails {
+    pass CmpStream{ id: StreamId{ i: 1i64 }, active: true, kind: CodecKind.Zstd, level: level, dict: NO_DICT,
+                    err: CmpStatus.Ok, total_in: 0i64, total_out: 0i64, window_used: 0i64 };
+};
+
+func:ended = bool(StepOutcome:r, StepStatus:status, CmpStatus:err, int64:n_in, int64:n_out) pure never fails {
+    pass ((r.status == status) && (r.err == err) && (r.total_in == n_in) && (r.total_out == n_out));
+};
+
+// Does `packed` decode to exactly `src` and end there?
+func:decodes_to = bool(fixed uint8[]:packed, fixed uint8[]:dict, fixed uint8[]:src, uint8[]:room) never fails {
+    StepOutcome:r = raw zstd_decode_all(raw make_limits(src.len, 0i64, 0i64), dict, packed, room);
+    pass ((raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, packed.len, src.len))
+        && (raw same_bytes(room[0i64...src.len], src)));
+};
+
+func:fill = NIL(uint8[]:src) never fails {
+    int64:i = 0i64;
+    while (i < src.len) decreases (src.len - i) {
+        src[i] = ((i * i) % 23i64) =>! uint8;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// NIKOS entry point: one call of each form. Level, dictionary and flush come from
+// `src`, whose bytes NIKOS does not know, so the one pass covers every level and all
+// ways through the encoder. A loop around the calls would repeat the whole analysis.
+pub func:nikos_proof_harness = int32() never fails {
+    uint8[80]:src = [];
+    uint8[128]:packed = [];
+    drop fill(src[0i64...80i64]);
+    CompressLimits:lim = raw make_limits(128i64, 16777216i64, 0i64);
+    int32:level = ((src[7i64] => int32) & 7i32) + 1i32;
+    ZstdEncScratch:s = raw zstd_enc_scratch(level);
+    int64:cut = (src[9i64] => int64) & 63i64;
+    StepOutcome:r = raw zstd_encode_all(lim, @s, src[0i64...cut], src[cut...80i64], packed[0i64...128i64]);
+    if (!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 80i64 - cut, r.total_out))) { pass 1i32; }
+
+    int64:size = raw zstd_enc_window_bytes(level);
+    buffer:window = buffer_new(size);
+    ZstdEncState:st = raw zstd_enc_init();
+    CmpStream:cs = raw fresh_stream(level);
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    bool:whole = (src[1i64] == 1u8);
+    r = raw zstd_enc_step(@st, @cs, lim, @tb, @s, src[0i64...cut], src[cut...80i64], window[0i64...size],
+                          packed[0i64...128i64], is (whole) : FlushMode.Finish : FlushMode.SyncFlush);
+    if (!(raw ended(r, is (whole) : StepStatus.StreamDone : StepStatus.NeedsMoreInput, CmpStatus.Ok, 80i64 - cut, r.total_out))) {
+        pass 2i32;
+    }
+    pass 0i32;
+};
+
+// The sizes of small frames, and a byte too little room.
+func:small_frames = int32(int32:level) never fails {
+    uint8[80]:src = [];
+    uint8[80]:back = [];
+    uint8[128]:packed = [];
+    uint8[1]:none = [0u8];
+    drop fill(src[0i64...80i64]);
+    CompressLimits:lim = raw make_limits(128i64, 16777216i64, 0i64);
+    ZstdEncScratch:s = raw zstd_enc_scratch(level);
+    StepOutcome:r = raw zstd_encode_all(lim, @s, none[0i64...0i64], src[0i64...80i64], packed[0i64...128i64]);
+    int64:n = r.total_out;
+    if ((!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 80i64, n))) || (n > 60i64)) { pass 3i32; }
+    if (!(raw decodes_to(packed[0i64...n], none[0i64...0i64], src[0i64...80i64], back[0i64...80i64]))) { pass 4i32; }
+    r = raw zstd_encode_all(lim, @s, none[0i64...0i64], src[0i64...80i64], packed[0i64...(n - 1i64)]);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrOutputLimitExceeded, 0i64, 0i64))) { pass 5i32; }
+
+    // The first half as a dictionary for the second.
+    r = raw zstd_encode_all(lim, @s, src[0i64...46i64], src[46i64...80i64], packed[0i64...128i64]);
+    n = r.total_out;
+    if ((!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 34i64, n))) || (n > 24i64)) { pass 6i32; }
+    if (!(raw decodes_to(packed[0i64...n], src[0i64...46i64], src[46i64...80i64], back[0i64...80i64]))) { pass 7i32; }
+    pass 0i32;
+};
+
+// Blocks of 7 bytes are too short to search. When the window moves for the first
+// time, none of the positions that leave it was ever entered.
+func:tiny_flushes = int32() never fails {
+    int64:size = raw zstd_enc_window_bytes(4i32);
+    buffer:window = buffer_new(size);
+    int64:n = size + 100i64;
+    buffer:src = buffer_new(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        src[i] = (i % 251i64) =>! uint8;
+        i = i + 1i64;
+    }
+    buffer:packed = buffer_new(2i64 * n);
+    CompressLimits:lim = raw make_limits(NO_LIMIT, 0i64, 0i64);
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    ZstdEncScratch:s = raw zstd_enc_scratch(4i32);
+    ZstdEncState:st = raw zstd_enc_init();
+    CmpStream:cs = raw fresh_stream(4i32);
+    int64:at = 0i64;
+    int64:out = 0i64;
+    while (at < size) decreases (size - at) {
+        StepOutcome:r = raw zstd_enc_step(@st, @cs, lim, @tb, @s, src[0i64...0i64], src[at...(at + 7i64)], window[0i64...size],
+                                          packed[out...(2i64 * n)], FlushMode.SyncFlush);
+        // A flush delivers the block: 3 bytes of header, and the 7 as they are.
+        if ((r.status != StepStatus.NeedsMoreInput) || (r.bytes_read != 7i64) || (r.bytes_written < 10i64)) { pass 33i32; }
+        at = at + 7i64;
+        out = r.total_out;
+    }
+    StepOutcome:e = raw zstd_enc_step(@st, @cs, lim, @tb, @s, src[0i64...0i64], src[at...n], window[0i64...size],
+                                      packed[out...(2i64 * n)], FlushMode.Finish);
+    buffer:back = buffer_new(n);
+    if ((e.status != StepStatus.StreamDone)
+        || (!(raw decodes_to(packed[0i64...e.total_out], src[0i64...0i64], src[0i64...n], back[0i64...n])))) {
+        pass 34i32;
+    }
+    pass 0i32;
+};
+
+// Calls that a batch case cannot express.
+func:self_unit_tests = int32() never fails {
+    int32:rc = raw nikos_proof_harness();
+    int32:lvl = 1i32;
+    while ((lvl <= 9i32) && (rc == 0i32)) decreases (10i32 - lvl) {
+        rc = raw small_frames(lvl);
+        lvl = lvl + 1i32;
+    }
+    if (rc != 0i32) { pass rc; }
+    if (((raw zstd_encode_bound(0i64)) != 21i64) || ((raw zstd_encode_bound(131072i64)) != 131096i64)
+        || ((raw zstd_encode_bound(-1i64)) != 0i64)) {
+        pass 19i32;
+    }
+
+    // A level outside 1 to 9 is the nearest one.
+    if (((raw zstd_enc_window_bytes(0i32)) != (raw zstd_enc_window_bytes(1i32)))
+        || ((raw zstd_enc_window_bytes(12i32)) != 5242880i64) || ((raw zstd_enc_window_bytes(1i32)) != 655360i64)) {
+        pass 20i32;
+    }
+    ZstdEncScratch:s = raw zstd_enc_scratch(0i32);
+    if (s.level != 1i32) { pass 21i32; }
+
+    uint8[40]:text = [];
+    uint8[64]:out = [];
+    int64:i = 0i64;
+    while (i < 40i64) decreases (40i64 - i) {
+        text[i] = (65i64 + i) =>! uint8;
+        i = i + 1i64;
+    }
+    int64:size = raw zstd_enc_window_bytes(1i32);
+    buffer:window = buffer_new(size);
+    CompressLimits:lim = raw make_limits(64i64, 0i64, 0i64);
+    TickBudget:tb = raw cmp_tick_budget(lim);
+
+    // A window that is too short is refused, and the refusal stays.
+    ZstdEncState:st = raw zstd_enc_init();
+    CmpStream:cs = raw fresh_stream(1i32);
+    StepOutcome:r = raw zstd_enc_step(@st, @cs, lim, @tb, @s, text[0i64...0i64], text[0i64...40i64],
+                                      window[0i64...(size - 1i64)], out[0i64...64i64], FlushMode.Finish);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrWindowLimitExceeded, 0i64, 0i64))) { pass 22i32; }
+    r = raw zstd_enc_step(@st, @cs, lim, @tb, @s, text[0i64...0i64], text[0i64...40i64], window[0i64...size],
+                          out[0i64...64i64], FlushMode.Finish);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrWindowLimitExceeded, 0i64, 0i64))) { pass 23i32; }
+    cs = raw fresh_stream(1i32);
+    r = raw zstd_enc_step(@st, @cs, lim, @tb, @s, text[0i64...0i64], text[0i64...40i64], window[0i64...size],
+                          out[0i64...64i64], FlushMode.Finish);
+    if (r.err != CmpStatus.ErrWindowLimitExceeded) { pass 24i32; }
+
+    // The header comes out at once, a flush without input adds nothing, and a
+    // stream may end without content: magic, descriptor, window, then an empty
+    // last block and the checksum of nothing.
+    fixed uint8[13]:empty = [40u8, 181u8, 47u8, 253u8, 4u8, 72u8, 1u8, 0u8, 0u8, 153u8, 233u8, 216u8, 81u8];
+    st = raw zstd_enc_init();
+    cs = raw fresh_stream(1i32);
+    r = raw zstd_enc_step(@st, @cs, lim, @tb, @s, text[0i64...0i64], text[0i64...0i64], window[0i64...size],
+                          out[0i64...64i64], FlushMode.NoFlush);
+    if (!(raw ended(r, StepStatus.NeedsMoreInput, CmpStatus.Ok, 0i64, 6i64))) { pass 25i32; }
+    r = raw zstd_enc_step(@st, @cs, lim, @tb, @s, text[0i64...0i64], text[0i64...0i64], window[0i64...size],
+                          out[6i64...64i64], FlushMode.SyncFlush);
+    if (!(raw ended(r, StepStatus.NeedsMoreInput, CmpStatus.Ok, 0i64, 6i64))) { pass 26i32; }
+    r = raw zstd_enc_step(@st, @cs, lim, @tb, @s, text[0i64...0i64], text[0i64...0i64], window[0i64...size],
+                          out[6i64...64i64], FlushMode.Finish);
+    if ((!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 0i64, 13i64)))
+        || (!(raw same_bytes(out[0i64...13i64], empty[0i64...13i64])))) {
+        pass 27i32;
+    }
+    // The end is the end.
+    r = raw zstd_enc_step(@st, @cs, lim, @tb, @s, text[0i64...0i64], text[0i64...9i64], window[0i64...size],
+                          out[13i64...64i64], FlushMode.Finish);
+    if ((!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, 0i64, 13i64))) || (r.bytes_read != 0i64)) { pass 28i32; }
+
+    // The mark for cmp_reset covers what the window holds: dictionary and input.
+    st = raw zstd_enc_init();
+    cs = raw fresh_stream(1i32);
+    r = raw zstd_enc_step(@st, @cs, lim, @tb, @s, text[0i64...30i64], text[0i64...7i64], window[0i64...size],
+                          out[0i64...64i64], FlushMode.NoFlush);
+    if ((cs.window_used != 37i64) || (window[29i64] != 94u8) || (window[36i64] != 71u8)) { pass 29i32; }
+
+    // The output limit counts, however long dst is: the block needs 46 bytes.
+    lim = raw make_limits(51i64, 0i64, 0i64);
+    st = raw zstd_enc_init();
+    cs = raw fresh_stream(1i32);
+    r = raw zstd_enc_step(@st, @cs, lim, @tb, @s, text[0i64...0i64], text[0i64...40i64], window[0i64...size],
+                          out[0i64...64i64], FlushMode.Finish);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrOutputLimitExceeded, 40i64, 6i64))) { pass 32i32; }
+
+    // One shot with a dictionary allocates, so it asks for the window's quota.
+    lim = raw make_limits(64i64, 131145i64, 0i64);
+    r = raw zstd_encode_all(lim, @s, text[0i64...40i64], text[0i64...34i64], out[0i64...64i64]);
+    if (!(raw ended(r, StepStatus.ErrFailed, CmpStatus.ErrWindowLimitExceeded, 0i64, 0i64))) { pass 30i32; }
+    lim.max_window_bytes = 131146i64;
+    r = raw zstd_encode_all(lim, @s, text[0i64...40i64], text[0i64...34i64], out[0i64...64i64]);
+    if (r.status != StepStatus.StreamDone) { pass 31i32; }
+    pass (raw tiny_flushes());
+};
+
+#[derive(Copy)]
+struct:Run = { StepStatus:status; CmpStatus:err; int64:total_in; int64:total_out; bool:ok; };
+
+func:run_of = Run(StepOutcome:r, bool:ok) pure never fails {
+    pass Run{ status: r.status, err: r.err, total_in: r.total_in, total_out: r.total_out, ok: ok };
+};
+
+// Drive the encoder in fixed chunks, with a SyncFlush after every `sync` bytes. A
+// `late` caller learns that the input is over only after it has passed all of it.
+// `ok` says that every call kept the rules for counts and progress.
+func:encode_chunked = Run(CompressLimits:lim, ZstdEncScratch->:s, fixed uint8[]:dict, fixed uint8[]:src,
+                          uint8[]:window, uint8[]:dst, int64:in_chunk, int64:out_chunk, int64:sync,
+                          bool:late) never fails {
+    ZstdEncState:st = raw zstd_enc_init();
+    CmpStream:cs = raw fresh_stream(s.level);
+    int64:in_off = 0i64;
+    int64:out_off = 0i64;
+    int64:goal = is (sync > 0i64) : (raw lesser_of(sync, src.len)) : src.len;
+    int64:max_steps = (src.len + dst.len) * 2i64 + 64i64;
+    int64:steps = 0i64;
+    while (steps < max_steps) decreases (max_steps - steps) {
+        steps = steps + 1i64;
+        TickBudget:tb = raw cmp_tick_budget(lim);
+        int64:take_in = raw lesser_of(goal - in_off, in_chunk);
+        int64:take_out = raw lesser_of(dst.len - out_off, out_chunk);
+        bool:at_goal = (in_off + take_in == goal);
+        bool:last = (at_goal && (goal == src.len) && ((!late) || (take_in == 0i64)));
+        StepOutcome:r = raw zstd_enc_step(
+            @st, @cs, lim, @tb, s, dict, src[in_off...(in_off + take_in)], window, dst[out_off...(out_off + take_out)],
+            is (last) : FlushMode.Finish : (is (at_goal && (goal < src.len)) : FlushMode.SyncFlush : FlushMode.NoFlush));
+        in_off = in_off + r.bytes_read;
+        out_off = out_off + r.bytes_written;
+        bool:ok = ((r.total_in == in_off) && (r.total_out == out_off) && (cs.window_used <= window.len));
+        if ((r.status == StepStatus.StreamDone) || (r.status == StepStatus.ErrFailed)) { pass (raw run_of(r, ok)); }
+        if ((!ok) || ((r.bytes_read == 0i64) && (r.bytes_written == 0i64) && (!at_goal))) { pass (raw run_of(r, false)); }
+        if ((r.status == StepStatus.NeedsMoreInput) && (in_off == goal)) {
+            if (last) { pass (raw run_of(r, false)); }
+            goal = raw lesser_of(goal + sync, src.len);
+        }
+    }
+    pass Run{ status: StepStatus.ErrFailed, err: CmpStatus.ErrInvalidStream, total_in: in_off, total_out: out_off, ok: false };
+};
+
+// The same status, error, counts and bytes, also after a failure.
+func:same_run = bool(Run:a, fixed uint8[]:da, Run:b, fixed uint8[]:db) never fails {
+    if ((a.status != b.status) || (a.err != b.err) || (!b.ok)) { pass false; }
+    if ((a.total_in != b.total_in) || (a.total_out != b.total_out)) { pass false; }
+    pass (raw same_bytes(da[0i64...a.total_out], db[0i64...a.total_out]));
+};
+
+// Empty when the file cannot be read; every caller needs at least a header.
+func:load_file = buffer(cstring:path) never fails {
+    Result<string>:rd = read_file(path);
+    if (rd.is_error) { pass buffer_new(0i64); }
+    int64:n = rd.value.len;
+    buffer:b = buffer_new(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        b[i] = rd.value.ptr[i];
+        i = i + 1i64;
+    }
+    pass b;
+};
+
+func:save_file = int32(cstring:path, fixed uint8[]:view) never fails {
+    Result<NIL>:wr = write_file(path, string_from_bytes(view.ptr, view.len));
+    pass (is (wr.is_error) : 82i32 : 0i32);
+};
+
+// Kind 0 is the one-shot encoder and kind 1 the streaming one. A finished frame
+// also has to pass our decoder. Cases come sorted by level, which spares scratches.
+func:run_cases = int32(cstring:in_path, cstring:out_path) never fails {
+    buffer:file = raw load_file(in_path);
+    if (file.len < 4i64) { pass 80i32; }
+    fixed uint8[]:blob = file[0i64...file.len];
+    int64:count = raw read_u32_le(blob, 0i64);
+    int64:at = 4i64;
+    int64:total = 0i64;
+    int64:largest = 1i64;
+    int64:longest = 1i64;
+    int64:c = 0i64;
+    while (c < count) decreases (count - c) {
+        int64:cap = raw read_u32_le(blob, at + 12i64);
+        int64:n = raw read_u32_le(blob, at + 32i64);
+        total = total + RESULT_BYTES + cap;
+        if (cap > largest) { largest = cap; }
+        if (n > longest) { longest = n; }
+        at = at + CASE_BYTES + (raw read_u32_le(blob, at + 28i64)) + n;
+        c = c + 1i64;
+    }
+    if (at != blob.len) { pass 81i32; }
+
+    buffer:results = buffer_new(total);
+    buffer:other = buffer_new(largest);
+    buffer:plain = buffer_new(longest);
+    buffer:window = buffer_new(raw zstd_enc_window_bytes(9i32));
+    ZstdEncScratch:s = raw zstd_enc_scratch(1i32);
+    fixed int64[5]:ins = [1i64, 7i64, 4096i64, 65536i64, 333i64];
+    fixed int64[5]:outs = [1i64, 5i64, 1000i64, 65536i64, WHOLE];
+    int64:w = 0i64;
+    at = 4i64;
+    c = 0i64;
+    while (c < count) decreases (count - c) {
+        int64:kind = raw read_u32_le(blob, at);
+        int32:level = (raw read_u32_le(blob, at + 4i64)) =>! int32;
+        int64:flags = raw read_u32_le(blob, at + 8i64);
+        int64:cap = raw read_u32_le(blob, at + 12i64);
+        CompressLimits:lim = raw make_limits(cap, raw read_u32_le(blob, at + 16i64), raw read_u32_le(blob, at + 20i64));
+        int64:sync = raw read_u32_le(blob, at + 24i64);
+        int64:first = at + CASE_BYTES;
+        int64:data = first + (raw read_u32_le(blob, at + 28i64));
+        int64:past = data + (raw read_u32_le(blob, at + 32i64));
+        fixed uint8[]:dict = blob[first...data];
+        fixed uint8[]:src = blob[data...past];
+        if (s.level != level) { s = raw zstd_enc_scratch(level); }
+        int64:body = w + RESULT_BYTES;
+        uint8[]:win = window[0i64...(raw zstd_enc_window_bytes(level))];
+        uint8[]:d1 = other[0i64...cap];
+        uint8:held = 1u8;
+
+        Run:r = Run{ status: StepStatus.ErrFailed, err: CmpStatus.Ok, total_in: 0i64, total_out: 0i64, ok: false };
+        if (kind == 0i64) {
+            StepOutcome:e = raw zstd_encode_all(lim, @s, dict, src, results[body...(body + cap)]);
+            r = raw run_of(e, (e.bytes_read == e.total_in) && (e.bytes_written == e.total_out));
+        } else {
+            r = raw encode_chunked(lim, @s, dict, src, win, results[body...(body + cap)], WHOLE, WHOLE, sync, false);
+        }
+        if (!r.ok) { held = 0u8; }
+
+        // Chunk shapes 1/1, 7/5, 4096/1000, 65536/65536 and 333/all, the last with a late end.
+        int64:m = 0i64;
+        while (m < 5i64) decreases (5i64 - m) {
+            if ((flags & (1i64 << m)) != 0i64) {
+                Run:o = raw encode_chunked(lim, @s, dict, src, win, d1, ins[m], outs[m], sync, m == 4i64);
+                if (!(raw same_run(r, results[body...(body + cap)], o, d1))) { held = (2i64 + m) =>! uint8; }
+            }
+            m = m + 1i64;
+        }
+        if (r.status == StepStatus.StreamDone) {
+            if (!(raw decodes_to(results[body...(body + r.total_out)], dict, src, plain[0i64...src.len]))) { held = 7u8; }
+        }
+
+        results[w] = is (r.status == StepStatus.StreamDone) : 0u8 : (is (r.status == StepStatus.ErrFailed) : 1u8 : 2u8);
+        results[w + 1i64] = raw classify_err(r.err);
+        results[w + 2i64] = held;
+        drop write_u32_le(results[0i64...total], w + 4i64, r.total_in);
+        drop write_u32_le(results[0i64...total], w + 8i64, r.total_out);
+        w = body + r.total_out;
+        at = past;
+        c = c + 1i64;
+    }
+    pass (raw save_file(out_path, results[0i64...w]));
+};
+
+// One file at one level: in one shot, again with the used scratch, and through
+// our decoder. From 1 MiB on, where a known size changes no table, the second
+// time is a stream, which has to give the same blocks behind another header.
+func:run_file = int32(int32:level, cstring:in_path, cstring:out_path) never fails {
+    buffer:file = raw load_file(in_path);
+    fixed uint8[]:src = file[0i64...file.len];
+    int64:room = raw zstd_encode_bound(src.len);
+    buffer:out = buffer_new(room);
+    buffer:again = buffer_new(room);
+    buffer:plain = buffer_new(src.len);
+    uint8[1]:none = [0u8];
+    CompressLimits:lim = raw make_limits(NO_LIMIT, 0i64, 0i64);
+    ZstdEncScratch:s = raw zstd_enc_scratch(level);
+    StepOutcome:r = raw zstd_encode_all(lim, @s, none[0i64...0i64], src, out[0i64...room]);
+    int64:n = r.total_out;
+    if (!(raw ended(r, StepStatus.StreamDone, CmpStatus.Ok, src.len, n))) { pass 86i32; }
+    if (!(raw decodes_to(out[0i64...n], none[0i64...0i64], src, plain[0i64...src.len]))) { pass 87i32; }
+    if (src.len < 1048576i64) {
+        r = raw zstd_encode_all(lim, @s, none[0i64...0i64], src, again[0i64...room]);
+        if ((r.total_out != n) || (!(raw same_bytes(out[0i64...n], again[0i64...n])))) { pass 88i32; }
+    } else {
+        int64:size = raw zstd_enc_window_bytes(level);
+        buffer:window = buffer_new(size);
+        Run:o = raw encode_chunked(lim, @s, none[0i64...0i64], src, window[0i64...size], again[0i64...room],
+                                   100000i64, 65536i64, 0i64, false);
+        int64:h1 = raw zstd_frame_header_len(out[4i64]);
+        int64:h2 = raw zstd_frame_header_len(again[4i64]);
+        if ((!o.ok) || (o.status != StepStatus.StreamDone) || (o.total_out - h2 != n - h1)
+            || (!(raw same_bytes(out[(4i64 + h1)...n], again[(4i64 + h2)...o.total_out])))) {
+            pass 89i32;
+        }
+    }
+    pass (raw save_file(out_path, out[0i64...n]));
+};
+
+// Zeros up to 200,000 bytes below 2^32, then the file: its positions pass the point
+// where they no longer fit the tables. Zeros make 4-byte blocks, so all of the
+// output fits a small buffer.
+func:run_far = int32(int32:level, cstring:in_path, cstring:out_path) never fails {
+    buffer:file = raw load_file(in_path);
+    buffer:zeros = buffer_new(1048576i64);
+    int64:room = file.len + 1048576i64;
+    buffer:out = buffer_new(room);
+    int64:size = raw zstd_enc_window_bytes(level);
+    buffer:window = buffer_new(size);
+    CompressLimits:lim = raw make_limits(NO_LIMIT, 0i64, 0i64);
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    ZstdEncScratch:s = raw zstd_enc_scratch(level);
+    ZstdEncState:st = raw zstd_enc_init();
+    CmpStream:cs = raw fresh_stream(level);
+    int64:left = 4294767296i64;
+    int64:at = 0i64;
+    while (left > 0i64) decreases left {
+        int64:n = raw lesser_of(left, zeros.len);
+        StepOutcome:r = raw zstd_enc_step(@st, @cs, lim, @tb, @s, zeros[0i64...0i64], zeros[0i64...n], window[0i64...size],
+                                          out[at...room], FlushMode.NoFlush);
+        if ((r.status != StepStatus.NeedsMoreInput) || (r.bytes_read != n)) { pass 90i32; }
+        at = at + r.bytes_written;
+        left = left - n;
+    }
+    StepOutcome:e = raw zstd_enc_step(@st, @cs, lim, @tb, @s, zeros[0i64...0i64], file[0i64...file.len], window[0i64...size],
+                                      out[at...room], FlushMode.Finish);
+    if (e.status != StepStatus.StreamDone) { pass 91i32; }
+    pass (raw save_file(out_path, out[0i64...(at + e.bytes_written)]));
+};
+
+// The file: 0 one shot / 1 stream in 64 KiB steps, level, rounds, then the input.
+// The driver takes the difference of two round counts.
+func:run_bench = int32(cstring:path) never fails {
+    buffer:file = raw load_file(path);
+    if (file.len < 12i64) { pass 83i32; }
+    fixed uint8[]:blob = file[0i64...file.len];
+    int64:mode = raw read_u32_le(blob, 0i64);
+    int32:level = (raw read_u32_le(blob, 4i64)) =>! int32;
+    int64:rounds = raw read_u32_le(blob, 8i64);
+    fixed uint8[]:src = blob[12i64...blob.len];
+    CompressLimits:lim = raw make_limits(NO_LIMIT, 0i64, 0i64);
+    int64:room = raw zstd_encode_bound(src.len);
+    buffer:out = buffer_new(room);
+    int64:size = raw zstd_enc_window_bytes(level);
+    buffer:window = buffer_new(size);
+    uint8[1]:none = [0u8];
+    ZstdEncScratch:s = raw zstd_enc_scratch(level);
+    int64:round = 0i64;
+    while (round < rounds) decreases (rounds - round) {
+        if (mode == 1i64) {
+            Run:r = raw encode_chunked(lim, @s, none[0i64...0i64], src, window[0i64...size], out[0i64...room],
+                                       65536i64, 65536i64, 0i64, false);
+            if (r.status != StepStatus.StreamDone) { pass 84i32; }
+        } else {
+            StepOutcome:r = raw zstd_encode_all(lim, @s, none[0i64...0i64], src, out[0i64...room]);
+            if (r.status != StepStatus.StreamDone) { pass 85i32; }
+        }
+        round = round + 1i64;
+    }
+    pass 0i32;
+};
+
+// PROGRAM: unit checks. PROGRAM file: bench. PROGRAM in out: batch. PROGRAM level in
+// out, with a level of 1 to 9: one file; the same with a word behind it: far.
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 2i64) { exit (raw run_bench(argv[1i64])); }
+    if (argv.len == 3i64) { exit (raw run_cases(argv[1i64], argv[2i64])); }
+    if (argv.len >= 4i64) {
+        int32:level = (argv[1i64].ptr[0i64] => int32) - 48i32;
+        if (argv.len == 5i64) { exit (raw run_far(level, argv[2i64], argv[3i64])); }
+        exit (raw run_file(level, argv[2i64], argv[3i64]));
+    }
+    exit (raw self_unit_tests());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

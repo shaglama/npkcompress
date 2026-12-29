@@ -1,0 +1,1152 @@
+mod:zstd_enc;
+
+pub use "./fse_huf.npk".*;
+pub use "../contracts/stream_types.npk".*;
+pub use "../session/cmp_session.npk".*;
+pub use "../session/ring_window.npk".*;
+pub use "../checksum/xxhash.npk".*;
+use "./zstd_dec.npk".*;
+
+// Zstandard encoder, RFC 8878, levels 1 to 9. A block is parsed into sequences
+// and literals, and written to a stage buffer: compressed when that is smaller,
+// otherwise as it is. Both forms of the encoder deliver from the stage.
+fixed int64:MIN_MATCH      = 4i64;
+fixed int64:MAX_SEQS       = 32768i64;     // a full block of shortest matches
+fixed int64:BLOCK_HEADER   = 3i64;
+fixed int64:HEADER_ROOM    = 14i64;        // magic, descriptor, window, 8-byte content size
+fixed int64:CHECKSUM_BYTES = 4i64;
+fixed int64:STAGE_BYTES    = 131136i64;    // header, one block, checksum, 8-byte stores past the end
+fixed int64:LIT_BYTES      = 131104i64;    // one block, and 16-byte copies past the end
+fixed int64:SIZE_MAX       = 9223372036854775807i64;
+fixed uint64:HASH_MUL      = 61C8864680B583EBhexu64;
+fixed int64:HUGE           = 1073741824i64;   // more than any table or window
+fixed int64:SLOTS          = 64i64;        // symbols kept per sequence table
+fixed int64:NO_TABLE       = -1i64;
+
+// What a level spends. A level with `long_log` searches rows, and the others a
+// table with one position for each hash. Output is as large as that of the
+// reference at the same level, give or take 5%.
+#[derive(Copy)]
+struct:LevelParams = {
+    int64:window_log;
+    int64:hash_log;           // positions the table holds
+    int64:row_log;            // and how many of them share a row
+    int64:long_log;           // and a second table, for a hash of 8 bytes
+    int64:hash_bytes;         // how many bytes select a row
+    int64:ahead;              // how many later positions may beat a match
+    int64:nice_len;           // a match this long ends the search
+    int64:skip_log;           // 2^skip_log bytes without a match widen the step by one
+};
+
+func:level_params = LevelParams(int32:level) pure never fails {
+    LevelParams:p = LevelParams{ window_log: 19i64, hash_log: 15i64, row_log: 0i64, long_log: 0i64, hash_bytes: 6i64,
+                                 ahead: 0i64, nice_len: 0i64, skip_log: 6i64 };
+    if (level <= 1i32) { pass p; }
+    p.skip_log = 8i64;
+    if (level == 2i32) { p.window_log = 20i64; p.hash_log = 16i64; pass p; }
+    p.window_log = 21i64;
+    if (level == 3i32) { p.hash_log = 17i64; pass p; }
+    p.hash_bytes = 5i64;
+    p.hash_log = 18i64;
+    p.long_log = 18i64;
+    p.nice_len = 64i64;
+    if (level == 4i32) { pass p; }
+    p.ahead = 1i64;
+    if (level == 5i32) { pass p; }
+    p.hash_log = 19i64;
+    p.row_log = 2i64;
+    if (level == 6i32) { pass p; }
+    p.ahead = 2i64;
+    p.row_log = 3i64;
+    if (level == 7i32) { pass p; }
+    p.window_log = 22i64;
+    p.hash_log = 20i64;
+    p.long_log = 19i64;
+    if (level == 8i32) { pass p; }
+    p.row_log = 4i64;
+    p.long_log = 20i64;
+    pass p;
+};
+
+#[derive(Copy)]
+struct:Sequence = {
+    uint32:lit_len;
+    uint32:match_code;        // match length - 3
+    uint32:off_value;         // 1 to 3: a recent offset, otherwise offset + 3
+    uint8:ll;
+    uint8:ml;
+    uint8:of;
+};
+
+// Tables and buffers of one encoder. They fit the level they were made for and
+// serve any number of streams, one after the other.
+pub struct:ZstdEncScratch = {
+    sealed int32:level;
+    sealed List<uint32>:hash;               // positions, modulo 2^32: only hints, see `candidate`
+    sealed List<uint32>:longs;              // positions by a hash of 8 bytes
+    sealed List<Sequence>:seqs;
+    sealed buffer:lits;
+    sealed buffer:stage;
+    sealed List<uint16>:states;             // six coding tables: three predefined, three of the stream
+    sealed List<FseSymTransform>:syms;
+    sealed List<int16>:norms;               // what each of the six was built from
+};
+
+func:zeros32 = List<uint32>(int64:n) never fails {
+    List<uint32>:table = raw list_init::<uint32>(is (n > 0i64) : n : 1i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        drop list_push(@table, 0u32);
+        i = i + 1i64;
+    }
+    pass table;
+};
+
+// Levels outside 1 to 9 become the nearest one.
+pub func:zstd_enc_scratch = ZstdEncScratch(int32:level) never fails {
+    int32:lvl = is (level < 1i32) : 1i32 : (is (level > 9i32) : 9i32 : level);
+    LevelParams:p = raw level_params(lvl);
+    List<Sequence>:seqs = raw list_init::<Sequence>(MAX_SEQS);
+    int64:i = 0i64;
+    while (i < MAX_SEQS) decreases (MAX_SEQS - i) {
+        drop list_push(@seqs, Sequence{ lit_len: 0u32, match_code: 0u32, off_value: 0u32, ll: 0u8, ml: 0u8, of: 0u8 });
+        i = i + 1i64;
+    }
+    int64:n = 6i64 * ZSTD_FSE_MAX_TABLE_SIZE;
+    List<uint16>:states = raw list_init::<uint16>(n);
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        drop list_push(@states, 0u16);
+        i = i + 1i64;
+    }
+    n = 6i64 * SLOTS;
+    List<FseSymTransform>:syms = raw list_init::<FseSymTransform>(n);
+    List<int16>:norms = raw list_init::<int16>(n);
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        drop list_push(@syms, FseSymTransform{ delta_nb_bits: 0i64, delta_find_state: 0i64 });
+        drop list_push(@norms, 0i16);
+        i = i + 1i64;
+    }
+    ZstdEncScratch:s = ZstdEncScratch{
+        level: lvl, hash: raw zeros32(1i64 << p.hash_log),
+        longs: raw zeros32(is (p.long_log > 0i64) : (1i64 << p.long_log) : 0i64),
+        seqs: move(seqs), lits: buffer_new(LIT_BYTES), stage: buffer_new(STAGE_BYTES),
+        states: move(states), syms: move(syms), norms: move(norms)
+    };
+    int64:kind = 0i64;
+    while (kind < 3i64) decreases (3i64 - kind) {
+        drop predefined_norm(kind, s.norms[(kind * SLOTS)...((kind + 1i64) * SLOTS)]);
+        discard(raw build_table(@s, raw predefined_table(kind)));
+        kind = kind + 1i64;
+    }
+    pass s;
+};
+
+// ----------------------------------------------------------------------------
+// Sequences
+// ----------------------------------------------------------------------------
+
+fixed uint8[64]:LL_CODE = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    16u8, 16u8, 17u8, 17u8, 18u8, 18u8, 19u8, 19u8, 20u8, 20u8, 20u8, 20u8, 21u8, 21u8, 21u8, 21u8,
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8, 23u8,
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8
+];
+
+fixed uint8[128]:ML_CODE = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8,
+    32u8, 32u8, 33u8, 33u8, 34u8, 34u8, 35u8, 35u8, 36u8, 36u8, 36u8, 36u8, 37u8, 37u8, 37u8, 37u8,
+    38u8, 38u8, 38u8, 38u8, 38u8, 38u8, 38u8, 38u8, 39u8, 39u8, 39u8, 39u8, 39u8, 39u8, 39u8, 39u8,
+    40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8,
+    41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8, 41u8,
+    42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8,
+    42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8, 42u8
+];
+
+// floor(log2(x)) for 1 <= x < 2^32.
+func:top_bit = int64(int64:x) pure never fails {
+    int64:v = x;
+    int64:b = 0i64;
+    if (v >= 65536i64) { v = v >> 16i64; b = 16i64; }
+    if (v >= 256i64) { v = v >> 8i64; b = b +% 8i64; }
+    if (v >= 16i64) { v = v >> 4i64; b = b +% 4i64; }
+    if (v >= 4i64) { v = v >> 2i64; b = b +% 2i64; }
+    if (v >= 2i64) { b = b +% 1i64; }
+    pass b;
+};
+
+// The block being parsed. The three recent offsets are the decoder's.
+#[derive(Copy)]
+struct:Parse = {
+    int64:rep1;
+    int64:rep2;
+    int64:rep3;
+    int64:seqs;
+    int64:lits;
+    int64:anchor;             // first byte not yet covered by a sequence
+};
+
+// The number that stands for `offset` after a run of `lit` literals. It moves
+// the recent offsets the way a decoder does when it reads that number.
+func:take_offset = int64(Parse->:out, int64:offset, int64:lit) never fails {
+    int64:r1 = out.rep1;
+    int64:r2 = out.rep2;
+    int64:r3 = out.rep3;
+    int64:value = offset +% 3i64;
+    if (lit > 0i64) {
+        if (offset == r1) { pass 1i64; }
+        if (offset == r2) { value = 2i64; } else if (offset == r3) { value = 3i64; }
+    } else {
+        if (offset == r2) { value = 1i64; } else if (offset == r3) { value = 2i64; }
+        else if (offset == r1 -% 1i64) { value = 3i64; }
+    }
+    out.rep1 = offset;
+    out.rep2 = r1;
+    if (offset != r2) { out.rep3 = r2; }
+    pass value;
+};
+
+// The match at `at` is `len` bytes long, and the literals before it start at the anchor.
+func:add_sequence = NIL(Parse->:out, fixed uint8[]:data, int64:at, int64:len, int64:offset,
+                        Sequence[]:seqs, uint8[]:lits) never fails {
+    int64:lit = at -% out.anchor;
+    if (lit > 0i64) { out.lits = raw write_literals(lits, out.lits, data, out.anchor, lit); }
+    int64:value = raw take_offset(out, offset, lit);
+    int64:mcode = len -% 3i64;
+    seqs[out.seqs] = Sequence{
+        lit_len: lit =>! uint32, match_code: mcode =>! uint32, off_value: value =>! uint32,
+        ll: is (lit < 64i64) : LL_CODE[lit & 63i64] : (((raw top_bit(lit)) +% 19i64) =>! uint8),
+        ml: is (mcode < 128i64) : ML_CODE[mcode & 127i64] : (((raw top_bit(mcode)) +% 36i64) =>! uint8),
+        of: (raw top_bit(value)) =>! uint8
+    };
+    out.seqs = out.seqs +% 1i64;
+    out.anchor = at +% len;
+    pass NIL;
+};
+
+// ----------------------------------------------------------------------------
+// Match search. `data` ends where the block ends, matches start at `floor` or
+// later, and `base` is what turns an index into a position in the stream.
+// ----------------------------------------------------------------------------
+
+func:word_at = uint64(fixed uint8[]:data, int64:pos) never fails {
+    pass (raw load_le64(data, pos)).value;
+};
+
+func:same_start = bool(uint64:a, uint64:b) pure never fails {
+    pass ((a =>! uint32) == (b =>! uint32));
+};
+
+// Do the 4 bytes at `a` and at `b` agree? Both lie inside `data`.
+func:same_word = bool(fixed uint8[]:data, int64:a, int64:b) never fails {
+    fixed uint8[]:x = data[a...(a +% 4i64)];
+    fixed uint8[]:y = data[b...(b +% 4i64)];
+    uint32:u = 0u32;
+    uint32:v = 0u32;
+    discard(mmov((@u) =>! wild uint8->, x.ptr, x.len));
+    discard(mmov((@v) =>! wild uint8->, y.ptr, y.len));
+    pass (u == v);
+};
+
+// `drop_bits` shifts out the bytes that do not count.
+func:slot_of = int64(uint64:word, uint64:drop_bits, uint64:shift) pure never fails {
+    pass ((((word << (drop_bits & 63u64)) *% HASH_MUL) >> (shift & 63u64)) =>! int64);
+};
+
+// The index a table entry names, seen from `pos`. An entry may be stale or never
+// written, so the result can be any index before `pos`, or below 0. The bytes
+// there decide, never the entry.
+func:candidate = int64(uint32:entry, int64:pos, int64:base) pure never fails {
+    uint32:dist = ((pos +% base) =>! uint32) -% entry;
+    pass (pos -% (is (dist == 0u32) : 4294967296i64 : (dist => int64)));
+};
+
+// Levels 1 to 3: one candidate per slot, and a step that grows without matches.
+func:parse_fast = Parse(uint32[]:hash, LevelParams:p, fixed uint8[]:data, int64:floor,
+                        int64:base, Parse:before, Sequence[]:seqs, uint8[]:lits) never fails {
+    Parse:out = before;
+    int64:last = data.len - 9i64;                        // 8 bytes can be read at last + 1
+    uint64:drop_bits = (64i64 - 8i64 * p.hash_bytes) =>! uint64;
+    uint64:shift = (64i64 - p.hash_log) =>! uint64;
+    int64:pos = out.anchor;
+    while (pos <= last) decreases (data.len - pos) {
+        uint64:word = raw word_at(data, pos);
+        int64:slot = raw slot_of(word, drop_bits, shift);
+        int64:from = raw candidate(hash[slot], pos, base);
+        hash[slot] = (pos +% base) =>! uint32;
+        int64:at = pos;
+        int64:again = pos +% 1i64 -% out.rep1;
+        if ((again >= floor) && (raw same_start(raw word_at(data, again), word >> 8u64))) {
+            at = pos +% 1i64;
+            from = again;
+        } else if ((from < floor) || (!(raw same_start(raw word_at(data, from), word)))) {
+            pos = pos +% 1i64 +% ((pos -% out.anchor) >> p.skip_log);
+            continue;
+        }
+        int64:len = MIN_MATCH +% (raw common_length(data, from +% MIN_MATCH, at +% MIN_MATCH,
+                                                    data.len -% at -% MIN_MATCH));
+        int64:offset = at -% from;
+        while ((at > out.anchor) && (from > floor) && (data[at -% 1i64] == data[from -% 1i64])) decreases at {
+            at = at -% 1i64;
+            from = from -% 1i64;
+            len = len +% 1i64;
+        }
+        drop add_sequence(@out, data, at, len, offset, seqs, lits);
+        int64:second = pos +% 2i64;
+        pos = at +% len;
+        if (pos > last) { break; }
+        if (second < pos) {
+            hash[raw slot_of(raw word_at(data, second), drop_bits, shift)] = (second +% base) =>! uint32;
+        }
+        hash[raw slot_of(raw word_at(data, pos -% 2i64), drop_bits, shift)] = (pos -% 2i64 +% base) =>! uint32;
+        while (pos <= last) decreases (data.len - pos) {
+            from = pos -% out.rep2;
+            word = raw word_at(data, pos);
+            if ((from < floor) || (!(raw same_start(raw word_at(data, from), word)))) { break; }
+            len = MIN_MATCH +% (raw common_length(data, from +% MIN_MATCH, pos +% MIN_MATCH,
+                                                  data.len -% pos -% MIN_MATCH));
+            hash[raw slot_of(word, drop_bits, shift)] = (pos +% base) =>! uint32;
+            drop add_sequence(@out, data, pos, len, out.rep2, seqs, lits);
+            pos = pos +% len;
+        }
+    }
+    pass out;
+};
+
+#[derive(Copy)]
+struct:Match = { int64:len; int64:offset; };
+
+// Four times the length, less the bits its offset costs.
+func:worth = int64(Match:m, Parse->:out) never fails {
+    if ((m.offset == out.rep1) || (m.offset == out.rep2)) { pass (4i64 *% m.len); }
+    pass (4i64 *% m.len -% (raw top_bit(m.offset)));
+};
+
+// Rows hold positions modulo 2^24, more than any window, above 8 bits of hash.
+fixed int64:ROW_SPAN = 16777216i64;
+
+// Puts a position at the front of its row. The last one drops out. The lengths are
+// constants so that LLVM moves the entries in registers instead of calling memmove.
+func:enter_row = NIL(uint32[]:rows, int64:row, int64:row_log, uint32:entry) never fails {
+    if (row_log == 2i64) {
+        fixed uint32[]:a = rows[row...(row +% 3i64)];
+        uint32[]:b = rows[(row +% 1i64)...(row +% 4i64)];
+        discard(mmov(b.ptr =>! wild uint8->, a.ptr =>! wild uint8->, 12i64));
+    } else if (row_log == 3i64) {
+        fixed uint32[]:a = rows[row...(row +% 7i64)];
+        uint32[]:b = rows[(row +% 1i64)...(row +% 8i64)];
+        discard(mmov(b.ptr =>! wild uint8->, a.ptr =>! wild uint8->, 28i64));
+    } else if (row_log == 4i64) {
+        fixed uint32[]:a = rows[row...(row +% 15i64)];
+        uint32[]:b = rows[(row +% 1i64)...(row +% 16i64)];
+        discard(mmov(b.ptr =>! wild uint8->, a.ptr =>! wild uint8->, 60i64));
+    }
+    rows[row] = entry;
+    pass NIL;
+};
+
+// The best match at `pos`: a recent offset, the last position with the same 8
+// bytes, or one of its row, newest first. Enters every position up to `pos`;
+// `next` is the first one that is missing.
+func:search = Match(uint32[]:rows, uint32[]:longs, int64->:next, LevelParams:p, fixed uint8[]:data,
+                    int64:pos, int64:floor, int64:base, Parse->:out) never fails {
+    uint64:drop_bits = (64i64 - 8i64 * p.hash_bytes) =>! uint64;
+    uint64:shift = (56i64 +% p.row_log -% p.hash_log) =>! uint64;       // the row, and 8 bits that check it
+    uint64:long_shift = (64i64 - p.long_log) =>! uint64;
+    int64:at = <-next;
+    uint64:word = 0u64;
+    int64:key = 0i64;
+    int64:slot = 0i64;
+    while (at < pos) decreases (pos - at) {
+        word = raw word_at(data, at);
+        key = raw slot_of(word, drop_bits, shift);
+        drop enter_row(rows, (key >> 8i64) << p.row_log, p.row_log, (((at +% base) << 8i64) | (key & 255i64)) =>! uint32);
+        longs[raw slot_of(word, 0u64, long_shift)] = (at +% base) =>! uint32;
+        at = at +% 1i64;
+    }
+    <-next = pos +% 1i64;
+    word = raw word_at(data, pos);
+    key = raw slot_of(word, drop_bits, shift);
+    slot = raw slot_of(word, 0u64, long_shift);
+    int64:far = raw candidate(longs[slot], pos, base);
+    longs[slot] = (pos +% base) =>! uint32;
+
+    int64:room = data.len -% pos;
+    Match:best = Match{ len: 0i64, offset: 0i64 };
+    int64:from = pos -% out.rep1;
+    if ((from >= floor) && (raw same_start(raw word_at(data, from), word))) {
+        best.len = MIN_MATCH +% (raw common_length(data, from +% MIN_MATCH, pos +% MIN_MATCH, room -% MIN_MATCH));
+        best.offset = out.rep1;
+    }
+    from = pos -% out.rep2;
+    if ((from >= floor) && (raw same_start(raw word_at(data, from), word))) {
+        int64:len = MIN_MATCH +% (raw common_length(data, from +% MIN_MATCH, pos +% MIN_MATCH, room -% MIN_MATCH));
+        if (len > best.len) { best = Match{ len: len, offset: out.rep2 }; }
+    }
+    int64:score = 4i64 *% best.len;
+    if ((far >= floor) && ((raw word_at(data, far)) == word)) {
+        Match:m = Match{ len: 8i64 +% (raw common_length(data, far +% 8i64, pos +% 8i64, room -% 8i64)), offset: pos -% far };
+        int64:value = raw worth(m, out);
+        if (value > score) {
+            best = m;
+            score = value;
+        }
+    }
+
+    int64:row = (key >> 8i64) << p.row_log;
+    uint32:tag = (key & 255i64) =>! uint32;
+    int64:n = 1i64 << p.row_log;
+    int64:i = 0i64;
+    while ((i < n) && (best.len < p.nice_len) && (best.len < room)) decreases (n - i) {
+        uint32:entry = rows[row +% i];
+        i = i +% 1i64;
+        if ((entry & 255u32) != tag) { continue; }
+        int64:dist = (pos +% base -% ((entry >> 8u32) => int64)) & (ROW_SPAN -% 1i64);
+        from = pos -% dist;
+        if ((from < floor) || (dist == 0i64)) { continue; }
+        // To win, a candidate has to agree up to the byte after the best length.
+        int64:probe = is (best.len >= MIN_MATCH) : (best.len -% 3i64) : 0i64;
+        if ((raw same_word(data, from +% probe, pos +% probe)) && (raw same_start(raw word_at(data, from), word))) {
+            Match:m = Match{ len: MIN_MATCH +% (raw common_length(data, from +% MIN_MATCH, pos +% MIN_MATCH,
+                                                                  room -% MIN_MATCH)), offset: dist };
+            int64:value = raw worth(m, out);
+            if (value > score) {
+                best = m;
+                score = value;
+            }
+        }
+    }
+    drop enter_row(rows, row, p.row_log, (((pos +% base) << 8i64) =>! uint32) | tag);
+    pass best;
+};
+
+// Levels 4 to 9: search each position, and look at the next ones before settling
+// for a match.
+func:parse_lazy = Parse(uint32[]:rows, uint32[]:longs, int64->:next, LevelParams:p,
+                        fixed uint8[]:data, int64:floor, int64:base, Parse:before, Sequence[]:seqs,
+                        uint8[]:lits) never fails {
+    Parse:out = before;
+    int64:last = data.len - 8i64;
+    int64:pos = out.anchor;
+    while (pos <= last) decreases (data.len - pos) {
+        Match:best = raw search(rows, longs, next, p, data, pos, floor, base, @out);
+        if (best.len == 0i64) {
+            pos = pos +% 1i64 +% ((pos -% out.anchor) >> p.skip_log);
+            continue;
+        }
+        int64:at = pos;
+        int64:ahead = 1i64;
+        while ((ahead <= p.ahead) && (at +% ahead <= last) && (best.len < p.nice_len)) decreases (data.len - at - ahead) {
+            Match:m = raw search(rows, longs, next, p, data, at +% ahead, floor, base, @out);
+            if ((m.len > 0i64) && ((raw worth(m, @out)) > (raw worth(best, @out)) +% 1i64 +% 3i64 *% ahead)) {
+                best = m;
+                at = at +% ahead;
+                ahead = 0i64;
+            }
+            ahead = ahead +% 1i64;
+        }
+        int64:from = at -% best.offset;
+        while ((at > out.anchor) && (from > floor) && (data[at -% 1i64] == data[from -% 1i64])) decreases at {
+            at = at -% 1i64;
+            from = from -% 1i64;
+            best.len = best.len +% 1i64;
+        }
+        drop add_sequence(@out, data, at, best.len, best.offset, seqs, lits);
+        pos = at +% best.len;
+        while (pos <= last) decreases (data.len - pos) {
+            from = pos -% out.rep2;
+            if ((from < floor) || (!(raw same_word(data, from, pos)))) { break; }
+            int64:len = MIN_MATCH +% (raw common_length(data, from +% MIN_MATCH, pos +% MIN_MATCH,
+                                                        data.len -% pos -% MIN_MATCH));
+            drop add_sequence(@out, data, pos, len, out.rep2, seqs, lits);
+            pos = pos +% len;
+        }
+    }
+    pass out;
+};
+
+// ----------------------------------------------------------------------------
+// Coding tables
+// ----------------------------------------------------------------------------
+
+// The table a decoder would repeat. Tables 0 to 2 are the predefined ones for
+// literal lengths, offsets and match lengths, and 3 to 5 the stream's own.
+#[derive(Copy)]
+struct:TableRef = { int64:table; int64:log; int64:max_sym; };
+fixed TableRef:UNUSED = TableRef{ table: NO_TABLE, log: 0i64, max_sym: 0i64 };
+
+func:predefined_table = TableRef(int64:kind) pure never fails {
+    if (kind == 0i64) { pass TableRef{ table: 0i64, log: ZSTD_LL_DEFAULT_LOG, max_sym: ZSTD_LL_MAX_SYM }; }
+    if (kind == 1i64) { pass TableRef{ table: 1i64, log: ZSTD_OF_DEFAULT_LOG, max_sym: ZSTD_OF_DEFAULT_MAX_SYM }; }
+    pass TableRef{ table: 2i64, log: ZSTD_ML_DEFAULT_LOG, max_sym: ZSTD_ML_MAX_SYM };
+};
+
+func:predefined_norm = NIL(int64:kind, int16[]:norm) never fails {
+    int64:n = (raw predefined_table(kind)).max_sym + 1i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        norm[i] = is (kind == 0i64) : ZSTD_LL_DEFAULT_NORM[i]
+            : (is (kind == 1i64) : ZSTD_OF_DEFAULT_NORM[i] : ZSTD_ML_DEFAULT_NORM[i]);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:build_table = bool(ZstdEncScratch->:s, TableRef:tab) never fails {
+    int64:a = tab.table * ZSTD_FSE_MAX_TABLE_SIZE;
+    int64:b = tab.table * SLOTS;
+    pass ((raw fse_build_ctable(tab.log, s.norms[b...(b + SLOTS)], tab.max_sym,
+                                s.states[a...(a + ZSTD_FSE_MAX_TABLE_SIZE)], s.syms[b...(b + SLOTS)])) == CmpStatus.Ok);
+};
+
+// What coding the counted symbols with this table takes, in 1/256 bit, or
+// SIZE_MAX when it lacks one of them. A symbol with p of the 2^log states takes k
+// or k - 1 bits; this is the mean over all states.
+func:table_cost = int64(fixed int64[]:counts, int64:max_sym, fixed int16[]:norm, int64:log) never fails {
+    int64:total = 0i64;
+    int64:i = 0i64;
+    while (i <= max_sym) decreases (max_sym + 1i64 - i) {
+        if (counts[i] > 0i64) {
+            int64:p = norm[i] => int64;
+            if (p == 0i64) { pass SIZE_MAX; }
+            if (p < 0i64) { p = 1i64; }
+            int64:k = log - (raw top_bit(p));
+            total = total + counts[i] * ((k + 1i64) * 256i64 - (((p << k) * 256i64) >> log));
+        }
+        i = i + 1i64;
+    }
+    pass total;
+};
+
+// The accuracy that pays for itself with `n` sequences and holds every symbol.
+func:table_log = int64(int64:kind, int64:n, int64:max_sym) pure never fails {
+    int64:log = (raw top_bit(n)) - 2i64;
+    int64:least = (raw top_bit(max_sym + 1i64)) + 2i64;
+    if (log < least) { log = least; }
+    if (log < ZSTD_FSE_MIN_LOG) { log = ZSTD_FSE_MIN_LOG; }
+    int64:most = is (kind == 1i64) : ZSTD_OF_MAX_LOG : ZSTD_LL_MAX_LOG;
+    pass (is (log > most) : most : log);
+};
+
+struct:TableChoice = { int64:mode; int64:past; TableRef:tab; };
+fixed int64:MODE_PREDEFINED = 0i64;
+fixed int64:MODE_RLE        = 1i64;
+fixed int64:MODE_FSE        = 2i64;
+fixed int64:MODE_REPEAT     = 3i64;
+
+// Chooses the cheapest table for one of the three fields and writes its
+// description to the stage at `at`. The predefined tables hold every symbol this
+// encoder writes. A field with one symbol gets RLE_Mode, never a table that gives
+// every state to one symbol.
+func:choose_table = TableChoice(ZstdEncScratch->:s, int64:kind, fixed int64[]:counts, int64:n, TableRef:last,
+                                int64:at) never fails {
+    int64:max_sym = 0i64;
+    int64:most = 0i64;
+    int64:i = 0i64;
+    while (i < SLOTS) decreases (SLOTS - i) {
+        if (counts[i] > 0i64) {
+            max_sym = i;
+            if (counts[i] > most) { most = counts[i]; }
+        }
+        i = i + 1i64;
+    }
+    int64:own = (kind + 3i64) * SLOTS;
+    TableRef:plain = raw predefined_table(kind);
+    TableChoice:best = TableChoice{ mode: MODE_PREDEFINED, past: at, tab: plain };
+    int64:cost = raw table_cost(counts, max_sym, s.norms[(kind * SLOTS)...((kind + 1i64) * SLOTS)], plain.log);
+    if (last.table >= 3i64) {
+        int64:c = raw table_cost(counts, max_sym, s.norms[own...(own + SLOTS)], last.log);
+        if (c < cost) {
+            cost = c;
+            best = TableChoice{ mode: MODE_REPEAT, past: at, tab: last };
+        }
+    }
+    if (most == n) {
+        if (cost > 2048i64) {
+            drop clear_norm(s.norms[own...(own + SLOTS)]);
+            s.norms[own + max_sym] = 1i16;
+            s.states[(kind + 3i64) * ZSTD_FSE_MAX_TABLE_SIZE] = 0u16;
+            s.syms[own + max_sym] = FseSymTransform{ delta_nb_bits: 0i64, delta_find_state: 0i64 };
+            s.stage[at] = max_sym =>! uint8;
+            best = TableChoice{ mode: MODE_RLE, past: at + 1i64,
+                                tab: TableRef{ table: kind + 3i64, log: 0i64, max_sym: max_sym } };
+        }
+        pass best;
+    }
+
+    int16[64]:norm = [];
+    uint8[96]:head = [];
+    int64:log = raw table_log(kind, n, max_sym);
+    int64:top = raw fse_normalize_counts(counts, n, max_sym, log, norm[0i64...SLOTS]);
+    if (top < 0i64) { pass best; }
+    int64:len = raw fse_write_ncount(log, norm[0i64...SLOTS], top, head[0i64...96i64]);
+    if (len <= 0i64) { pass best; }
+    if ((raw table_cost(counts, max_sym, norm[0i64...SLOTS], log)) + len * 2048i64 >= cost) { pass best; }
+    i = 0i64;
+    while (i < SLOTS) decreases (SLOTS - i) {
+        s.norms[own + i] = norm[i];
+        i = i + 1i64;
+    }
+    TableRef:tab = TableRef{ table: kind + 3i64, log: log, max_sym: top };
+    if (!(raw build_table(s, tab))) { pass TableChoice{ mode: MODE_PREDEFINED, past: at, tab: plain }; }
+    discard(raw transfer(s.stage[0i64...STAGE_BYTES], at, head[0i64...96i64], 0i64, len));
+    pass TableChoice{ mode: MODE_FSE, past: at + len, tab: tab };
+};
+
+func:clear_norm = NIL(int16[]:norm) never fails {
+    int64:i = 0i64;
+    while (i < norm.len) decreases (norm.len - i) {
+        norm[i] = 0i16;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// ----------------------------------------------------------------------------
+// Blocks
+// ----------------------------------------------------------------------------
+
+func:put_le = NIL(uint8[]:dst, int64:pos, int64:value, int64:n) never fails {
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        dst[pos + i] = (value >> (i * 8i64)) =>! uint8;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Is every byte of `data` the same? Its length is 1 or more.
+func:one_value = bool(fixed uint8[]:data) never fails {
+    pass ((raw common_length(data, 0i64, 1i64, data.len - 1i64)) == data.len - 1i64);
+};
+
+// RFC 8878 §3.1.1.3.1. Returns the position after the section.
+func:write_literals_section = int64(fixed uint8[]:lits, uint8[]:dst, int64:at) never fails {
+    int64:n = lits.len;
+    int64:plain = is (n < 32i64) : 1i64 : (is (n < 4096i64) : 2i64 : 3i64);
+    int64:format = is (n < 32i64) : 0i64 : (is (n < 4096i64) : 1i64 : 3i64);
+    int64:head = is (plain == 1i64) : (n << 3i64) : ((n << 4i64) | (format << 2i64));
+    if ((n > 1i64) && (raw one_value(lits))) {
+        drop put_le(dst, at, head | 1i64, plain);
+        dst[at + plain] = lits[0i64];
+        pass (at + plain + 1i64);
+    }
+    int64:room = is (n < 1024i64) : 3i64 : (is (n < 16384i64) : 4i64 : 5i64);
+    int64:size = raw huf_encode_literals(lits, n >= 1024i64, dst[(at + room)...dst.len]);
+    if ((size > 0i64) && (room + size < plain + n)) {
+        int64:kind = is (n < 1024i64) : 0i64 : (is (n < 16384i64) : 2i64 : 3i64);
+        int64:width = is (n < 1024i64) : 10i64 : (is (n < 16384i64) : 14i64 : 18i64);
+        drop put_le(dst, at, 2i64 | (kind << 2i64) | (n << 4i64) | (size << (4i64 + width)), room);
+        pass (at + room + size);
+    }
+    drop put_le(dst, at, head, plain);
+    pass (raw write_literals(dst, at + plain, lits, 0i64, n));
+};
+
+func:low_bits = uint64(int64:value, int64:n) pure never fails {
+    pass ((value =>! uint64) & ((1u64 << ((n & 63i64) =>! uint64)) -% 1u64));
+};
+
+// RFC 8878 §3.1.1.3.2.1.1, last sequence first. Returns the position after the
+// bitstream, or -1 when it comes within 8 bytes of the end of `dst`.
+func:write_sequence_bits = int64(fixed Sequence[]:seqs, fixed uint16[]:ll_states, fixed FseSymTransform[]:ll_syms,
+                                 int64:ll_log, fixed uint16[]:of_states, fixed FseSymTransform[]:of_syms,
+                                 int64:of_log, fixed uint16[]:ml_states, fixed FseSymTransform[]:ml_syms,
+                                 int64:ml_log, uint8[]:dst, int64:start) never fails {
+    int64:pos = start;
+    uint64:bits = 0u64;
+    int64:have = 0i64;                                   // below 8 after each store
+    int64:i = seqs.len - 1i64;
+    Sequence:q = seqs[i];
+    int64:ll = raw fse_init_cstate(q.ll => int64, ll_states, ll_syms);
+    int64:of = raw fse_init_cstate(q.of => int64, of_states, of_syms);
+    int64:ml = raw fse_init_cstate(q.ml => int64, ml_states, ml_syms);
+    while (i >= 0i64) decreases (i + 1i64) {
+        if (i < seqs.len -% 1i64) {
+            q = seqs[i];
+            FseSymTransform:t = of_syms[q.of => int64];
+            int64:n = (of +% t.delta_nb_bits) >> 16i64;
+            bits = bits | ((raw low_bits(of, n)) << ((have & 63i64) =>! uint64));
+            have = have +% n;
+            of = of_states[(of >> (n & 63i64)) +% t.delta_find_state] => int64;
+            t = ml_syms[q.ml => int64];
+            n = (ml +% t.delta_nb_bits) >> 16i64;
+            bits = bits | ((raw low_bits(ml, n)) << ((have & 63i64) =>! uint64));
+            have = have +% n;
+            ml = ml_states[(ml >> (n & 63i64)) +% t.delta_find_state] => int64;
+            t = ll_syms[q.ll => int64];
+            n = (ll +% t.delta_nb_bits) >> 16i64;
+            bits = bits | ((raw low_bits(ll, n)) << ((have & 63i64) =>! uint64));
+            have = have +% n;
+            ll = ll_states[(ll >> (n & 63i64)) +% t.delta_find_state] => int64;
+        }
+        // At most 7 + 26 + 16 bits, and 7 + 16 + 31 for the second store.
+        int64:extra = ZSTD_LL_EXTRA[q.ll => int64] => int64;
+        bits = bits | ((raw low_bits(q.lit_len => int64, extra)) << ((have & 63i64) =>! uint64));
+        have = have +% extra;
+        int64:ml_extra = ZSTD_ML_EXTRA[q.ml => int64] => int64;
+        int64:of_extra = q.of => int64;
+        if (have +% ml_extra +% of_extra > 64i64) {
+            if (!(raw store_le64(dst, pos, bits))) { pass -1i64; }
+            pos = pos +% (have >> 3i64);
+            bits = bits >> ((have & 56i64) =>! uint64);
+            have = have & 7i64;
+        }
+        bits = bits | ((raw low_bits(q.match_code => int64, ml_extra)) << ((have & 63i64) =>! uint64));
+        have = have +% ml_extra;
+        bits = bits | ((raw low_bits(q.off_value => int64, of_extra)) << ((have & 63i64) =>! uint64));
+        have = have +% of_extra;
+        if (!(raw store_le64(dst, pos, bits))) { pass -1i64; }
+        pos = pos +% (have >> 3i64);
+        bits = is (have == 64i64) : 0u64 : (bits >> ((have & 56i64) =>! uint64));
+        have = have & 7i64;
+        i = i -% 1i64;
+    }
+    bits = bits | ((raw low_bits(ml, ml_log)) << (have =>! uint64));
+    have = have + ml_log;
+    bits = bits | ((raw low_bits(of, of_log)) << (have =>! uint64));
+    have = have + of_log;
+    bits = bits | ((raw low_bits(ll, ll_log)) << (have =>! uint64));
+    have = have + ll_log;
+    bits = bits | (1u64 << (have =>! uint64));
+    if (!(raw store_le64(dst, pos, bits))) { pass -1i64; }
+    pass (pos + (have >> 3i64) + 1i64);
+};
+
+// What the blocks of one stream hand to the next: recent offsets, and the tables
+// a decoder would repeat. `next` is the first position missing in the rows.
+#[derive(Copy)]
+struct:Carry = {
+    int64:rep1;
+    int64:rep2;
+    int64:rep3;
+    int64:next;
+    TableRef:ll;
+    TableRef:of;
+    TableRef:ml;
+};
+
+func:first_carry = Carry() pure never fails {
+    pass Carry{ rep1: 1i64, rep2: 4i64, rep3: 8i64, next: 0i64, ll: UNUSED, of: UNUSED, ml: UNUSED };
+};
+
+// RFC 8878 §3.1.1.3.2. Returns the position after the section, or -1.
+func:write_sequences_section = int64(ZstdEncScratch->:s, Carry->:carry, int64:count, int64:start) never fails {
+    int64:at = start;
+    if (count < 128i64) {
+        s.stage[at] = count =>! uint8;
+        at = at + 1i64;
+    } else if (count < 32512i64) {
+        s.stage[at] = ((count >> 8i64) + 128i64) =>! uint8;
+        s.stage[at + 1i64] = count =>! uint8;
+        at = at + 2i64;
+    } else {
+        s.stage[at] = 255u8;
+        drop put_le(s.stage[0i64...STAGE_BYTES], at + 1i64, count - 32512i64, 2i64);
+        at = at + 3i64;
+    }
+    if (count == 0i64) { pass at; }
+
+    int64[64]:ll = [];
+    int64[64]:of = [];
+    int64[64]:ml = [];
+    int64:i = 0i64;
+    while (i < count) decreases (count - i) {
+        Sequence:q = s.seqs[i];
+        int64:a = q.ll => int64;
+        int64:b = q.of => int64;
+        int64:c = q.ml => int64;
+        ll[a] = ll[a] +% 1i64;
+        of[b] = of[b] +% 1i64;
+        ml[c] = ml[c] +% 1i64;
+        i = i + 1i64;
+    }
+    int64:modes = at;
+    TableChoice:l = raw choose_table(s, 0i64, ll[0i64...SLOTS], count, carry.ll, modes + 1i64);
+    TableChoice:o = raw choose_table(s, 1i64, of[0i64...SLOTS], count, carry.of, l.past);
+    TableChoice:m = raw choose_table(s, 2i64, ml[0i64...SLOTS], count, carry.ml, o.past);
+    s.stage[modes] = ((l.mode << 6i64) | (o.mode << 4i64) | (m.mode << 2i64)) =>! uint8;
+    carry.ll = l.tab;
+    carry.of = o.tab;
+    carry.ml = m.tab;
+    int64:ls = l.tab.table * SLOTS;
+    int64:os = o.tab.table * SLOTS;
+    int64:ms = m.tab.table * SLOTS;
+    int64:lt = l.tab.table * ZSTD_FSE_MAX_TABLE_SIZE;
+    int64:ot = o.tab.table * ZSTD_FSE_MAX_TABLE_SIZE;
+    int64:mt = m.tab.table * ZSTD_FSE_MAX_TABLE_SIZE;
+    pass (raw write_sequence_bits(s.seqs[0i64...count],
+        s.states[lt...(lt + ZSTD_FSE_MAX_TABLE_SIZE)], s.syms[ls...(ls + SLOTS)], l.tab.log,
+        s.states[ot...(ot + ZSTD_FSE_MAX_TABLE_SIZE)], s.syms[os...(os + SLOTS)], o.tab.log,
+        s.states[mt...(mt + ZSTD_FSE_MAX_TABLE_SIZE)], s.syms[ms...(ms + SLOTS)], m.tab.log,
+        s.stage[0i64...STAGE_BYTES], m.past));
+};
+
+fixed int64:BLOCK_RAW        = 0i64;
+fixed int64:BLOCK_RLE        = 1i64;
+fixed int64:BLOCK_COMPRESSED = 2i64;
+
+func:put_block_header = NIL(ZstdEncScratch->:s, int64:at, bool:last, int64:kind, int64:size) never fails {
+    drop put_le(s.stage[0i64...STAGE_BYTES], at, (is (last) : 1i64 : 0i64) | (kind << 1i64) | (size << 3i64), BLOCK_HEADER);
+    pass NIL;
+};
+
+// Writes the block data[start...data.len] to the stage at `at`: at most 128 KiB,
+// possibly nothing. Matches reach back to `floor`. Returns the position after it.
+func:write_block = int64(ZstdEncScratch->:s, Carry->:carry, fixed uint8[]:data, int64:start, int64:floor,
+                         int64:base, LevelParams:p, bool:last, int64:at) never fails {
+    int64:n = data.len - start;
+    int64:body = at + BLOCK_HEADER;
+    if ((n > 0i64) && (raw one_value(data[start...data.len]))) {
+        drop put_block_header(s, at, last, BLOCK_RLE, n);
+        s.stage[body] = data[start];
+        carry.next = base + data.len;                    // nothing in here is worth a search
+        pass (body + 1i64);
+    }
+
+    Parse:first = Parse{ rep1: carry.rep1, rep2: carry.rep2, rep3: carry.rep3, seqs: 0i64, lits: 0i64, anchor: start };
+    Parse:out = first;
+    if (p.long_log == 0i64) {
+        out = raw parse_fast(s.hash[0i64...(1i64 << p.hash_log)], p, data, floor, base, first,
+                             s.seqs[0i64...MAX_SEQS], s.lits[0i64...LIT_BYTES]);
+    } else {
+        int64:next = is (carry.next > base) : (carry.next - base) : 0i64;
+        out = raw parse_lazy(s.hash[0i64...(1i64 << p.hash_log)], s.longs[0i64...(1i64 << p.long_log)], @next, p,
+                             data, floor, base, first, s.seqs[0i64...MAX_SEQS], s.lits[0i64...LIT_BYTES]);
+        carry.next = next + base;
+    }
+    int64:lits = raw write_literals(s.lits[0i64...LIT_BYTES], out.lits, data, out.anchor, data.len - out.anchor);
+
+    int64:past = raw write_literals_section(s.lits[0i64...lits], s.stage[0i64...STAGE_BYTES], body);
+    past = raw write_sequences_section(s, carry, out.seqs, past);
+    if ((past > 0i64) && (past - body < n)) {
+        carry.rep1 = out.rep1;
+        carry.rep2 = out.rep2;
+        carry.rep3 = out.rep3;
+        drop put_block_header(s, at, last, BLOCK_COMPRESSED, past - body);
+        pass past;
+    }
+    // A decoder that skips this block does not learn its tables.
+    if (out.seqs > 0i64) {
+        carry.ll = UNUSED;
+        carry.of = UNUSED;
+        carry.ml = UNUSED;
+    }
+    drop put_block_header(s, at, last, BLOCK_RAW, n);
+    pass (raw write_literals(s.stage[0i64...STAGE_BYTES], body, data, start, n));
+};
+
+// ----------------------------------------------------------------------------
+// Frames: one per stream, with a content checksum.
+// ----------------------------------------------------------------------------
+
+fixed int64:BLOCK_BYTES = 131072i64;
+
+#[derive(Copy)]
+pub enum:ZstdEncPhase = { Header; Fill; Drain; Done; Failed; };
+
+// Owns no buffer. Scratch and window are borrowed on each call.
+#[derive(Copy)]
+pub struct:ZstdEncState = {
+    sealed ZstdEncPhase:phase;
+    sealed CmpStatus:last_err;
+    sealed int64:content_size;      // ZSTD_NO_CONTENT_SIZE in a streaming encoder
+    sealed int64:window_size;       // the declared one
+    sealed LevelParams:p;           // with tables cut down to a small content
+    sealed int64:dict_have;         // bytes of the dictionary that came before the frame
+    sealed int64:base;              // position of window[0], counted from the first byte held
+    sealed int64:block_start;       // the next block is window[block_start...fill]
+    sealed int64:fill;
+    sealed int64:stage_pos;
+    sealed int64:stage_len;
+    sealed bool:ending;             // the stage holds the end of the frame
+    sealed Carry:carry;
+    sealed Xxh64State:content_hash;
+};
+
+func:lesser = int64(int64:a, int64:b) pure never fails {
+    pass (is (a < b) : a : b);
+};
+
+// Also starts a new stream in a used state: nothing in the buffers is read again.
+pub func:zstd_enc_init = ZstdEncState() never fails {
+    pass ZstdEncState{
+        phase: ZstdEncPhase.Header, last_err: CmpStatus.Ok, content_size: ZSTD_NO_CONTENT_SIZE,
+        window_size: 0i64, p: raw level_params(1i32), dict_have: 0i64, base: 0i64, block_start: 0i64,
+        fill: 0i64, stage_pos: 0i64, stage_len: 0i64, ending: false, carry: raw first_carry(),
+        content_hash: raw xxh64_init(0u64)
+    };
+};
+
+// The length of the window a stream of this level needs: its history, and room
+// for blocks to follow it before the history moves back to the front.
+pub func:zstd_enc_window_bytes = int64(int32:level) never fails {
+    int64:size = 1i64 << (raw level_params(level)).window_log;
+    pass (size + (is (size / 4i64 > BLOCK_BYTES) : (size / 4i64) : BLOCK_BYTES));
+};
+
+// Small inputs clear and touch small tables, and declare a small window.
+func:fit_to_content = NIL(ZstdEncState->:st) never fails {
+    int64:held = raw lesser(st.dict_have + (raw lesser(st.content_size, HUGE)), HUGE);
+    int64:need = (raw top_bit(held | 1023i64)) + 1i64;
+    st.p.hash_log = raw lesser(st.p.hash_log, need);
+    st.p.long_log = raw lesser(st.p.long_log, need);
+    st.window_size = raw lesser(st.window_size, st.content_size);
+    pass NIL;
+};
+
+func:clear32 = NIL(uint32[]:table) never fails {
+    int64:i = 0i64;
+    while (i < table.len) decreases (table.len - i) {
+        table[i] = 0u32;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// RFC 8878 §3.1.1.1. A frame that fits its window is a single segment and has no
+// window descriptor. Returns the header's length.
+func:write_frame_header = int64(uint8[]:dst, int64:content_size, int64:window_size) never fails {
+    drop put_le(dst, 0i64, ZSTD_FRAME_MAGIC, 4i64);
+    int64:descriptor = 4i64;                             // content checksum
+    int64:at = 5i64;
+    bool:single = (content_size == window_size);
+    if (single) {
+        descriptor = descriptor | 32i64;
+    } else {
+        dst[at] = (((raw top_bit(window_size)) - 10i64) << 3i64) =>! uint8;
+        at = at + 1i64;
+    }
+    if (content_size >= 0i64) {
+        if (content_size > 4294967295i64) {
+            descriptor = descriptor | 192i64;
+            drop put_le(dst, at, content_size, 8i64);
+            at = at + 8i64;
+        } else if (content_size >= 65792i64) {
+            descriptor = descriptor | 128i64;
+            drop put_le(dst, at, content_size, 4i64);
+            at = at + 4i64;
+        } else if (content_size >= 256i64) {
+            descriptor = descriptor | 64i64;
+            drop put_le(dst, at, content_size - 256i64, 2i64);
+            at = at + 2i64;
+        } else {
+            dst[at] = content_size =>! uint8;
+            at = at + 1i64;
+        }
+    }
+    dst[4i64] = descriptor =>! uint8;
+    pass at;
+};
+
+func:write_checksum = int64(uint8[]:dst, int64:at, Xxh64State->:hash) never fails {
+    drop put_le(dst, at, (raw zstd_content_checksum(raw xxh64_digest(hash))) => int64, CHECKSUM_BYTES);
+    pass (at + CHECKSUM_BYTES);
+};
+
+// Where the matches of a block may start that ends at data[end]. All that is held,
+// the dictionary too, while no more than the window is out (RFC 8878 §5).
+func:oldest_match = int64(ZstdEncState->:st, int64:past) never fails {
+    if ((st.base + past - st.dict_have <= st.window_size) || (past <= st.window_size)) { pass 0i64; }
+    pass (past - st.window_size);
+};
+
+// Enters a dictionary into the table of a level that has only one. The others
+// enter it with the first search.
+func:enter_all = NIL(uint32[]:hash, LevelParams:p, fixed uint8[]:data) never fails {
+    uint64:drop_bits = (64i64 - 8i64 * p.hash_bytes) =>! uint64;
+    uint64:shift = (64i64 - p.hash_log) =>! uint64;
+    int64:i = 0i64;
+    while (i <= data.len - 8i64) decreases (data.len - i) {
+        hash[raw slot_of(raw word_at(data, i), drop_bits, shift)] = i =>! uint32;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Clears the tables, puts the end of the dictionary in front of the content, and
+// writes the frame header to the stage.
+func:open_frame = NIL(ZstdEncState->:st, ZstdEncScratch->:s, fixed uint8[]:dict, uint8[]:window) never fails {
+    st.p = raw level_params(s.level);
+    st.window_size = 1i64 << st.p.window_log;
+    st.dict_have = raw lesser(dict.len, st.window_size);
+    if (st.content_size != ZSTD_NO_CONTENT_SIZE) { drop fit_to_content(st); }
+    drop clear32(s.hash[0i64...(1i64 << st.p.hash_log)]);
+    if (st.p.long_log > 0i64) { drop clear32(s.longs[0i64...(1i64 << st.p.long_log)]); }
+    if (st.dict_have > 0i64) {
+        discard(raw transfer(window, 0i64, dict, dict.len - st.dict_have, st.dict_have));
+        if (st.p.long_log == 0i64) { drop enter_all(s.hash[0i64...(1i64 << st.p.hash_log)], st.p, window[0i64...st.dict_have]); }
+    }
+    st.block_start = st.dict_have;
+    st.fill = st.dict_have;
+    st.stage_pos = 0i64;
+    st.stage_len = raw write_frame_header(s.stage[0i64...STAGE_BYTES], st.content_size, st.window_size);
+    pass NIL;
+};
+
+// Moves a level's window of history to the front when the next block might not fit.
+func:slide = NIL(ZstdEncState->:st, uint8[]:window) never fails {
+    int64:keep = 1i64 << st.p.window_log;
+    int64:shift = st.block_start - keep;
+    if ((shift <= 0i64) || (window.len - st.block_start >= BLOCK_BYTES)) { pass NIL; }
+    // Downwards, and each piece is read before the next is stored.
+    int64:at = 0i64;
+    while (at < keep) decreases (keep - at) {
+        drop copy_16(window, at, window, at + shift);
+        at = at + 16i64;
+    }
+    st.base = st.base + shift;
+    st.block_start = keep;
+    st.fill = keep;
+    pass NIL;
+};
+
+func:outcome = StepOutcome(CmpStream->:stream, StepStatus:status, int64:n_in, int64:n_out) never fails {
+    pass StepOutcome{ status: status, err: stream.err, bytes_read: n_in, bytes_written: n_out,
+                      total_in: stream.total_in, total_out: stream.total_out };
+};
+
+func:step_core = StepOutcome(ZstdEncState->:st, CmpStream->:stream, CompressLimits:lim, TickBudget->:ticks,
+                             ZstdEncScratch->:s, fixed uint8[]:dict, fixed uint8[]:src, uint8[]:window,
+                             uint8[]:dst, FlushMode:flush) never fails {
+    CmpStatus:err = is (stream.err != CmpStatus.Ok) : stream.err : st.last_err;
+    int64:in_pos = 0i64;
+    int64:out_pos = 0i64;
+    StepStatus:stop = StepStatus.HasMoreOutput;
+
+    // Two passes for each 128 KiB of input.
+    int64:max_passes = src.len / 32768i64 + 16i64;
+    int64:passes = 0i64;
+    fsm: while ((passes < max_passes) && (err == CmpStatus.Ok)) decreases (max_passes - passes) {
+        passes = passes + 1i64;
+        pick (st.phase) {
+            (ZstdEncPhase.Header) {
+                drop open_frame(st, s, dict, window);
+                st.phase = ZstdEncPhase.Drain;
+            },
+
+            (ZstdEncPhase.Fill) {
+                if (st.fill == st.block_start) { drop slide(st, window); }
+                int64:cap = raw lesser(BLOCK_BYTES, window.len - st.block_start);
+                int64:n = raw lesser(cap - (st.fill - st.block_start), src.len - in_pos);
+                err = raw cmp_advance(stream, lim, ticks, n, 0i64, 0i64);
+                if (err != CmpStatus.Ok) { break fsm; }
+                discard(raw transfer(window, st.fill, src, in_pos, n));
+                drop xxh64_update(@st.content_hash, src[in_pos...(in_pos + n)]);
+                in_pos = in_pos + n;
+                st.fill = st.fill + n;
+                if (st.fill > stream.window_used) { stream.window_used = st.fill; }
+
+                // A full block waits for the next byte, which tells whether it is
+                // the last. So the output does not depend on how the input is cut.
+                bool:more = (in_pos < src.len);
+                if ((!more) && ((flush == FlushMode.NoFlush)
+                                || ((flush == FlushMode.SyncFlush) && (st.fill == st.block_start)))) {
+                    stop = StepStatus.NeedsMoreInput;
+                    break fsm;
+                }
+                st.ending = ((!more) && (flush == FlushMode.Finish));
+                st.stage_pos = 0i64;
+                st.stage_len = raw write_block(s, @st.carry, window[0i64...st.fill], st.block_start,
+                                               raw oldest_match(st, st.fill), st.base, st.p, st.ending, 0i64);
+                if (st.ending) {
+                    st.stage_len = raw write_checksum(s.stage[0i64...STAGE_BYTES], st.stage_len, @st.content_hash);
+                }
+                st.block_start = st.fill;
+                st.phase = ZstdEncPhase.Drain;
+            },
+
+            (ZstdEncPhase.Drain) {
+                int64:n = raw lesser(st.stage_len - st.stage_pos, dst.len - out_pos);
+                err = raw cmp_advance(stream, lim, ticks, 0i64, n, 0i64);
+                if (err != CmpStatus.Ok) { break fsm; }
+                discard(raw transfer(dst, out_pos, s.stage[0i64...STAGE_BYTES], st.stage_pos, n));
+                out_pos = out_pos + n;
+                st.stage_pos = st.stage_pos + n;
+                if (st.stage_pos < st.stage_len) { break fsm; }
+                st.phase = is (st.ending) : ZstdEncPhase.Done : ZstdEncPhase.Fill;
+            },
+
+            (*) {
+                stop = StepStatus.StreamDone;
+                break fsm;
+            }
+        }
+    }
+    if (err != CmpStatus.Ok) {
+        st.phase = ZstdEncPhase.Failed;
+        st.last_err = err;
+        stream.err = err;
+        stop = StepStatus.ErrFailed;
+    }
+    pass (raw outcome(stream, stop, in_pos, out_pos));
+};
+
+// Sans-I/O streaming encoder step. `window` holds zstd_enc_window_bytes(level)
+// bytes, and one stream uses the same scratch, dictionary and window on every
+// call. The dictionary is read on the first call only. SyncFlush ends the current
+// block early. It is complete once the step returns NeedsMoreInput.
+pub func:zstd_enc_step = StepOutcome(ZstdEncState->:st, CmpStream->:stream, CompressLimits:lim,
+                                     TickBudget->:ticks, ZstdEncScratch->:s, fixed uint8[]:dict,
+                                     fixed uint8[]:src, uint8[]:window, uint8[]:dst, FlushMode:flush) never fails {
+    if ((stream.err == CmpStatus.Ok) && (window.len < (raw zstd_enc_window_bytes(s.level)))) {
+        stream.err = CmpStatus.ErrWindowLimitExceeded;
+    }
+    pass (raw step_core(st, stream, lim, ticks, s, dict, src, window, dst, flush));
+};
+
+// A `dst` this long always suffices for zstd_encode_all.
+pub func:zstd_encode_bound = int64(int64:src_len) pure never fails {
+    if ((src_len < 0i64) || (src_len > SIZE_MAX / 2i64)) { pass 0i64; }
+    pass (src_len + (src_len / BLOCK_BYTES + 1i64) * BLOCK_HEADER + HEADER_ROOM + CHECKSUM_BYTES);
+};
+
+// One-shot encoder. It states the content size, and shrinks the window to it.
+// Without a dictionary `src` is its own history and no window is allocated. On
+// failure the counts cover whole blocks.
+pub func:zstd_encode_all = StepOutcome(CompressLimits:lim, ZstdEncScratch->:s, fixed uint8[]:dict,
+                                       fixed uint8[]:src, uint8[]:dst) never fails {
+    CmpStream:cs = CmpStream{
+        id: StreamId{ i: 1i64 }, active: true, kind: CodecKind.Zstd, level: s.level, dict: NO_DICT,
+        err: CmpStatus.Ok, total_in: 0i64, total_out: 0i64, window_used: 0i64
+    };
+    TickBudget:tb = raw cmp_tick_budget(lim);
+    ZstdEncState:st = raw zstd_enc_init();
+    st.content_size = src.len;
+    int64:op = 0i64;
+    if (dict.len > 0i64) {
+        // Room for everything, or as much as a stream has.
+        int64:most = raw zstd_enc_window_bytes(s.level);
+        int64:size = raw lesser(most, (raw lesser(dict.len, most)) + (raw lesser(src.len, most)) + BLOCK_BYTES);
+        if (size > lim.max_window_bytes) { cs.err = CmpStatus.ErrWindowLimitExceeded; }
+        buffer:window = buffer_new(is (cs.err == CmpStatus.Ok) : size : 0i64);
+        StepOutcome:r = raw step_core(@st, @cs, lim, @tb, s, dict, src, window[0i64...window.len], dst, FlushMode.Finish);
+        if (r.status == StepStatus.HasMoreOutput) {
+            cs.err = CmpStatus.ErrOutputLimitExceeded;
+            r = raw outcome(@cs, StepStatus.ErrFailed, r.bytes_read, r.bytes_written);
+        }
+        pass r;
+    }
+
+    uint8[1]:none = [0u8];
+    drop open_frame(@st, s, dict, none[0i64...0i64]);
+    int64:ip = 0i64;
+    while (!st.ending) decreases (src.len + 1i64 - ip) {
+        int64:n = raw lesser(src.len - ip, BLOCK_BYTES);
+        int64:past = ip + n;
+        st.ending = (past == src.len);
+        int64:len = raw write_block(s, @st.carry, src[0i64...past], ip, raw oldest_match(@st, past), 0i64,
+                                    st.p, st.ending, st.stage_len);
+        drop xxh64_update(@st.content_hash, src[ip...past]);
+        if (st.ending) { len = raw write_checksum(s.stage[0i64...STAGE_BYTES], len, @st.content_hash); }
+        cs.err = is (len > dst.len - op) : CmpStatus.ErrOutputLimitExceeded : (raw cmp_advance(@cs, lim, @tb, n, len, 0i64));
+        if (cs.err != CmpStatus.Ok) { pass (raw outcome(@cs, StepStatus.ErrFailed, ip, op)); }
+        discard(raw transfer(dst, op, s.stage[0i64...STAGE_BYTES], 0i64, len));
+        op = op + len;
+        ip = past;
+        st.stage_len = 0i64;
+    }
+    pass (raw outcome(@cs, StepStatus.StreamDone, ip, op));
+};

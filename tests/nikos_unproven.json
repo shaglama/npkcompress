@@ -283,6 +283,48 @@
       "npk_ralloc": 1
     }
   },
+  "wp21_zstd_enc": {
+    "domains": [
+      "interval"
+    ],
+    "unproven": {
+      "npk.bit_io.common_length": 2,
+      "npk.bit_io.finish_write": 1,
+      "npk.bit_io.flush_bytes": 1,
+      "npk.bit_io.write_bits": 1,
+      "npk.fse_huf.fse_build_ctable": 15,
+      "npk.fse_huf.fse_compress_huf_weights": 2,
+      "npk.fse_huf.fse_init_cstate": 2,
+      "npk.fse_huf.fse_normalize_counts": 1,
+      "npk.fse_huf.huf_build_code_lengths_11": 27,
+      "npk.fse_huf.huf_encode_literals": 9,
+      "npk.fse_huf.huf_encode_stream_slice": 2,
+      "npk.prelude.list_push<FseSymTransform>": 1,
+      "npk.prelude.list_push<Sequence>": 1,
+      "npk.prelude.list_push<int16>": 1,
+      "npk.prelude.list_push<uint16>": 1,
+      "npk.prelude.list_push<uint32>": 1,
+      "npk.ring_window.transfer": 2,
+      "npk.xxhash.read_le64": 8,
+      "npk.xxhash.xxh64_update": 3,
+      "npk.zstd_enc.add_sequence": 1,
+      "npk.zstd_enc.choose_table": 4,
+      "npk.zstd_enc.clear32": 1,
+      "npk.zstd_enc.clear_norm": 1,
+      "npk.zstd_enc.enter_all": 1,
+      "npk.zstd_enc.enter_row": 1,
+      "npk.zstd_enc.parse_fast": 7,
+      "npk.zstd_enc.parse_lazy": 2,
+      "npk.zstd_enc.predefined_norm": 3,
+      "npk.zstd_enc.search": 4,
+      "npk.zstd_enc.table_cost": 1,
+      "npk.zstd_enc.write_block": 1,
+      "npk.zstd_enc.write_sequence_bits": 8,
+      "npk.zstd_enc.write_sequences_section": 1,
+      "npk_buffer_new": 1,
+      "npk_ralloc": 1
+    }
+  },
   "wp22_lz4_block": {
     "domains": [
       "interval"
@@ -300,8 +342,8 @@
       "interval"
     ],
     "unproven": {
+      "npk.bit_io.common_length": 2,
       "npk.lz4_codec.clear_table": 1,
-      "npk.lz4_codec.common_length": 2,
       "npk.lz4_codec.decode_sequences": 5,
       "npk.lz4_codec.encode_block": 6,
       "npk.lz4_codec.frame_dec_core": 1,

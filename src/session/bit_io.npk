@@ -305,3 +305,21 @@ pub func:backward_top = uint64(fixed uint8[]:src, int64:left) never fails {
 pub func:top_field = int64(uint64:bits, int64:n) pure never fails {
     pass (((bits >> 1u64) >> (((63i64 -% n) & 63i64) =>! uint64)) =>! int64);
 };
+
+// The index of the lowest nonzero byte. x ^ (x - 1) covers the bits up to the
+// lowest set one; the product adds up one bit for each byte above the first.
+func:first_byte_set = int64(uint64:x) pure never fails {
+    pass ((((x ^ (x -% 1u64)) & 101010101010100hexu64) *% 101010101010101hexu64) >> 56u64) =>! int64;
+};
+
+// How many bytes at `a` and `b` agree, up to `n`.
+pub func:common_length = int64(fixed uint8[]:src, int64:a, int64:b, int64:n) never fails {
+    int64:i = 0i64;
+    while (n - i >= 8i64) decreases (n - i) {
+        uint64:diff = (raw load_le64(src, a + i)).value ^ (raw load_le64(src, b + i)).value;
+        if (diff != 0u64) { pass (i + (raw first_byte_set(diff))); }
+        i = i + 8i64;
+    }
+    while ((i < n) && (src[a + i] == src[b + i])) decreases (n - i) { i = i + 1i64; }
+    pass i;
+};
