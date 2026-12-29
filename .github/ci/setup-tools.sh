@@ -101,6 +101,11 @@ check_sha "$B/npkc.ll" "$NITPICK_IR_SHA256"
 check_sha "$B/npkc" "$NPKC_SHA256"
 check_sha "$B/npkrt.o" "$NPKRT_O_SHA256"
 say "npkc.ll, npkc and npkrt.o match their pinned sha256"
+# tests/wp13_static_dict.npk imports ../../nitpick/lib/nhash.npk; provide the pinned compiler's lib/ there on runners.
+if [[ ! -d "$REPO/../nitpick/lib" ]]; then
+    mkdir -p "$REPO/../nitpick"
+    ln -sfn "$T/npk/lib" "$REPO/../nitpick/lib"
+fi
 
 # 3. Standalone CPython 3.14.11 + hashed Pillow wheel
 PY_TAR="$T/cpython-3.14.11.tar.gz"

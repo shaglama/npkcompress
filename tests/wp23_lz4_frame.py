@@ -52,8 +52,10 @@ class Lz4Frame(Lz4):
     def __init__(self) -> None:
         super().__init__()
         lib = self.lib
-        lib.XXH32.restype = c_uint
-        lib.XXH32.argtypes = [c_char_p, c_size_t, c_uint]
+        xxh = lib if hasattr(lib, "XXH32") else ctypes.CDLL("libxxhash.so.0")
+        xxh.XXH32.restype = c_uint
+        xxh.XXH32.argtypes = [c_char_p, c_size_t, c_uint]
+        self._xxh32 = xxh.XXH32
         for name, *args in (
             ("compressFrameBound", c_size_t, c_void_p),
             ("compressFrame", c_void_p, c_size_t, c_void_p, c_size_t, c_void_p),
@@ -68,7 +70,7 @@ class Lz4Frame(Lz4):
             call.argtypes, call.restype = args, c_size_t
 
     def xxh32(self, data: bytes) -> int:
-        return self.lib.XXH32(data, len(data), 0)
+        return self._xxh32(data, len(data), 0)
 
     @staticmethod
     def prefs(code: int, flags: int, level: int, size: int) -> Prefs:
